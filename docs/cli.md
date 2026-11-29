@@ -140,8 +140,10 @@ def-tools configure-io --target /scratch/$USER -o def-tools-io-config.toml
   `x1,y1,x2,y2`, `shape_type` = `RECT`, `width` = 0. The net-level form takes
   its `route_status` from a bare status right before it (DEF 5.8:
   `+ FIXED + RECT ...`, also `+ COVER`, `+ ROUTED`, `+ SHIELD net`), and is
-  `ROUTED` otherwise. Regular-net wire `width` is always 0 — the width comes
-  from technology LEF, which net-shapes does not read.
+  `ROUTED` otherwise. DEF nondefault and taper rules can supply regular-net
+  widths. Regular-net terminals use half the known width by default.
+  Special-net terminals are flush by default and orthogonal bends get
+  half-width extensions. Explicit point extensions override these defaults.
 - Route pieces the reader cannot place on a layer are skipped and counted:
   segments after a via (the via's other layer needs via definitions, which
   net-shapes does not read) as `after_via`, `+ POLYGON` patches on the queried

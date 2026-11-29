@@ -4,12 +4,15 @@
 mod cell_lef;
 mod layer;
 mod lexer;
+mod via;
 
 pub use cell_lef::{
-    LibraryData, MacroData, MacroSize, PinData, PortData, RectData, SiteData, macro_sizes,
-    parse_cell_lef, parse_cell_lef_metadata,
+    LefParseOptions, LibraryData, MacroData, MacroSize, ObsFilter, PinData, PinGeometryFilter,
+    PolygonData, PortData, RectData, SiteData, macro_sizes, parse_cell_lef,
+    parse_cell_lef_metadata, parse_lef_with_options,
 };
 pub use layer::{LayerData, LayerDirection, LayerKind};
+pub use via::{ViaCutArray, ViaDef, ViaGeometry, ViaLayer, ViaRule};
 
 // Used by the Python bindings for macro filtering and Python error mapping.
 #[doc(hidden)]

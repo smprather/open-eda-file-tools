@@ -8,14 +8,32 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+pub use crate::Orient;
 use crate::connectivity::{Adjacency, Conn, Connectivity, ConnectivityBuilder, NetConns, PORT};
 use crate::lef::{Lexer, Token, open_input};
+
+mod pdn;
+pub use pdn::{
+    LayerId, NetUse, PdnDesign, PdnDiagonal, PdnParseOptions, PdnViaPlacement, PdnWireShape,
+    PdnWireTable, RouteStatus, SpecialNetId, SpecialNetInfo, SpecialShapeKind,
+    read_def_instances_and_pdn, read_special_nets_pdn,
+};
+use pdn::{WidthRules, read_width_rules};
+
+mod vias;
+pub use vias::{DefVia, DefViaCutArray, DefViaGeometry, DefViaLayer, ViaCut, ViaId, ViaTable};
 
 mod targeted;
 pub use targeted::{ClockNetRecord, DefConnection, TargetedDefScan, scan_clock_nets_and_instances};
 
 mod hierarchy;
 pub use hierarchy::{DefHierarchy, HierarchicalInstanceIter, read_def_hierarchy};
+
+mod floorplan;
+pub use floorplan::{
+    DefBlockage, DefBlockageKind, DefGeometry, DefPgPin, DefPinPlacement, DefPinPort, DefPinShape,
+    DefPinStatus, DefRow, DieArea, Floorplan, read_def_floorplan,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[doc(hidden)]
@@ -144,6 +162,7 @@ pub(crate) const NET_DATA_MAGIC: &[u8; 8] = b"LDTNDT1\0";
 pub(crate) const NET_INDEX_MAGIC: &[u8; 8] = b"LDTNIX1\0";
 pub(crate) const NET_MAP_MAGIC: &[u8; 8] = b"LDTNMP1\0";
 pub(crate) const CONNECTIVITY_MAGIC: &[u8; 8] = b"LDTCNX1\0";
+const WIDTH_RULES_MAGIC: &[u8; 8] = b"LDTNDR1\0";
 pub(crate) const NET_INDEX_ENTRY_LEN: u64 = 25;
 
 #[doc(hidden)]
@@ -207,7 +226,7 @@ pub(crate) struct Placement {
     pub status: &'static str,
     pub x: i64,
     pub y: i64,
-    pub orient: &'static str,
+    pub orient: crate::Orient,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1166,6 +1185,7 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
     let mut connectivity_count = 0u64;
     let mut data_offset = CACHE_HEADER_LEN;
     let mut net_map: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut width_rules = WidthRules::new();
 
     let mut writer = NetCacheWriter {
         data: &mut net_data,
@@ -1188,6 +1208,10 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
             }
             components_seen = true;
             stream_components_to_cache(&mut lexer, &mut components, &mut component_count)?;
+        } else if token.is_keyword("NONDEFAULTRULES") {
+            read_width_rules(&mut lexer, &mut width_rules).map_err(|err| err.to_string())?;
+        } else if token.is_keyword("PROPERTYDEFINITIONS") || token.is_keyword("BEGINEXT") {
+            skip_unrequested_def_data(&mut lexer, &token).map_err(|err| err.to_string())?;
         } else if token.text.eq_ignore_ascii_case("NETS") {
             let _count = lexer.next_token().map_err(|e| e.to_string())?;
             expect_semicolon(&mut lexer).map_err(|e| e.to_string())?;
@@ -1209,6 +1233,7 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
     patch_header_count(&net_index_path, net_count)?;
     patch_header_count(&connectivity_path, connectivity_count)?;
     write_net_map_bin_from_map(cache_dir, &net_map)?;
+    write_cached_width_rules(cache_dir, &width_rules)?;
     Ok(())
 }
 
@@ -1221,6 +1246,7 @@ pub fn write_net_shapes_csv_from_cache_impl(
 ) -> Result<SkippedRoutes, String> {
     read_manifest(cache_dir)?;
     let records = load_net_records_for_net(cache_dir, net)?;
+    let width_rules = load_cached_width_rules(cache_dir)?;
     match output {
         Some(path) => {
             let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1228,6 +1254,7 @@ pub fn write_net_shapes_csv_from_cache_impl(
                 &records,
                 net.as_bytes(),
                 layer.as_bytes(),
+                &width_rules,
                 BufWriter::new(file),
             )
         }
@@ -1238,6 +1265,7 @@ pub fn write_net_shapes_csv_from_cache_impl(
                 &records,
                 net.as_bytes(),
                 layer.as_bytes(),
+                &width_rules,
                 BufWriter::new(lock),
             )
         }
@@ -1363,7 +1391,8 @@ pub(crate) fn write_net_shapes_csv_stream<W: Write>(
         if batch.is_empty() {
             break;
         }
-        let (shapes, batch_skipped) = process_net_record_batch(&batch, net, layer)?;
+        let (shapes, batch_skipped) =
+            process_net_record_batch(&batch, net, layer, &scanner.width_rules)?;
         skipped.add(batch_skipped);
         let mut buffer = String::with_capacity(shapes.len() * 128);
         for shape in shapes {
@@ -1380,6 +1409,7 @@ pub(crate) fn write_net_shapes_records_csv<W: Write>(
     records: &[NetRecord],
     net: &[u8],
     layer: &[u8],
+    width_rules: &WidthRules,
     mut out: W,
 ) -> Result<SkippedRoutes, String> {
     writeln!(
@@ -1387,7 +1417,7 @@ pub(crate) fn write_net_shapes_records_csv<W: Write>(
         "net,section,route_status,shape_type,layer,width,x1,y1,x2,y2,llx,lly,urx,ury"
     )
     .map_err(|e| e.to_string())?;
-    let (shapes, skipped) = process_net_record_batch(records, net, layer)?;
+    let (shapes, skipped) = process_net_record_batch(records, net, layer, width_rules)?;
     let mut buffer = String::with_capacity(shapes.len() * 128);
     for shape in shapes {
         append_net_shape_csv_row(&mut buffer, &shape);
@@ -1492,12 +1522,13 @@ pub(crate) fn process_net_record_batch(
     batch: &[NetRecord],
     net: &[u8],
     layer: &[u8],
+    width_rules: &WidthRules,
 ) -> Result<(Vec<NetShape>, SkippedRoutes), String> {
     let nested: Result<Vec<(Vec<NetShape>, SkippedRoutes)>, String> =
         crate::threads::install(|| {
             batch
                 .par_iter()
-                .map(|record| parse_net_shapes_record(record, net, layer))
+                .map(|record| parse_net_shapes_record(record, net, layer, width_rules))
                 .collect()
         });
     let mut shapes = Vec::new();
@@ -1555,7 +1586,7 @@ fn parse_component_record<'a>(
                     status: placement_status(keyword),
                     x,
                     y,
-                    orient: orientation(orient).ok_or_else(|| {
+                    orient: crate::Orient::from_bytes(orient).ok_or_else(|| {
                         format!(
                             "unsupported orientation '{}' near DEF byte {}",
                             String::from_utf8_lossy(orient),
@@ -1579,43 +1610,28 @@ fn parse_component_record<'a>(
             macro_str, instance_str, record.offset
         )
     })?;
-    let (width, height) = match placement.orient {
-        "N" | "S" | "FN" | "FS" => (macro_def.width, macro_def.height),
-        "E" | "W" | "FE" | "FW" => (macro_def.height, macro_def.width),
-        other => {
-            return Err(format!(
-                "unsupported orientation '{other}' for instance '{instance_str}' near DEF byte {}",
-                record.offset
-            ));
-        }
-    };
     let overflow = || {
         format!(
             "coordinate out of range for instance '{instance_str}' near DEF byte {}",
             record.offset
         )
     };
-    let llx = placement.x.checked_mul(scale).ok_or_else(overflow)?;
-    let lly = placement.y.checked_mul(scale).ok_or_else(overflow)?;
+    let x = placement.x.checked_mul(scale).ok_or_else(overflow)?;
+    let y = placement.y.checked_mul(scale).ok_or_else(overflow)?;
+    let size = (macro_def.width, macro_def.height);
+    let [llx, lly, urx, ury] = placement
+        .orient
+        .macro_bounds((x, y), (macro_def._origin_x, macro_def._origin_y), size)
+        .ok_or_else(overflow)?;
     Ok(Some(Component {
         instance: instance_str,
         macro_name: macro_str,
         status: placement.status,
-        orient: placement.orient,
+        orient: placement.orient.as_str(),
         llx,
         lly,
-        urx: llx.checked_add(width).ok_or_else(|| {
-            format!(
-                "bbox x coordinate out of range for {instance_str:?} near DEF byte {}",
-                record.offset
-            )
-        })?,
-        ury: lly.checked_add(height).ok_or_else(|| {
-            format!(
-                "bbox y coordinate out of range for {instance_str:?} near DEF byte {}",
-                record.offset
-            )
-        })?,
+        urx,
+        ury,
     }))
 }
 
@@ -1641,6 +1657,7 @@ fn parse_net_shapes_record(
     record: &NetRecord,
     target_net: &[u8],
     target_layer: &[u8],
+    width_rules: &WidthRules,
 ) -> Result<(Vec<NetShape>, SkippedRoutes), String> {
     let mut tokens = ByteTokens::new(&record.bytes);
     tokens.expect(b"-", record.offset, "net record")?;
@@ -1658,6 +1675,7 @@ fn parse_net_shapes_record(
     let mut shapes = Vec::new();
     let mut skipped = SkippedRoutes::default();
     let mut path = RoutePath::default();
+    let mut net_rule = None;
     // A status with no layer (DEF 5.8 `+ FIXED + RECT ...`) is the status of
     // the next `+ RECT`/`+ POLYGON`/`+ VIA` only, as in the reference parser.
     let mut patch_status: Option<&'static str> = None;
@@ -1680,8 +1698,12 @@ fn parse_net_shapes_record(
                         .is_some_and(|next| next != b"+" && next != b";")
                     {
                         let layer = tokens.next();
-                        let width = tokens.next_i64_or_rewind().unwrap_or(0);
-                        path.start(status, layer, width);
+                        path.start(
+                            status,
+                            layer,
+                            tokens.next_i64_or_rewind(),
+                            rule_width(width_rules, net_rule, layer),
+                        );
                     } else {
                         path.end();
                         patch_status = Some(status);
@@ -1695,6 +1717,10 @@ fn parse_net_shapes_record(
                 }
                 b"STYLE" | b"MASK" => {
                     let _value = tokens.next();
+                }
+                b"NONDEFAULTRULE" => {
+                    path.end();
+                    net_rule = tokens.next();
                 }
                 b"RECT" => {
                     path.end();
@@ -1755,8 +1781,12 @@ fn parse_net_shapes_record(
 
         if token == b"NEW" {
             let layer = tokens.next();
-            let width = tokens.next_i64_or_rewind().unwrap_or(0);
-            path.start(status, layer, width);
+            path.start(
+                status,
+                layer,
+                tokens.next_i64_or_rewind(),
+                rule_width(width_rules, net_rule, layer),
+            );
             continue;
         }
 
@@ -1764,12 +1794,23 @@ fn parse_net_shapes_record(
             b"VIRTUAL" => {
                 tokens.expect(b"(", offset, "virtual point")?;
                 path.previous = Some(read_route_point(&mut tokens, path.previous, offset)?);
+                path.previous_wire = None;
+            }
+            b"TAPER" if record.section == "NETS" && !path.explicit_width => {
+                path.width = rule_width(width_rules, Some(b"DEFAULT"), path.layer).unwrap_or(0);
             }
             b"TAPER" => {}
-            b"MASK" | b"TAPERRULE" | b"STYLE" => {
+            b"TAPERRULE" => {
+                if let Some(width) = rule_width(width_rules, tokens.next(), path.layer) {
+                    path.width = width;
+                    path.previous_wire = None;
+                }
+            }
+            b"MASK" | b"STYLE" => {
                 let _value = tokens.next();
             }
             b"RECT" => {
+                path.previous_wire = None;
                 let deltas = read_rect_deltas(&mut tokens, offset)?;
                 let Some(previous) = path.previous else {
                     return Err(format!(
@@ -1802,10 +1843,30 @@ fn parse_net_shapes_record(
                             let context = RouteContext::new(
                                 record, net_str, status, path.shape, layer, path.width,
                             )?;
+                            let mut bend = false;
+                            if let Some((start, start_extension)) = path.previous_wire
+                                && orthogonal_bend(start, previous, point)
+                            {
+                                let [llx, lly, urx, ury] = wire_bbox(
+                                    path.width,
+                                    start,
+                                    previous,
+                                    start_extension,
+                                    path.width / 2,
+                                )
+                                .ok_or_else(out_of_range)?;
+                                let prior = shapes.last_mut().expect("previous wire was emitted");
+                                (prior.llx, prior.lly, prior.urx, prior.ury) = (llx, lly, urx, ury);
+                                bend = true;
+                            }
                             shapes.push(
-                                make_net_shape(&context, previous, point)
+                                make_net_shape(&context, previous, point, bend)
                                     .ok_or_else(out_of_range)?,
                             );
+                            if record.section == "SPECIALNETS" {
+                                path.previous_wire =
+                                    Some((previous, if bend { path.width / 2 } else { 0 }));
+                            }
                         }
                         Some(_) => {}
                         None => skipped.after_via += 1,
@@ -1825,12 +1886,19 @@ fn parse_net_shapes_record(
                     }
                 }
                 path.layer = None;
+                path.previous_wire = None;
             }
             _ => {}
         }
     }
 
     Ok((shapes, skipped))
+}
+
+fn rule_width(widths: &WidthRules, rule: Option<&[u8]>, layer: Option<&[u8]>) -> Option<i64> {
+    let rule = std::str::from_utf8(rule?).ok()?;
+    let layer = std::str::from_utf8(layer?).ok()?;
+    widths.get(rule)?.get(layer).copied()
 }
 
 /// The route path being read: its status, layer, width, `SHAPE` and previous
@@ -1841,19 +1909,29 @@ struct RoutePath<'a> {
     status: Option<&'static str>,
     layer: Option<&'a [u8]>,
     width: i64,
+    explicit_width: bool,
     shape: &'a str,
     previous: Option<RoutePoint>,
+    previous_wire: Option<(RoutePoint, i64)>,
 }
 
 impl<'a> RoutePath<'a> {
     /// Start a path (a status keyword with a layer, or `NEW`).
-    fn start(&mut self, status: &'static str, layer: Option<&'a [u8]>, width: i64) {
+    fn start(
+        &mut self,
+        status: &'static str,
+        layer: Option<&'a [u8]>,
+        width: Option<i64>,
+        inherited_width: Option<i64>,
+    ) {
         *self = Self {
             status: Some(status),
             layer,
-            width,
+            width: width.or(inherited_width).unwrap_or(0),
+            explicit_width: width.is_some(),
             shape: "",
             previous: None,
+            previous_wire: None,
         };
     }
 
@@ -2184,45 +2262,108 @@ fn make_net_shape(
     context: &RouteContext<'_>,
     start: RoutePoint,
     end: RoutePoint,
+    start_bend: bool,
 ) -> Option<NetShape> {
-    let low = context.width / 2;
-    let high = context.width - low;
-    let ext = |point: RoutePoint| point.ext.unwrap_or(0);
+    let default_extension = if context.section == "NETS" {
+        context.width / 2
+    } else {
+        0
+    };
+    let start_extension = if start_bend {
+        context.width / 2
+    } else {
+        default_extension
+    };
+    let bbox = wire_bbox(
+        context.width,
+        start,
+        end,
+        start_extension,
+        default_extension,
+    )?;
+    Some(net_shape(context, [start.x, start.y, end.x, end.y], bbox))
+}
+
+fn orthogonal_bend(a: RoutePoint, b: RoutePoint, c: RoutePoint) -> bool {
+    (a.x == b.x && a.y != b.y && b.y == c.y && b.x != c.x)
+        || (a.y == b.y && a.x != b.x && b.x == c.x && b.y != c.y)
+}
+
+fn wire_bbox(
+    width: i64,
+    start: RoutePoint,
+    end: RoutePoint,
+    start_extension: i64,
+    end_extension: i64,
+) -> Option<[i64; 4]> {
+    let low = width / 2;
+    let high = width - low;
+    let start_ext = start.ext.unwrap_or(start_extension);
+    let end_ext = end.ext.unwrap_or(end_extension);
     let (mut llx, mut urx) = (start.x.min(end.x), start.x.max(end.x));
     let (mut lly, mut ury) = (start.y.min(end.y), start.y.max(end.y));
     let vertical = start.x == end.x;
     let horizontal = start.y == end.y;
+    if !vertical && !horizontal {
+        return diagonal_bbox(width, start, end, start_ext, end_ext);
+    }
     if vertical {
         let (bottom, top) = if start.y <= end.y {
-            (start, end)
+            (start_ext, end_ext)
         } else {
-            (end, start)
+            (end_ext, start_ext)
         };
-        lly = lly.checked_sub(ext(bottom))?;
-        ury = ury.checked_add(ext(top))?;
+        lly = lly.checked_sub(bottom)?;
+        ury = ury.checked_add(top)?;
     }
     if horizontal {
         let (left, right) = if start.x <= end.x {
-            (start, end)
+            (start_ext, end_ext)
         } else {
-            (end, start)
+            (end_ext, start_ext)
         };
-        llx = llx.checked_sub(ext(left))?;
-        urx = urx.checked_add(ext(right))?;
+        llx = llx.checked_sub(left)?;
+        urx = urx.checked_add(right)?;
     }
-    if vertical || !horizontal {
+    if vertical {
         llx = llx.checked_sub(low)?;
         urx = urx.checked_add(high)?;
     }
-    if horizontal || !vertical {
+    if horizontal {
         lly = lly.checked_sub(low)?;
         ury = ury.checked_add(high)?;
     }
-    Some(net_shape(
-        context,
-        [start.x, start.y, end.x, end.y],
-        [llx, lly, urx, ury],
-    ))
+    Some([llx, lly, urx, ury])
+}
+
+fn diagonal_bbox(
+    width: i64,
+    start: RoutePoint,
+    end: RoutePoint,
+    start_ext: i64,
+    end_ext: i64,
+) -> Option<[i64; 4]> {
+    // Round offsets outwards while keeping the endpoints in integer DBU,
+    // even when their absolute coordinates exceed f64 precision.
+    let dx = (i128::from(end.x) - i128::from(start.x)) as f64;
+    let dy = (i128::from(end.y) - i128::from(start.y)) as f64;
+    let length = dx.hypot(dy);
+    let ux = dx / length;
+    let uy = dy / length;
+    let half = width as f64 / 2.0;
+    let axis_bounds = |a, b, along: f64, across: f64| {
+        let pad = half * across.abs();
+        let from = -(start_ext as f64) * along;
+        let to = end_ext as f64 * along;
+        let lo = (i128::from(a) + (from - pad).floor() as i128)
+            .min(i128::from(b) + (to - pad).floor() as i128);
+        let hi = (i128::from(a) + (from + pad).ceil() as i128)
+            .max(i128::from(b) + (to + pad).ceil() as i128);
+        Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
+    };
+    let (llx, urx) = axis_bounds(start.x, end.x, ux, uy)?;
+    let (lly, ury) = axis_bounds(start.y, end.y, uy, ux)?;
+    Some([llx, lly, urx, ury])
 }
 
 /// Components and per-net connections of a DEF.
@@ -2740,6 +2881,50 @@ pub(crate) fn load_net_records_for_net(
     Ok(records)
 }
 
+fn write_cached_width_rules(cache_dir: &Path, rules: &WidthRules) -> Result<(), String> {
+    let path = cache_dir.join("width_rules.bin");
+    let mut output =
+        BufWriter::new(File::create(&path).map_err(|err| format!("{}: {err}", path.display()))?);
+    write_header(&mut output, WIDTH_RULES_MAGIC, rules.len() as u64)?;
+    let mut rules: Vec<_> = rules.iter().collect();
+    rules.sort_unstable_by_key(|(name, _)| *name);
+    for (name, widths) in rules {
+        write_string(&mut output, name)?;
+        write_u64(&mut output, widths.len() as u64)?;
+        let mut widths: Vec<_> = widths.iter().collect();
+        widths.sort_unstable_by_key(|(layer, _)| *layer);
+        for (layer, &width) in widths {
+            write_string(&mut output, layer)?;
+            write_u64(&mut output, width as u64)?;
+        }
+    }
+    output.flush().map_err(|err| err.to_string())
+}
+
+fn load_cached_width_rules(cache_dir: &Path) -> Result<WidthRules, String> {
+    let path = cache_dir.join("width_rules.bin");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        // Version 1 caches created before width-rule extraction have no file.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(WidthRules::new()),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    let mut input = BufReader::new(file);
+    let mut rules = WidthRules::new();
+    for _ in 0..read_header(&mut input, WIDTH_RULES_MAGIC)? {
+        let name = read_string(&mut input)?;
+        let mut widths = HashMap::new();
+        for _ in 0..read_u64(&mut input)? {
+            let layer = read_string(&mut input)?;
+            let width = i64::try_from(read_u64(&mut input)?)
+                .map_err(|_| format!("{}: invalid cached route width", path.display()))?;
+            widths.insert(layer, width);
+        }
+        rules.insert(name, widths);
+    }
+    Ok(rules)
+}
+
 pub(crate) fn load_net_record_indices(cache_dir: &Path, net: &str) -> Result<Vec<u64>, String> {
     let file = File::open(cache_dir.join("net_index.bin"))
         .map_err(|e| format!("{}: {e}", cache_dir.join("net_index.bin").display()))?;
@@ -3069,7 +3254,7 @@ fn read_def_header(
         } else if let Some(bounds) = die_bounds.as_deref_mut()
             && token.text.eq_ignore_ascii_case("DIEAREA")
         {
-            *bounds = Some(hierarchy::read_die_area(lexer)?);
+            *bounds = Some(floorplan::read_die_area(lexer)?.bbox);
         } else if token.text.eq_ignore_ascii_case("COMPONENTS") {
             return Ok((dbu_per_micron, true));
         }
@@ -3174,6 +3359,7 @@ pub(crate) struct NetRecordScanner {
     lexer: Lexer<Box<dyn Read + Send>>,
     section: Option<&'static str>,
     done: bool,
+    width_rules: WidthRules,
 }
 
 impl NetRecordScanner {
@@ -3182,6 +3368,7 @@ impl NetRecordScanner {
             lexer: Lexer::new(open_input(path)?),
             section: None,
             done: false,
+            width_rules: WidthRules::new(),
         })
     }
     pub fn next_matching_batch(
@@ -3245,6 +3432,16 @@ impl NetRecordScanner {
                 }));
             }
 
+            if self.section.is_none() && token.is_keyword("NONDEFAULTRULES") {
+                read_width_rules(&mut self.lexer, &mut self.width_rules)?;
+                continue;
+            }
+            if self.section.is_none()
+                && (token.is_keyword("PROPERTYDEFINITIONS") || token.is_keyword("BEGINEXT"))
+            {
+                skip_unrequested_def_data(&mut self.lexer, &token)?;
+                continue;
+            }
             if token.text.eq_ignore_ascii_case("SPECIALNETS") {
                 let _count = self.lexer.next_token()?;
                 expect_semicolon(&mut self.lexer)?;
@@ -3347,6 +3544,10 @@ impl<'a> ByteTokens<'a> {
     /// pre-core API; it is a tokenizer cursor, not `Iterator::next`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&'a [u8]> {
+        self.next_with_start().map(|(_, bytes, _)| bytes)
+    }
+
+    fn next_with_start(&mut self) -> Option<(usize, &'a [u8], bool)> {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
@@ -3357,13 +3558,13 @@ impl<'a> ByteTokens<'a> {
         let byte = self.bytes[self.pos];
         if matches!(byte, b'(' | b')' | b'+' | b';') {
             self.pos += 1;
-            return Some(&self.bytes[start..self.pos]);
+            return Some((start, &self.bytes[start..self.pos], false));
         }
         if byte == b'-' {
             let next = self.bytes.get(self.pos + 1).copied();
             if !next.is_some_and(|value| value.is_ascii_digit() || value == b'.') {
                 self.pos += 1;
-                return Some(&self.bytes[start..self.pos]);
+                return Some((start, &self.bytes[start..self.pos], false));
             }
         }
         if byte == b'"' {
@@ -3376,7 +3577,7 @@ impl<'a> ByteTokens<'a> {
             if self.pos < self.bytes.len() {
                 self.pos += 1;
             }
-            return Some(&self.bytes[value_start..value_end]);
+            return Some((start, &self.bytes[value_start..value_end], true));
         }
         self.pos += 1;
         while self.pos < self.bytes.len()
@@ -3385,7 +3586,7 @@ impl<'a> ByteTokens<'a> {
         {
             self.pos += 1;
         }
-        Some(&self.bytes[start..self.pos])
+        Some((start, &self.bytes[start..self.pos], false))
     }
 
     pub fn expect(&mut self, expected: &[u8], offset: u64, context: &str) -> Result<(), String> {
@@ -3875,7 +4076,12 @@ impl Iterator for NetShapeIter {
                 self.done = true;
                 return None;
             }
-            match process_net_record_batch(&batch, &self.net, &self.layer) {
+            match process_net_record_batch(
+                &batch,
+                &self.net,
+                &self.layer,
+                &self.scanner.width_rules,
+            ) {
                 Ok((shapes, skipped)) => {
                     self.skipped.add(skipped);
                     self.pending = shapes.into();

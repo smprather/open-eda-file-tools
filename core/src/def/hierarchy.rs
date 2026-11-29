@@ -1,16 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{
-    BATCH_SIZE, ColumnKind, ColumnSpec, DefScanner, InstanceBBox, Lexer, MacroDef, RowRenderer,
-    expect_text, for_each_batch, load_lef_macros, parse_components_scaled, write_instance_csv_rows,
+    BATCH_SIZE, ColumnKind, ColumnSpec, DefScanner, InstanceBBox, MacroDef, RowRenderer,
+    for_each_batch, load_lef_macros, parse_components_scaled, write_instance_csv_rows,
     write_instance_table_rows,
 };
-use crate::{Error, input};
+use crate::{Error, Orient, input};
 
 type Bounds = [i64; 4];
 
@@ -35,7 +35,7 @@ struct Definition {
 #[derive(Debug)]
 struct LocalInstance {
     bbox: InstanceBBox,
-    orientation: Orientation,
+    orientation: Orient,
     child: Option<usize>,
 }
 
@@ -139,7 +139,8 @@ pub fn read_def_hierarchy(
                 })?;
                 instances.extend(rows.into_iter().map(|row| LocalInstance {
                     child: blocks.get(row.macro_name).copied(),
-                    orientation: Orientation::from_name(row.orient),
+                    orientation:
+                        Orient::from_name(row.orient).expect("parsed component orientation"),
                     bbox: row.to_bbox(),
                 }));
                 Ok(())
@@ -214,41 +215,6 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
         (a, b) = (b, a % b);
     }
     a
-}
-
-pub(super) fn read_die_area<R: Read>(lexer: &mut Lexer<R>) -> io::Result<Bounds> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DEF DIEAREA");
-    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
-    let mut points = 0;
-    loop {
-        let token = lexer.next_token()?.ok_or_else(invalid)?;
-        if token.text == ";" {
-            break;
-        }
-        if token.text != "(" {
-            return Err(invalid());
-        }
-        let x = lexer
-            .next_token()?
-            .and_then(|t| t.text.parse::<i64>().ok())
-            .ok_or_else(invalid)?;
-        let y = lexer
-            .next_token()?
-            .and_then(|t| t.text.parse::<i64>().ok())
-            .ok_or_else(invalid)?;
-        expect_text(lexer, ")")?;
-        bounds = [
-            bounds[0].min(x),
-            bounds[1].min(y),
-            bounds[2].max(x),
-            bounds[3].max(y),
-        ];
-        points += 1;
-    }
-    if points < 2 || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
-        return Err(invalid());
-    }
-    Ok(bounds)
 }
 
 fn validate_acyclic(definitions: &[Definition]) -> Result<(), Error> {
@@ -378,7 +344,7 @@ impl DefHierarchy {
                 next: 0,
                 prefix: String::new(),
                 transform: Transform {
-                    orientation: Orientation::IDENTITY,
+                    orientation: Orient::N,
                     offset: [0, 0],
                 },
             }],
@@ -386,60 +352,9 @@ impl DefHierarchy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Orientation([[i8; 2]; 2]);
-
-const ORIENTATIONS: [(&str, Orientation); 8] = [
-    ("N", Orientation::IDENTITY),
-    ("S", Orientation([[-1, 0], [0, -1]])),
-    ("E", Orientation([[0, 1], [-1, 0]])),
-    ("W", Orientation([[0, -1], [1, 0]])),
-    ("FN", Orientation([[-1, 0], [0, 1]])),
-    ("FS", Orientation([[1, 0], [0, -1]])),
-    ("FE", Orientation([[0, -1], [-1, 0]])),
-    ("FW", Orientation([[0, 1], [1, 0]])),
-];
-
-impl Orientation {
-    const IDENTITY: Self = Self([[1, 0], [0, 1]]);
-
-    fn from_name(name: &str) -> Self {
-        ORIENTATIONS
-            .iter()
-            .find(|(value, _)| *value == name)
-            .unwrap()
-            .1
-    }
-
-    fn name(self) -> &'static str {
-        ORIENTATIONS
-            .iter()
-            .find(|(_, value)| *value == self)
-            .unwrap()
-            .0
-    }
-
-    fn compose(self, child: Self) -> Self {
-        Self(std::array::from_fn(|i| {
-            std::array::from_fn(|j| self.0[i][0] * child.0[0][j] + self.0[i][1] * child.0[1][j])
-        }))
-    }
-
-    fn point(self, x: i64, y: i64) -> [i128; 2] {
-        self.0
-            .map(|[a, b]| i128::from(a) * i128::from(x) + i128::from(b) * i128::from(y))
-    }
-
-    fn bounds(self, [llx, lly, urx, ury]: Bounds) -> [i128; 4] {
-        let [x1, y1] = self.point(llx, lly);
-        let [x2, y2] = self.point(urx, ury);
-        [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Transform {
-    orientation: Orientation,
+    orientation: Orient,
     offset: [i128; 2],
 }
 
@@ -473,7 +388,7 @@ impl Iterator for HierarchicalInstanceIter {
             let instance = format!("{}{}", frame.prefix, row.bbox.instance);
             let orient = frame.transform.orientation.compose(row.orientation);
             let [x, y] = frame.transform.offset;
-            let [llx, lly, urx, ury] = frame.transform.orientation.bounds([
+            let [llx, lly, urx, ury] = frame.transform.orientation.transform_bounds([
                 row.bbox.llx,
                 row.bbox.lly,
                 row.bbox.urx,
@@ -488,7 +403,8 @@ impl Iterator for HierarchicalInstanceIter {
                 .into()));
             };
             if let Some(child) = row.child {
-                let [child_llx, child_lly, _, _] = orient.bounds(definitions[child].die.unwrap());
+                let [child_llx, child_lly, _, _] =
+                    orient.transform_bounds(definitions[child].die.unwrap());
                 self.stack.push(Frame {
                     definition: child,
                     next: 0,
@@ -503,7 +419,7 @@ impl Iterator for HierarchicalInstanceIter {
                 instance,
                 macro_name: row.bbox.macro_name.clone(),
                 status: row.bbox.status.clone(),
-                orient: orient.name().to_owned(),
+                orient: orient.as_str().to_owned(),
                 llx,
                 lly,
                 urx,

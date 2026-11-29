@@ -209,8 +209,12 @@ previous point without producing a shape; `MASK`, `TAPER`, `TAPERRULE` and
 `shape_type = "RECT"` row with `width` 0 and its normalized corners in
 `x1,y1,x2,y2`; so does a net-level `+ RECT layer pt pt`, whose
 `route_status` comes from a bare status right before it (DEF 5.8
-`+ FIXED + RECT ...`) and is `ROUTED` otherwise. Regular-net wire `width` is
-always 0 — widths come from technology LEF, which this command does not read.
+`+ FIXED + RECT ...`) and is `ROUTED` otherwise. When a regular-net width is
+available from a DEF nondefault or taper rule, terminals default to half that
+width. Fractional rule widths round to the nearest DBU. A regular wire with
+only a technology LEF width uses zero here.
+Special-net terminals are flush by default, with half-width extensions at
+orthogonal bends. Explicit point extensions take precedence.
 
 Pieces the reader cannot place on a layer are skipped and counted, never
 attributed to a guessed layer: segments after a via as `after_via` (the
@@ -225,6 +229,37 @@ the CLI prints one warning line to stderr; `write_net_shapes_csv` /
 `write_net_shapes_csv_from_cache` return the counts as a dict, and the
 `def_tools.net_shapes` iterator exposes them via `.skipped`. Cache queries
 return identical rows and counts to direct scans.
+
+## Rust physical layout API
+
+`def::read_special_nets_pdn(path, library, options)` scans a DEF once, skips
+component and special-net connection bytes, and stops after `END SPECIALNETS`.
+Pass a `lef::LibraryData` from `lef::parse_lef_with_options` to seed the layer
+stack and via masters. DEF via definitions take precedence over matching LEF
+names. Call `def::read_def_instances_and_pdn` to collect placed component boxes
+from that same stream.
+
+The result exposes design name, units, die polygon, rows, nets, wires,
+polygons, and via placements. Enable `include_pg_pins` or `include_blockages`
+to read those layers of floorplan context. The standalone
+`def::read_def_floorplan` stops at the `COMPONENTS` header, so it includes
+only sections seen before that point. Component boxes anchor the oriented
+LEF `SIZE` boundary at the DEF location. When placing raw LEF port or
+obstruction geometry, pass the LEF `ORIGIN` to `Orient` along with the
+placement and size.
+
+Wire bounds and attributes use separate arrays. `PdnWireTable::bounds` gives
+contiguous boxes for spatial indexing, and `iter` yields rows with numeric
+layer and net IDs, sparse polygon references, and diagonal centerlines.
+Via array steps are in die axes. Use `PdnViaPlacement::try_overall_bbox` for
+checked bounds and `cuts` to enumerate cut boxes lazily. A missing via
+master increments `unresolved_vias`. Segments with an unresolved route layer
+are counted in `skipped.after_via`.
+
+The readers accept plain, gzip, and application-decoded DEF through the
+[Rust input opener](ai-api.md#physical-layout-and-power-distribution).
+Long special routes are parsed in the configured thread pool. Output order
+follows the source independently of thread count.
 
 ## Performance and CPU use
 

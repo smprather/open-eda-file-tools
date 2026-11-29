@@ -681,6 +681,59 @@ count only their respective layer kinds. Layer dimensions are in microns. A
 single `PITCH` or `OFFSET` value applies to both axes. `spacing_um` contains the
 first unqualified `SPACING` value when present.
 
+### Physical layout and power distribution
+
+```rust
+use open_eda_file_tools_core::{Orient, def, lef};
+
+let tech = lef::parse_lef_with_options(&lef_paths, &lef::LefParseOptions {
+    pin_geometry: lef::PinGeometryFilter::PowerGroundOnly,
+    parse_obs: lef::ObsFilter::MacroBlockOnly,
+    ..Default::default()
+})?;
+let fixed_or_generated = tech.via("V12");      // Option<&lef::ViaDef>, in microns
+let generated_rule = tech.via_rule("V12_RULE"); // Option<&lef::ViaRule>
+let obstructions = tech.macro_by_name("RAM").map(|m| m.obstructions());
+
+let opts = def::PdnParseOptions {
+    use_filter: Some(vec![def::NetUse::Power, def::NetUse::Ground]),
+    include_followpins: false,
+    include_pg_pins: true,
+    include_blockages: true,
+    ..Default::default()
+};
+let pdn = def::read_special_nets_pdn(def_path, Some(&tech), &opts)?;
+let (instances, pdn) = def::read_def_instances_and_pdn(def_path, &tech, &opts)?;
+let header = def::read_def_floorplan(def_path)?; // stops at COMPONENTS
+for wire in pdn.wires.iter() {
+    let layer = pdn.layer_name(wire.layer_id);
+    let net = pdn.net(wire.net_id);
+    let bounds = wire.bbox();
+}
+for via in &pdn.via_placements {
+    let bounds = via.try_overall_bbox(&pdn.via_table);
+    for cut in via.cuts(&pdn.via_table) {
+        // cut.layer, cut.bbox, cut.mask
+    }
+}
+// Raw LEF geometry converted to DBU, then transformed at the DEF placement.
+let shape = Orient::FN.transform_rect(rect_dbu, placement, origin_dbu, size_dbu);
+```
+
+`LefParseOptions` enables layer and via collection by default. Pin metadata is
+available with every geometry filter. Selected ports and obstructions expose
+rectangles and polygons in microns. LEF vias retain layer geometry, routing
+transitions, and compact cut arrays. DEF via definitions override matching LEF
+masters and use DEF database units throughout the PDN.
+
+Both PDN readers stop at `END SPECIALNETS`. They return compact wire bounds,
+status, shape, layer and net IDs, and per-net metadata. Polygon vertices and
+diagonal centerlines are available for rendering. Via placements retain array
+dimensions and steps. The combined reader also resolves placed components in
+the same stream. The header reader returns floorplan statements encountered
+before `COMPONENTS`. The PDN readers can collect PG pins and blockages later in
+the file. See [DEF physical layout](def.md#rust-physical-layout-api).
+
 Rust applications can register a custom opener before starting any readers.
 `input::set_stream_opener` accepts a boxed `input::StreamOpener`, a `Send + Sync`
 callback that receives `&Path` and returns `io::Result<Option<Box<dyn Read + Send>>>`.

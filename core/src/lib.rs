@@ -15,9 +15,12 @@ pub mod def;
 pub mod input;
 pub mod lef;
 pub mod liberty;
+mod orient;
 pub mod pex;
 pub mod sdc;
 pub mod threads;
+
+pub use orient::Orient;
 
 /// A plain failure from the core API. A failure that surfaced as an
 /// `io::Error` keeps it (and so its `ErrorKind`); every other failure is its

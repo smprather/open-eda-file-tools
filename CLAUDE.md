@@ -385,9 +385,11 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   COMPONENTS section, once nets were resolved, is an error naming the byte, in
   the DEF-backed readers and in cache creation alike. Clock trace, clock-object resolution
   and `clock-instances` all run on it; do not add per-connection strings.
-- **All route geometry comes from one state machine.** `parse_net_shapes_record`
+- **Single-net scans and the cache share route geometry.** `parse_net_shapes_record`
   (`core/src/def.rs`) drives the direct scan, the Python iterator and the cache
-  query. `read_route_point` resolves `*` against the previous point (an error
+  query. The optional `width_rules.bin` sidecar preserves DEF nondefault and
+  taper-rule widths and older caches can be opened without it.
+  `read_route_point` resolves `*` against the previous point (an error
   when there is none), optional extension values, `VIRTUAL` (previous point
   updated, no shape) and `MASK`; `RECT ( dx dy dx dy )` deltas and net-level
   `+ RECT layer pt pt` both yield `shape_type = "RECT"` rows with normalized
@@ -402,7 +404,11 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   `+ FIXED + RECT ...`) starts no path: it is the `route_status` of the next
   `+ RECT`/`+ POLYGON`/`+ VIA` only, and a `+ RECT` without one is `ROUTED`,
   as in the DEF reference parser (`def.y`). Bare words outside a path are
-  ignored. Coordinate arithmetic is checked: out-of-range values are errors
+  ignored. The compact Rust PDN parser shares point and wire-bound arithmetic,
+  resolves via transitions with the unified via table, and stores polygons,
+  diagonal endpoints, and via arrays without expanding them. It stops at
+  `END SPECIALNETS` and merges independent route chunks in source order.
+  Coordinate arithmetic is checked: out-of-range values are errors
   naming the DEF byte, never wrapped.
 - **`__version__` is the installed distribution version, with no git fallback.**
   CalVer releases (`YYYY.M.D`, same-day `YYYY.M.D.N`) ship the release version

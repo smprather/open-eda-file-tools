@@ -15,6 +15,7 @@ use rayon::prelude::*;
 
 use super::layer::{LayerData, LayerDirection, LayerKind, LayerStack};
 use super::lexer::{Lexer, Token, open_input};
+use super::via::{ViaDef, ViaRule, parse_generated_rule, parse_geometry, parse_via};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -35,7 +36,7 @@ impl fmt::Display for LefError {
     }
 }
 
-fn value_error<T>(msg: String) -> LefResult<T> {
+pub(super) fn value_error<T>(msg: String) -> LefResult<T> {
     Err(LefError::Value(msg))
 }
 
@@ -57,7 +58,7 @@ impl From<LefError> for crate::Error {
     }
 }
 
-type LefResult<T> = Result<T, LefError>;
+pub(super) type LefResult<T> = Result<T, LefError>;
 
 /// `"cells.lef: MACRO BUF "` or `"cells.lef: MACRO BUF PIN A: "`.
 fn context(path: &Path, macro_name: &str, pin_name: Option<&str>) -> String {
@@ -76,6 +77,8 @@ fn context(path: &Path, macro_name: &str, pin_name: Option<&str>) -> String {
 pub struct RectData {
     /// LEF layer name.
     pub layer: String,
+    /// Mask number, when present and collected by the options-based parser.
+    pub mask: Option<u8>,
     /// Lower x coordinate.
     pub x0: f64,
     /// Lower y coordinate.
@@ -86,12 +89,24 @@ pub struct RectData {
     pub y1: f64,
 }
 
-/// One LEF `PORT` group.
+/// A pin-port or obstruction polygon in LEF microns.
+#[derive(Debug)]
+pub struct PolygonData {
+    pub layer: String,
+    pub mask: Option<u8>,
+    /// Lower x, lower y, upper x, upper y.
+    pub bbox: [f64; 4],
+    pub points: Vec<(f64, f64)>,
+}
+
+/// One LEF `PORT` or `OBS` group.
 #[derive(Debug, Default)]
 pub struct PortData {
     /// Supported `RECT` geometries in file order.
     pub rects: Vec<Arc<RectData>>,
-    /// Whether the port contained geometry the parser skipped.
+    /// Supported `POLYGON` geometries in file order.
+    pub polygons: Vec<PolygonData>,
+    /// Whether the group contained geometry the parser skipped.
     pub unsupported: bool,
 }
 
@@ -121,12 +136,13 @@ pub struct MacroData {
     pub origin_x: f64,
     /// Origin y coordinate, or zero if omitted.
     pub origin_y: f64,
-    /// Uppercase `CLASS` and optional subclass, populated by the metadata reader.
+    /// Uppercase `CLASS` and optional subclass, when collected.
     pub class: Option<String>,
-    /// Name from the first `SITE` statement, populated by the metadata reader.
+    /// Name from the first `SITE` statement, when collected.
     pub site: Option<String>,
     pins: Vec<Arc<PinData>>,
     pin_index: HashMap<String, usize>,
+    obstructions: Vec<PortData>,
 }
 
 impl MacroData {
@@ -138,6 +154,11 @@ impl MacroData {
     /// Look up a pin by its case-sensitive LEF name.
     pub fn pin(&self, name: &str) -> Option<&Arc<PinData>> {
         self.pin_index.get(name).map(|&index| &self.pins[index])
+    }
+
+    /// Collected `OBS` groups in LEF declaration order.
+    pub fn obstructions(&self) -> &[PortData] {
+        &self.obstructions
     }
 }
 
@@ -152,7 +173,7 @@ pub struct SiteData {
     pub height: f64,
 }
 
-/// Cell macros and any collected sites and layers from one or more LEF files.
+/// Cell macros and collected sites, layers, vias and rules from one or more LEF files.
 #[derive(Debug, Default)]
 pub struct LibraryData {
     macros: Vec<Arc<MacroData>>,
@@ -161,6 +182,10 @@ pub struct LibraryData {
     sites: Vec<SiteData>,
     site_index: HashMap<String, usize>,
     layer_stack: LayerStack,
+    vias: Vec<ViaDef>,
+    via_index: HashMap<String, usize>,
+    via_rules: Vec<ViaRule>,
+    via_rule_index: HashMap<String, usize>,
 }
 
 impl LibraryData {
@@ -202,6 +227,28 @@ impl LibraryData {
         self.layer_stack.get(name)
     }
 
+    /// Vias in first-seen order, with the last definition of each name.
+    pub fn vias(&self) -> &[ViaDef] {
+        &self.vias
+    }
+
+    /// Look up a collected via by its case-sensitive LEF name.
+    pub fn via(&self, name: &str) -> Option<&ViaDef> {
+        self.via_index.get(name).map(|&index| &self.vias[index])
+    }
+
+    /// Generating rules in first-seen order, with the last definition of each name.
+    pub fn via_rules(&self) -> &[ViaRule] {
+        &self.via_rules
+    }
+
+    /// Look up a collected generating rule by its case-sensitive LEF name.
+    pub fn via_rule(&self, name: &str) -> Option<&ViaRule> {
+        self.via_rule_index
+            .get(name)
+            .map(|&index| &self.via_rules[index])
+    }
+
     fn insert_site(&mut self, site: SiteData) {
         if let Some(&index) = self.site_index.get(&site.name) {
             self.sites[index] = site;
@@ -235,7 +282,7 @@ impl LibraryData {
 // Lexer wrapper with single-token pushback
 // ---------------------------------------------------------------------------
 
-struct LefLexer<R: Read> {
+pub(super) struct LefLexer<R: Read> {
     lexer: Lexer<R>,
     pushed: Option<Token>,
 }
@@ -259,7 +306,7 @@ impl<R: Read> LefLexer<R> {
         self.pushed = Some(token);
     }
 
-    fn required(&mut self, missing: impl FnOnce() -> String) -> LefResult<Token> {
+    pub(super) fn required(&mut self, missing: impl FnOnce() -> String) -> LefResult<Token> {
         match self.next()? {
             Some(token) => Ok(token),
             None => value_error(missing()),
@@ -277,7 +324,7 @@ impl<R: Read> LefLexer<R> {
     }
 
     /// Skip the remainder of a statement after consuming its keyword.
-    fn skip_statement(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
+    pub(super) fn skip_statement(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
         debug_assert!(self.pushed.is_none());
         match self.lexer.skip_until_semicolon() {
             Ok(()) => Ok(()),
@@ -286,7 +333,7 @@ impl<R: Read> LefLexer<R> {
         }
     }
 
-    fn skip_extension(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
+    pub(super) fn skip_extension(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
         while let Some(token) = self.next()? {
             if token.is_keyword("ENDEXT") {
                 return Ok(());
@@ -315,11 +362,54 @@ impl<R: Read> LefLexer<R> {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// Pin ports to collect alongside macro and pin metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinGeometryFilter {
+    #[default]
+    None,
+    /// Ports of pins explicitly marked `USE POWER` or `USE GROUND`.
+    PowerGroundOnly,
+    /// All ports on macros with class `BLOCK`, `RING` or `PAD`.
+    MacroBlockOnly,
+    All,
+}
+
+/// Macro obstruction geometry to collect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObsFilter {
+    #[default]
+    None,
+    /// Obstructions on macros with class `BLOCK`, `RING` or `PAD`.
+    MacroBlockOnly,
+    All,
+}
+
+/// Selects technology data and macro geometry for the options-based LEF reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LefParseOptions {
+    pub parse_layers: bool,
+    pub parse_vias: bool,
+    pub pin_geometry: PinGeometryFilter,
+    pub parse_obs: ObsFilter,
+}
+
+impl Default for LefParseOptions {
+    fn default() -> Self {
+        Self {
+            parse_layers: true,
+            parse_vias: true,
+            pin_geometry: PinGeometryFilter::None,
+            parse_obs: ObsFilter::None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MacroMode {
     Full,
     Dimensions,
     Metadata { include_pins: bool },
+    Targeted(LefParseOptions),
 }
 
 /// Parse `paths` in order.
@@ -393,9 +483,16 @@ struct MetadataFile {
     macros: Vec<MacroData>,
     sites: Vec<SiteData>,
     layers: Vec<LayerData>,
+    vias: Vec<ViaDef>,
+    via_rules: Vec<ViaRule>,
 }
 
-fn parse_metadata_file(path: &Path, mode: MacroMode) -> LefResult<MetadataFile> {
+fn parse_metadata_file(
+    path: &Path,
+    mode: MacroMode,
+    parse_layers: bool,
+    parse_vias: bool,
+) -> LefResult<MetadataFile> {
     let parse = || {
         let input = open_input(path).map_err(LefError::Io)?;
         let mut lexer = LefLexer::new(input);
@@ -411,11 +508,27 @@ fn parse_metadata_file(path: &Path, mode: MacroMode) -> LefResult<MetadataFile> 
                     let name = group_name(&mut lexer, path, "SITE")?;
                     file.sites.push(parse_site_body(&mut lexer, path, name)?);
                 }
-                "LAYER" => {
+                "LAYER" if parse_layers => {
                     let name = group_name(&mut lexer, path, "LAYER")?;
                     file.layers.push(parse_layer_body(&mut lexer, path, name)?);
                 }
-                "VIA" | "VIARULE" | "NONDEFAULTRULE" | "ARRAY" => {
+                "VIA" if parse_vias => {
+                    let name = group_name(&mut lexer, path, "VIA")?;
+                    file.vias.push(parse_via(&mut lexer, path, name)?);
+                }
+                "VIARULE" if parse_vias => {
+                    let name = group_name(&mut lexer, path, "VIARULE")?;
+                    let first = lexer
+                        .required(|| format!("{}: unterminated VIARULE {name}", path.display()))?;
+                    if first.is_keyword("GENERATE") {
+                        file.via_rules
+                            .push(parse_generated_rule(&mut lexer, path, name)?);
+                    } else {
+                        lexer.push(first);
+                        skip_named_metadata_group(&mut lexer, path, "VIARULE", Some(&name))?;
+                    }
+                }
+                "LAYER" | "VIA" | "VIARULE" | "NONDEFAULTRULE" | "ARRAY" => {
                     let name = group_name(&mut lexer, path, &token.text)?;
                     skip_named_metadata_group(&mut lexer, path, &token.text, Some(&name))?;
                 }
@@ -454,7 +567,11 @@ fn parse_metadata_file(path: &Path, mode: MacroMode) -> LefResult<MetadataFile> 
     })
 }
 
-fn group_name<R: Read>(lexer: &mut LefLexer<R>, path: &Path, kind: &str) -> LefResult<String> {
+pub(super) fn group_name<R: Read>(
+    lexer: &mut LefLexer<R>,
+    path: &Path,
+    kind: &str,
+) -> LefResult<String> {
     let missing = || format!("{}: expected name after {kind}", path.display());
     let token = lexer.required(missing)?;
     if token.is_keyword(";") {
@@ -660,7 +777,7 @@ fn parse_macro_body<R: Read>(
     mode: MacroMode,
 ) -> LefResult<MacroData> {
     let ctx = || context(path, macro_name, None);
-    let metadata = matches!(mode, MacroMode::Metadata { .. });
+    let metadata = matches!(mode, MacroMode::Metadata { .. } | MacroMode::Targeted(_));
     let mut size = None;
     let mut origin_x = 0.0f64;
     let mut origin_y = 0.0f64;
@@ -668,6 +785,9 @@ fn parse_macro_body<R: Read>(
     let mut site = None;
     let mut pins: Vec<Arc<PinData>> = Vec::new();
     let mut pin_index: HashMap<String, usize> = HashMap::new();
+    let mut obstructions = Vec::new();
+    let mut deferred_pins = Vec::new();
+    let mut deferred_obs = Vec::new();
 
     loop {
         let Some(token) = lexer.next()? else {
@@ -682,10 +802,28 @@ fn parse_macro_body<R: Read>(
                 .required(|| format!("{}expected pin name after PIN", ctx()))?
                 .text;
             match mode {
-                MacroMode::Full | MacroMode::Metadata { include_pins: true } => {
-                    let pin = parse_pin_body(lexer, path, macro_name, &pin_name, !metadata)?;
+                MacroMode::Full
+                | MacroMode::Metadata { include_pins: true }
+                | MacroMode::Targeted(_) => {
+                    let pin_mode = match mode {
+                        MacroMode::Full => PinMode::Legacy,
+                        MacroMode::Targeted(opts) => match opts.pin_geometry {
+                            PinGeometryFilter::None => PinMode::Geometry(GeometryMode::Skip),
+                            PinGeometryFilter::All => PinMode::Geometry(GeometryMode::Full),
+                            PinGeometryFilter::PowerGroundOnly => PinMode::PowerGround,
+                            PinGeometryFilter::MacroBlockOnly => {
+                                PinMode::Geometry(block_geometry_mode(class.as_deref()))
+                            }
+                        },
+                        _ => PinMode::Geometry(GeometryMode::Skip),
+                    };
+                    let (pin, deferred) =
+                        parse_pin_body(lexer, path, macro_name, &pin_name, pin_mode)?;
                     if pin_index.contains_key(&pin.name) {
                         return value_error(format!("{}duplicate PIN {}", ctx(), pin.name));
+                    }
+                    if !deferred.is_empty() {
+                        deferred_pins.push((pins.len(), deferred));
                     }
                     pin_index.insert(pin.name.clone(), pins.len());
                     pins.push(Arc::new(pin));
@@ -704,7 +842,21 @@ fn parse_macro_body<R: Read>(
             continue;
         }
         if token.text.eq_ignore_ascii_case("OBS") || token.text.eq_ignore_ascii_case("DENSITY") {
-            if metadata {
+            if token.is_keyword("OBS")
+                && let MacroMode::Targeted(opts) = mode
+            {
+                let obs_ctx = || format!("{}OBS: ", ctx());
+                let geometry = match opts.parse_obs {
+                    ObsFilter::None => GeometryMode::Skip,
+                    ObsFilter::All => GeometryMode::Full,
+                    ObsFilter::MacroBlockOnly => block_geometry_mode(class.as_deref()),
+                };
+                if let Some(obs) =
+                    read_geometry_group(lexer, &obs_ctx, geometry, &mut deferred_obs)?
+                {
+                    obstructions.push(obs);
+                }
+            } else if metadata {
                 skip_metadata_group(lexer, None, &|| format!("{}{}: ", ctx(), token.text))?;
             } else {
                 consume_group(lexer, None, path, &token.text, macro_name)?;
@@ -745,6 +897,21 @@ fn parse_macro_body<R: Read>(
         }
     }
 
+    if class.as_deref().is_some_and(is_block_class) {
+        for (index, groups) in deferred_pins {
+            let pin = Arc::get_mut(&mut pins[index]).expect("pin is owned by this macro");
+            let pin_ctx = || context(path, macro_name, Some(&pin.name));
+            for geometry in parse_captured_geometry(groups, &pin_ctx)? {
+                pin.ports.push(Arc::new(geometry));
+            }
+        }
+        if !deferred_obs.is_empty() {
+            let obs_ctx = || format!("{}OBS: ", ctx());
+            let mut prefix = parse_captured_geometry(deferred_obs, &obs_ctx)?;
+            prefix.append(&mut obstructions);
+            obstructions = prefix;
+        }
+    }
     let Some((width, height)) = size else {
         return value_error(format!("{}missing SIZE", ctx()));
     };
@@ -758,6 +925,7 @@ fn parse_macro_body<R: Read>(
         site,
         pins,
         pin_index,
+        obstructions,
     })
 }
 
@@ -793,17 +961,168 @@ fn parse_class<R: Read>(lexer: &mut LefLexer<R>, ctx: &impl Fn() -> String) -> L
     }
 }
 
+#[derive(Clone, Copy)]
+enum GeometryMode {
+    Skip,
+    Full,
+    Deferred,
+}
+
+#[derive(Clone, Copy)]
+enum PinMode {
+    Legacy,
+    Geometry(GeometryMode),
+    PowerGround,
+}
+
+fn is_block_class(class: &str) -> bool {
+    matches!(
+        class.split_ascii_whitespace().next(),
+        Some("BLOCK" | "RING" | "PAD")
+    )
+}
+
+fn block_geometry_mode(class: Option<&str>) -> GeometryMode {
+    match class {
+        Some(class) if is_block_class(class) => GeometryMode::Full,
+        Some(_) => GeometryMode::Skip,
+        None => GeometryMode::Deferred,
+    }
+}
+
+fn read_geometry_group<R: Read>(
+    lexer: &mut LefLexer<R>,
+    ctx: &impl Fn() -> String,
+    mode: GeometryMode,
+    pending: &mut Vec<Vec<u8>>,
+) -> LefResult<Option<PortData>> {
+    match mode {
+        GeometryMode::Skip => skip_metadata_group(lexer, None, ctx)?,
+        GeometryMode::Full => return parse_geometry_group(lexer, ctx).map(Some),
+        GeometryMode::Deferred => pending.push(capture_geometry_group(lexer, ctx)?),
+    }
+    Ok(None)
+}
+
+/// Preserve raw statements until their macro class or pin use is known.
+fn capture_geometry_group<R: Read>(
+    lexer: &mut LefLexer<R>,
+    ctx: &impl Fn() -> String,
+) -> LefResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    loop {
+        let token = lexer.required(|| format!("{}missing END", ctx()))?;
+        if token.is_keyword("END") {
+            bytes.extend_from_slice(b"END");
+            return Ok(bytes);
+        }
+        if token.is_keyword("BEGINEXT") {
+            lexer.skip_extension(|| format!("{}unterminated BEGINEXT", ctx()))?;
+        } else if !token.is_keyword(";") {
+            bytes.extend_from_slice(token.text.as_bytes());
+            bytes.push(b' ');
+            lexer
+                .lexer
+                .read_until_semicolon(&mut bytes)
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::UnexpectedEof {
+                        LefError::Value(format!("{}unterminated {} statement", ctx(), token.text))
+                    } else {
+                        LefError::Io(err)
+                    }
+                })?;
+            bytes.push(b';');
+        }
+    }
+}
+
+fn parse_captured_geometry(
+    groups: Vec<Vec<u8>>,
+    ctx: &impl Fn() -> String,
+) -> LefResult<Vec<PortData>> {
+    groups
+        .into_iter()
+        .map(|bytes| {
+            let mut lexer = LefLexer {
+                lexer: Lexer::with_buffer_limit(bytes.as_slice(), bytes.len()),
+                pushed: None,
+            };
+            parse_geometry_group(&mut lexer, ctx)
+        })
+        .collect()
+}
+
+fn parse_geometry_group<R: Read>(
+    lexer: &mut LefLexer<R>,
+    ctx: &impl Fn() -> String,
+) -> LefResult<PortData> {
+    let mut data = PortData::default();
+    let mut layer = None;
+    loop {
+        let token = lexer.required(|| format!("{}missing END", ctx()))?;
+        let missing = || format!("{}unterminated {} statement", ctx(), token.text);
+        if token.is_keyword("END") {
+            return Ok(data);
+        }
+        if token.is_keyword("LAYER") {
+            let name = lexer.required(|| format!("{}expected LAYER name", ctx()))?;
+            if name.is_keyword(";") {
+                return value_error(format!("{}expected LAYER name", ctx()));
+            }
+            layer = Some(name.text);
+            lexer.skip_statement(missing)?;
+        } else if token.is_keyword("RECT") || token.is_keyword("POLYGON") {
+            let Some(layer) = layer.as_ref() else {
+                return value_error(format!("{}{} appears before LAYER", ctx(), token.text));
+            };
+            let kind = if token.is_keyword("RECT") {
+                "RECT"
+            } else {
+                "POLYGON"
+            };
+            let Some(shape) = parse_geometry(lexer, ctx, kind)? else {
+                data.unsupported = true;
+                continue;
+            };
+            if shape.points.is_empty() {
+                let [x0, y0, x1, y1] = shape.bbox;
+                data.rects.push(Arc::new(RectData {
+                    layer: layer.clone(),
+                    mask: shape.mask,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                }));
+            } else {
+                data.polygons.push(PolygonData {
+                    layer: layer.clone(),
+                    mask: shape.mask,
+                    bbox: shape.bbox,
+                    points: shape.points,
+                });
+            }
+        } else if token.is_keyword("BEGINEXT") {
+            lexer.skip_extension(missing)?;
+        } else if !token.is_keyword(";") {
+            data.unsupported |= token.is_keyword("PATH") || token.is_keyword("VIA");
+            lexer.skip_statement(missing)?;
+        }
+    }
+}
+
 fn parse_pin_body<R: Read>(
     lexer: &mut LefLexer<R>,
     path: &Path,
     macro_name: &str,
     pin_name: &str,
-    collect_ports: bool,
-) -> LefResult<PinData> {
+    mode: PinMode,
+) -> LefResult<(PinData, Vec<Vec<u8>>)> {
     let ctx = || context(path, macro_name, Some(pin_name));
     let mut direction: Option<String> = None;
     let mut use_kind: Option<String> = None;
     let mut ports: Vec<Arc<PortData>> = Vec::new();
+    let mut deferred = Vec::new();
 
     loop {
         let Some(token) = lexer.next()? else {
@@ -814,10 +1133,22 @@ fn parse_pin_body<R: Read>(
             break;
         }
         if token.text.eq_ignore_ascii_case("PORT") {
-            if collect_ports {
-                ports.push(Arc::new(parse_port_body(lexer, &ctx)?));
-            } else {
-                skip_metadata_group(lexer, None, &|| format!("{}PORT ", ctx()))?;
+            match mode {
+                PinMode::Legacy => ports.push(Arc::new(parse_port_body(lexer, &ctx)?)),
+                _ => {
+                    let geometry = match mode {
+                        PinMode::Geometry(geometry) => geometry,
+                        PinMode::PowerGround => match use_kind.as_deref() {
+                            Some("power" | "ground") => GeometryMode::Full,
+                            Some(_) => GeometryMode::Skip,
+                            None => GeometryMode::Deferred,
+                        },
+                        PinMode::Legacy => unreachable!(),
+                    };
+                    if let Some(port) = read_geometry_group(lexer, &ctx, geometry, &mut deferred)? {
+                        ports.push(Arc::new(port));
+                    }
+                }
             }
             continue;
         }
@@ -834,7 +1165,7 @@ fn parse_pin_body<R: Read>(
             continue;
         }
         let missing = || format!("{}unterminated {} statement", ctx(), token.text);
-        if collect_ports {
+        if matches!(mode, PinMode::Legacy) {
             lexer.consume_statement(missing)?;
         } else if token.is_keyword("BEGINEXT") {
             lexer.skip_extension(missing)?;
@@ -843,12 +1174,26 @@ fn parse_pin_body<R: Read>(
         }
     }
 
-    Ok(PinData {
-        name: pin_name.to_string(),
-        direction,
-        use_kind,
-        ports,
-    })
+    if matches!(mode, PinMode::PowerGround) && !deferred.is_empty() {
+        let groups = std::mem::take(&mut deferred);
+        if matches!(use_kind.as_deref(), Some("power" | "ground")) {
+            let mut prefix: Vec<_> = parse_captured_geometry(groups, &ctx)?
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            prefix.append(&mut ports);
+            ports = prefix;
+        }
+    }
+    Ok((
+        PinData {
+            name: pin_name.to_string(),
+            direction,
+            use_kind,
+            ports,
+        },
+        deferred,
+    ))
 }
 
 fn parse_port_body<R: Read, F: Fn() -> String>(
@@ -893,6 +1238,7 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
             lexer.consume_statement(|| format!("{}unterminated RECT", ctx()))?;
             rects.push(Arc::new(RectData {
                 layer: layer_name.to_string(),
+                mask: None,
                 x0: x0.min(x1),
                 y0: y0.min(y1),
                 x1: x0.max(x1),
@@ -911,7 +1257,11 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
         lexer.consume_statement(|| format!("{}unterminated {} statement", ctx(), token.text))?;
     }
 
-    Ok(PortData { rects, unsupported })
+    Ok(PortData {
+        rects,
+        unsupported,
+        ..PortData::default()
+    })
 }
 
 /// Skip the `PROPERTYDEFINITIONS` section without interpreting it.
@@ -981,12 +1331,21 @@ fn consume_group<R: Read>(
     }
 }
 
-fn parse_number<R: Read, F: Fn() -> String>(
+pub(super) fn parse_number<R: Read, F: Fn() -> String>(
     lexer: &mut LefLexer<R>,
     ctx: &F,
     what: &str,
 ) -> LefResult<f64> {
-    let mut token = lexer.required(|| format!("{}expected {what}", ctx()))?;
+    let token = lexer.required(|| format!("{}expected {what}", ctx()))?;
+    parse_number_token(lexer, token, ctx, what)
+}
+
+pub(super) fn parse_number_token<R: Read, F: Fn() -> String>(
+    lexer: &mut LefLexer<R>,
+    mut token: Token,
+    ctx: &F,
+    what: &str,
+) -> LefResult<f64> {
     // The shared lexer treats '+' as a DEF delimiter. In a LEF number it
     // can also be an exponent sign adjacent to the mantissa's E.
     if token.text.ends_with(['E', 'e'])
@@ -1185,9 +1544,41 @@ pub fn parse_cell_lef_metadata(
     paths: &[PathBuf],
     include_pins: bool,
 ) -> Result<LibraryData, crate::Error> {
+    parse_metadata_library(paths, MacroMode::Metadata { include_pins }, true, false)
+}
+
+/// Read LEF paths in order and collect the selected technology and cell geometry.
+///
+/// Site, macro and pin metadata are collected in every mode. Vias use microns,
+/// and fixed-via layer roles are available when their layers are in the collected
+/// technology stack. Polygon vertices are preserved in declaration order.
+///
+/// Files parse in parallel under the process-wide thread limit. The merge
+/// follows path order. Later macros, sites, vias and generating rules replace
+/// earlier entries by name while retaining their first-seen positions. The
+/// first layer declaration supplies the layer's metadata and stack position.
+pub fn parse_lef_with_options(
+    paths: &[PathBuf],
+    opts: &LefParseOptions,
+) -> Result<LibraryData, crate::Error> {
+    parse_metadata_library(
+        paths,
+        MacroMode::Targeted(*opts),
+        opts.parse_layers,
+        opts.parse_vias,
+    )
+}
+
+fn parse_metadata_library(
+    paths: &[PathBuf],
+    mode: MacroMode,
+    parse_layers: bool,
+    parse_vias: bool,
+) -> Result<LibraryData, crate::Error> {
     let mut library = LibraryData::default();
-    let mode = MacroMode::Metadata { include_pins };
-    let files = parse_lef_files(paths, |path| parse_metadata_file(path, mode));
+    let files = parse_lef_files(paths, |path| {
+        parse_metadata_file(path, mode, parse_layers, parse_vias)
+    });
     for file in files {
         let file = file?;
         for data in file.macros {
@@ -1199,6 +1590,34 @@ pub fn parse_cell_lef_metadata(
         for layer in file.layers {
             library.layer_stack.insert(layer)?;
         }
+        for via in file.vias {
+            let index = *library
+                .via_index
+                .entry(via.name.clone())
+                .or_insert(library.vias.len());
+            if index == library.vias.len() {
+                library.vias.push(via);
+            } else {
+                library.vias[index] = via;
+            }
+        }
+        for rule in file.via_rules {
+            let index = *library
+                .via_rule_index
+                .entry(rule.name.clone())
+                .or_insert(library.via_rules.len());
+            if index == library.via_rules.len() {
+                library.via_rules.push(rule);
+            } else {
+                library.via_rules[index] = rule;
+            }
+        }
+    }
+    for via in &mut library.vias {
+        via.resolve_fixed_layers(&library.layer_stack);
+    }
+    for rule in &mut library.via_rules {
+        rule.order_routing_layers(&library.layer_stack);
     }
     Ok(library)
 }

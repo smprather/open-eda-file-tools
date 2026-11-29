@@ -50,9 +50,13 @@ pub struct Lexer<R: Read> {
 
 impl<R: Read> Lexer<R> {
     pub fn new(reader: R) -> Self {
+        Self::with_buffer_limit(reader, LEXER_BUF_SIZE)
+    }
+
+    pub(super) fn with_buffer_limit(reader: R, limit: usize) -> Self {
         Self {
             reader,
-            buffer: vec![0; LEXER_BUF_SIZE],
+            buffer: vec![0; limit.clamp(1, LEXER_BUF_SIZE)],
             pos: 0,
             end: 0,
             base: 0,
@@ -222,6 +226,11 @@ impl<R: Read> Lexer<R> {
     /// record continues and the caller must consume the rest.
     pub fn read_until_plus_or_semicolon(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
         self.scan_record(Some(out), true)
+    }
+
+    /// Skip a record's connection list without copying it.
+    pub(crate) fn skip_until_plus_or_semicolon(&mut self) -> io::Result<bool> {
+        self.scan_record(None, true)
     }
 
     fn scan_record(
