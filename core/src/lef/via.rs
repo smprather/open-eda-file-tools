@@ -5,6 +5,7 @@ use super::cell_lef::{
     LefLexer, LefResult, group_name, parse_number, parse_number_token, value_error,
 };
 use super::layer::LayerStack;
+use super::lexer::Token;
 
 /// A fixed or generated LEF via, with geometry in microns.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +98,8 @@ pub struct ViaRule {
     pub is_default: bool,
     pub bot_layer: String,
     pub top_layer: String,
-    pub cut_layer: String,
+    /// Cut layer, absent on obsolete two-layer generated rules.
+    pub cut_layer: Option<String>,
     pub cut_rect: Option<[f64; 4]>,
     /// Center-to-center spacing along x and y.
     pub cut_spacing: Option<[f64; 2]>,
@@ -341,7 +343,12 @@ pub(super) fn parse_generated_rule<R: Read>(
                         layer.enclosure = Some([first, second]);
                     }
                     "RECT" => {
-                        layer.rect = Some(rect_bounds(numbers(lexer, &ctx, &key)?));
+                        let first = lexer.required(|| format!("{}expected RECT point", ctx()))?;
+                        let (x0, y0) = parse_point(lexer, first, &ctx, &key)?;
+                        let second = lexer.required(|| format!("{}expected RECT point", ctx()))?;
+                        let (x1, y1) = parse_point(lexer, second, &ctx, &key)?;
+                        statement_end(lexer, &ctx, &key)?;
+                        layer.rect = Some(rect_bounds([x0, y0, x1, y1]));
                     }
                     _ => {
                         let x = parse_number(lexer, &ctx, &key)?;
@@ -360,13 +367,22 @@ pub(super) fn parse_generated_rule<R: Read>(
             _ => lexer.skip_statement(|| format!("{}unterminated {key} statement", ctx()))?,
         }
     }
-    if layers.len() != 3 {
-        return value_error(format!("{}expected three LAYER statements", ctx()));
+    if !(2..=3).contains(&layers.len()) {
+        return value_error(format!("{}expected two or three LAYER statements", ctx()));
     }
     let cut_index = layers
         .iter()
         .position(|layer| layer.rect.is_some() || layer.spacing.is_some());
-    let cut = layers.remove(cut_index.unwrap_or(2));
+    let cut = if layers.len() == 2 {
+        // LEF 5.5 and earlier generated rules listed only the two routing
+        // layers; the reference parser still accepts them in later files.
+        if cut_index.is_some() {
+            return value_error(format!("{}two-layer rule defines cut geometry", ctx()));
+        }
+        None
+    } else {
+        Some(layers.remove(cut_index.unwrap_or(2)))
+    };
     let top = layers.pop().unwrap();
     let bot = layers.pop().unwrap();
     let enclosure = bot
@@ -378,11 +394,37 @@ pub(super) fn parse_generated_rule<R: Read>(
         is_default,
         bot_layer: bot.name,
         top_layer: top.name,
-        cut_layer: cut.name,
-        cut_rect: cut.rect,
-        cut_spacing: cut.spacing,
+        cut_layer: cut.as_ref().map(|cut| cut.name.clone()),
+        cut_rect: cut.as_ref().and_then(|cut| cut.rect),
+        cut_spacing: cut.as_ref().and_then(|cut| cut.spacing),
         enclosure,
     })
+}
+
+/// Read one LEF point, written either `x y` or `( x y )`.
+fn parse_point<R: Read>(
+    lexer: &mut LefLexer<R>,
+    first: Token,
+    ctx: &impl Fn() -> String,
+    statement: &str,
+) -> LefResult<(f64, f64)> {
+    let missing = || format!("{}unterminated {statement}", ctx());
+    if first.is_keyword("(") {
+        let x = parse_number(lexer, ctx, statement)?;
+        let y = parse_number(lexer, ctx, statement)?;
+        let close = lexer.required(missing)?;
+        if !close.is_keyword(")") {
+            return value_error(format!("{}expected ')' in {statement}", ctx()));
+        }
+        Ok((x, y))
+    } else if first.is_keyword(")") {
+        value_error(format!("{}unexpected ')' in {statement}", ctx()))
+    } else {
+        Ok((
+            parse_number_token(lexer, first, ctx, statement)?,
+            parse_number(lexer, ctx, statement)?,
+        ))
+    }
 }
 
 /// Read the geometry body after RECT or POLYGON. Returns None for ITERATE.
@@ -408,18 +450,18 @@ pub(super) fn parse_geometry<R: Read>(
         lexer.skip_statement(missing)?;
         return Ok(None);
     }
-    let mut x = parse_number_token(lexer, first, ctx, kind)?;
-    let mut y = parse_number(lexer, ctx, kind)?;
     if kind == "RECT" {
-        let x1 = parse_number(lexer, ctx, kind)?;
-        let y1 = parse_number(lexer, ctx, kind)?;
+        let (x0, y0) = parse_point(lexer, first, ctx, kind)?;
+        let second = lexer.required(missing)?;
+        let (x1, y1) = parse_point(lexer, second, ctx, kind)?;
         statement_end(lexer, ctx, kind)?;
         return Ok(Some(ViaGeometry {
             mask,
-            bbox: rect_bounds([x, y, x1, y1]),
+            bbox: rect_bounds([x0, y0, x1, y1]),
             points: Vec::new(),
         }));
     }
+    let (mut x, mut y) = parse_point(lexer, first, ctx, kind)?;
     let mut bbox = [x, y, x, y];
     let mut points = vec![(x, y)];
     loop {
@@ -427,8 +469,7 @@ pub(super) fn parse_geometry<R: Read>(
         if token.is_keyword(";") {
             break;
         }
-        x = parse_number_token(lexer, token, ctx, kind)?;
-        y = parse_number(lexer, ctx, kind)?;
+        (x, y) = parse_point(lexer, token, ctx, kind)?;
         bbox = [
             bbox[0].min(x),
             bbox[1].min(y),

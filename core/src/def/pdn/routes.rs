@@ -3,8 +3,7 @@ use rayon::prelude::*;
 use super::{
     ByteTokens, LayerId, Lexer, NetUse, PdnDesign, PdnDiagonal, PdnParseOptions, PdnViaPlacement,
     PdnWireShape, PdnWireTable, RouteStatus, SkippedRoutes, SpecialNetId, SpecialNetInfo,
-    SpecialShapeKind, ViaId, ViaTable, WidthRules, WireAttrs, WireDetail, end_section, invalid,
-    record_start,
+    SpecialShapeKind, ViaId, ViaTable, WidthRules, WireAttrs, WireDetail, invalid,
 };
 use crate::Orient;
 use crate::def::{
@@ -16,7 +15,6 @@ use std::io::{self, Read};
 
 pub(super) fn read_section<R: Read>(
     lexer: &mut Lexer<R>,
-    count: usize,
     design: &mut PdnDesign,
     widths: &WidthRules,
     opts: &PdnParseOptions,
@@ -33,8 +31,7 @@ pub(super) fn read_section<R: Read>(
     let mut pending = VecDeque::<PendingRecord>::new();
     let mut next_id = 0;
     let mut record = Vec::new();
-    for _ in 0..count {
-        let offset = record_start(lexer, "SPECIALNETS")?;
+    while let Some(offset) = super::next_record(lexer, "SPECIALNETS")? {
         let name = lexer
             .next_token()?
             .filter(|token| !token.is_keyword(";"))
@@ -109,7 +106,6 @@ pub(super) fn read_section<R: Read>(
             }
         }
     }
-    end_section(lexer, "SPECIALNETS")?;
     // With no remaining records, a missing USE cannot satisfy the filter.
     for front in pending {
         if retains_net(opts, &nets[front.index]) == Some(true) {

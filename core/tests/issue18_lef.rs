@@ -168,10 +168,10 @@ END RULE
     assert_eq!(
         (
             rule.bot_layer.as_str(),
-            rule.cut_layer.as_str(),
+            rule.cut_layer.as_deref(),
             rule.top_layer.as_str()
         ),
-        ("M1", "C1", "M2")
+        ("M1", Some("C1"), "M2")
     );
     assert_eq!(rule.cut_rect, Some([-1.0, -2.0, 1.0, 2.0]));
     assert_eq!(rule.cut_spacing, Some([4.0, 6.0]));

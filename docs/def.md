@@ -3,6 +3,7 @@
 `def_tools` parses and queries DEF (Design Exchange Format) designs (plain
 `.def` and `.def.gz`) through the shared Rust backend.
 
+- **DEF section record counts are advisory.** Like the reference parser, the readers parse records up to each section's `END` marker, so stale counts in `COMPONENTS`, `PINS`, `VIAS`, `NETS`, `SPECIALNETS`, and `NONDEFAULTRULES` are accepted.
 - Python iterators (`instance_bboxes`, `net_shapes`) return integer **DEF database units (DBU)**.
   An error ends the iteration: it raises `RuntimeError` once, then the iterator is exhausted.
 - Instance table/CSV/Parquet writers (`def-tools instances`, `write_instance_*`) convert coordinates to **microns** (`DBU / UNITS DISTANCE MICRONS`).

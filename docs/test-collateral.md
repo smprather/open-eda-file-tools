@@ -115,3 +115,34 @@ Record its sha256, size, provenance and *what it covers* here. The record
 is the durable artefact; the bytes are replaceable. Reduce the file to a
 minimal fixture as soon as the construct is understood, and delete the
 entry.
+
+## OpenROAD LEF/DEF reference corpus
+
+The opt-in differential suite `core/tests/reference_pdn.rs` reads the files
+below from the directory named by `LEFDEF_TOOLS_COLLATERAL`:
+
+```bash
+LEFDEF_TOOLS_COLLATERAL=/path/to/corpus cargo test -p open-eda-file-tools-core --test reference_pdn
+```
+
+All files come from The-OpenROAD-Project/OpenROAD at revision
+`95c00ae6cde8dc2b63fa5a1663c2de5c103f478a` and are Apache-2.0 (Cadence
+copyright for the `complete.5.8` inputs). The Nangate45 LEFs stay outside
+the repo because their redistribution terms for this corpus were not
+established; the DEF itself needs them only for via-master resolution and
+the LEF-side syntax checks need only `complete.5.8.lef`.
+
+| File | Size | sha256 | What it covers |
+|---|---|---|---|
+| `complete.5.8.lef` | 51 KB | `3a4695200a8e7d00ea9d2b96fa7e6f285eb850eebf0d4846c50abbe66d3e76aa` | Cadence 5.8 grammar sweep: parenthesized points, two-layer generated rules, macros without `SIZE`, nested `TIMING` groups |
+| `complete.5.8.def` | 34 KB | `33aa481fd1f32c1e9181821f3a05872d4b417608b03d16e3770266082d50cdb7` | Stale section counts (`COMPONENTS`, `PINS`, `VIAS`, `NETS`, `SPECIALNETS`, `NONDEFAULTRULES`) |
+| `gcd_pdn.def` | 32 KB | `cd3bc9f466722515744f9289a9b4ae64696a169886ecee097bb92b538bc3923f` | Special-net geometry: 64 wires, 276 via placements, FOLLOWPIN/STRIPE/via cuts, deferred-USE records |
+| `Nangate45.lef`, `Nangate45_stdcell.lef` | 275 KB / 256 KB | `caa4e9b45e081f93720ce2c4d581497321ddc6fbcb1ffe1b384e324bbd5d43a7` / `5fdaf0a12102a969d349ed086b2b7106e8332ae4620c66788d52b0a3f8131e62` | Technology stack for the OpenDB comparison |
+
+Expected geometry (`core/tests/data/gcd_pdn_geometry.txt`) is the sorted
+OpenDB output for `gcd_pdn.def` from `gcd_pdn_def_access.tcl` at the same
+revision: 64 `wire` and 276 `via` tuples compared by the test.
+
+The reduced, always-on regressions for these cases live in
+`core/tests/lef_def_conformance.rs` and the issue19 suites, so default CI
+never needs the corpus.

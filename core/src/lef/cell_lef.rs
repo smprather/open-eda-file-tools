@@ -128,10 +128,12 @@ pub struct PinData {
 pub struct MacroData {
     /// Name from the `MACRO` declaration.
     pub name: String,
-    /// Width from `SIZE`.
+    /// Width from `SIZE`, or zero when the macro omits `SIZE`.
     pub width: f64,
-    /// Height from `SIZE`.
+    /// Height from `SIZE`, or zero when the macro omits `SIZE`.
     pub height: f64,
+    /// Whether the macro declared `SIZE`.
+    pub has_size: bool,
     /// Origin x coordinate, or zero if omitted.
     pub origin_x: f64,
     /// Origin y coordinate, or zero if omitted.
@@ -525,21 +527,27 @@ fn parse_metadata_file(
                             .push(parse_generated_rule(&mut lexer, path, name)?);
                     } else {
                         lexer.push(first);
-                        skip_named_metadata_group(&mut lexer, path, "VIARULE", Some(&name))?;
+                        skip_named_metadata_group(&mut lexer, path, "VIARULE", Some(&name), false)?;
                     }
                 }
                 "LAYER" | "VIA" | "VIARULE" | "NONDEFAULTRULE" | "ARRAY" => {
                     let name = group_name(&mut lexer, path, &token.text)?;
-                    skip_named_metadata_group(&mut lexer, path, &token.text, Some(&name))?;
+                    skip_named_metadata_group(
+                        &mut lexer,
+                        path,
+                        &token.text,
+                        Some(&name),
+                        token.is_keyword("NONDEFAULTRULE"),
+                    )?;
                 }
                 "UNITS" | "SPACING" | "IRDROP" | "PROPERTYDEFINITIONS" => {
-                    skip_named_metadata_group(&mut lexer, path, &token.text, None)?;
+                    skip_named_metadata_group(&mut lexer, path, &token.text, None, false)?;
                 }
                 "NOISETABLE" | "CORRECTIONTABLE" => {
                     lexer.skip_statement(|| {
                         format!("{}: unterminated {} header", path.display(), token.text)
                     })?;
-                    skip_named_metadata_group(&mut lexer, path, &token.text, None)?;
+                    skip_named_metadata_group(&mut lexer, path, &token.text, None, false)?;
                 }
                 "BEGINEXT" => {
                     lexer.skip_extension(|| format!("{}: unterminated BEGINEXT", path.display()))?
@@ -707,6 +715,7 @@ fn skip_named_metadata_group<R: Read>(
     path: &Path,
     kind: &str,
     name: Option<&str>,
+    end_name_optional: bool,
 ) -> LefResult<()> {
     let expected = name.unwrap_or(kind);
     let missing = || format!("{}: unterminated {kind} {expected}", path.display());
@@ -717,6 +726,10 @@ fn skip_named_metadata_group<R: Read>(
             let end = lexer.required(missing)?;
             let matches = name.map_or_else(|| end.is_keyword(expected), |name| end.text == name);
             if matches {
+                return Ok(());
+            }
+            if end_name_optional {
+                lexer.push(end);
                 return Ok(());
             }
             return value_error(format!(
@@ -734,12 +747,12 @@ fn skip_named_metadata_group<R: Read>(
             || (kind == "ARRAY" && token.is_keyword("FLOORPLAN"))
         {
             let nested = group_name(lexer, path, &token.text)?;
-            skip_named_metadata_group(lexer, path, &token.text, Some(&nested))?;
+            skip_named_metadata_group(lexer, path, &token.text, Some(&nested), false)?;
         } else if kind == "ARRAY" && token.is_keyword("DEFAULTCAP") {
             lexer.required(missing)?; // Number of entries.
-            skip_named_metadata_group(lexer, path, "DEFAULTCAP", None)?;
+            skip_named_metadata_group(lexer, path, "DEFAULTCAP", None, false)?;
         } else if kind == "NONDEFAULTRULE" && token.is_keyword("SPACING") {
-            skip_named_metadata_group(lexer, path, "SPACING", None)?;
+            skip_named_metadata_group(lexer, path, "SPACING", None, false)?;
         } else if token.is_keyword("BEGINEXT") {
             lexer.skip_extension(missing)?;
         } else if !token.is_keyword(";") {
@@ -863,6 +876,14 @@ fn parse_macro_body<R: Read>(
             }
             continue;
         }
+        if token.is_keyword("TIMING") {
+            if metadata {
+                skip_named_metadata_group(lexer, path, "TIMING", None, true)?;
+            } else {
+                consume_group(lexer, Some("TIMING"), path, "TIMING", macro_name)?;
+            }
+            continue;
+        }
         if token.text.eq_ignore_ascii_case("ORIGIN") {
             origin_x = parse_number(lexer, &ctx, "ORIGIN x")?;
             origin_y = parse_number(lexer, &ctx, "ORIGIN y")?;
@@ -912,13 +933,13 @@ fn parse_macro_body<R: Read>(
             obstructions = prefix;
         }
     }
-    let Some((width, height)) = size else {
-        return value_error(format!("{}missing SIZE", ctx()));
-    };
+    // The reference parser accepts a macro without SIZE and reports 0 by 0.
+    let (width, height) = size.unwrap_or((0.0, 0.0));
     Ok(MacroData {
         name: macro_name.to_string(),
         width,
         height,
+        has_size: size.is_some(),
         origin_x,
         origin_y,
         class,
@@ -1231,10 +1252,9 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
                 lexer.consume_statement(|| format!("{}unterminated RECT", ctx()))?;
                 continue;
             }
-            let x0 = parse_coordinate(&first, ctx)?;
-            let y0 = parse_rect_coordinate(lexer, ctx)?;
-            let x1 = parse_rect_coordinate(lexer, ctx)?;
-            let y1 = parse_rect_coordinate(lexer, ctx)?;
+            let (x0, y0) = parse_rect_point(lexer, first, ctx)?;
+            let first = lexer.required(|| format!("{}truncated RECT", ctx()))?;
+            let (x1, y1) = parse_rect_point(lexer, first, ctx)?;
             lexer.consume_statement(|| format!("{}unterminated RECT", ctx()))?;
             rects.push(Arc::new(RectData {
                 layer: layer_name.to_string(),
@@ -1371,6 +1391,27 @@ fn parse_rect_coordinate<R: Read, F: Fn() -> String>(
 ) -> LefResult<f64> {
     let token = lexer.required(|| format!("{}truncated RECT", ctx()))?;
     parse_coordinate(&token, ctx)
+}
+/// Read one PORT `RECT` point, written either `x y` or `( x y )`.
+fn parse_rect_point<R: Read, F: Fn() -> String>(
+    lexer: &mut LefLexer<R>,
+    first: Token,
+    ctx: &F,
+) -> LefResult<(f64, f64)> {
+    if first.text == "(" {
+        let x = parse_rect_coordinate(lexer, ctx)?;
+        let y = parse_rect_coordinate(lexer, ctx)?;
+        let close = lexer.required(|| format!("{}truncated RECT", ctx()))?;
+        if close.text != ")" {
+            return value_error(format!("{}expected ')' in RECT", ctx()));
+        }
+        Ok((x, y))
+    } else {
+        Ok((
+            parse_coordinate(&first, ctx)?,
+            parse_rect_coordinate(lexer, ctx)?,
+        ))
+    }
 }
 
 fn parse_coordinate<F: Fn() -> String>(token: &Token, ctx: &F) -> LefResult<f64> {

@@ -351,10 +351,12 @@ fn scan(
     let mut component_scale = None;
     let mut instances = Vec::new();
     let mut width_rules = WidthRules::new();
-    let mut special_count = None;
+    let mut has_special_nets = false;
     while let Some(token) = lexer.next_token()? {
         if token.is_keyword("SPECIALNETS") {
-            special_count = Some(section_count(&mut lexer, "SPECIALNETS")?);
+            // The declared count is advisory; records run until END.
+            let _declared = section_count(&mut lexer, "SPECIALNETS")?;
+            has_special_nets = true;
             break;
         }
         if token.is_keyword("NETS") {
@@ -371,7 +373,7 @@ fn scan(
             continue;
         }
         if token.is_keyword("COMPONENTS") {
-            let count = section_count(&mut lexer, "COMPONENTS")?;
+            let _declared = section_count(&mut lexer, "COMPONENTS")?;
             if instances_requested {
                 if component_scale.replace(floorplan.dbu_per_micron).is_some() {
                     return Err(invalid("multiple DEF COMPONENTS sections").into());
@@ -381,9 +383,8 @@ fn scan(
                     lef.expect("combined reader requires LEF"),
                     floorplan.dbu_per_micron,
                 )?;
-                let mut batch = Vec::with_capacity(count.min(BATCH_SIZE));
-                for _ in 0..count {
-                    let offset = record_start(&mut lexer, "COMPONENTS")?;
+                let mut batch = Vec::with_capacity(BATCH_SIZE);
+                while let Some(offset) = next_record(&mut lexer, "COMPONENTS")? {
                     let mut bytes = Vec::with_capacity(96);
                     bytes.push(b'-');
                     lexer.read_until_semicolon(&mut bytes)?;
@@ -395,12 +396,10 @@ fn scan(
                 }
                 instances.extend(process_record_batch(&batch, &macros)?);
             } else {
-                for _ in 0..count {
-                    record_start(&mut lexer, "COMPONENTS")?;
+                while next_record(&mut lexer, "COMPONENTS")?.is_some() {
                     lexer.skip_until_semicolon()?;
                 }
             }
-            end_section(&mut lexer, "COMPONENTS")?;
         } else if token.is_keyword("VIAS") {
             if vias.is_some() {
                 return Err(invalid("multiple DEF VIAS sections").into());
@@ -463,8 +462,8 @@ fn scan(
         unresolved_vias: 0,
         layers,
     };
-    if let Some(count) = special_count {
-        routes::read_section(&mut lexer, count, &mut design, &width_rules, opts)?;
+    if has_special_nets {
+        routes::read_section(&mut lexer, &mut design, &width_rules, opts)?;
     }
     Ok((instances, design))
 }
@@ -482,12 +481,29 @@ fn section_count<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<usi
     Ok(count)
 }
 
-fn record_start<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<u64> {
-    let token = lexer
-        .next_token()?
-        .filter(|token| token.is_keyword("-"))
-        .ok_or_else(|| invalid(format!("expected DEF {section} record")))?;
-    Ok(token.offset)
+/// Read the next record marker, consuming `END <section>` and returning
+/// `None` at the section end. Declared record counts are advisory, so
+/// sections run to their `END` marker like the reference parser.
+pub(super) fn next_record<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<Option<u64>> {
+    let Some(first) = lexer.next_token()? else {
+        return Err(invalid(format!("expected END {section}")));
+    };
+    if first.is_keyword("END") {
+        if !lexer
+            .next_token()?
+            .is_some_and(|token| token.is_keyword(section))
+        {
+            return Err(invalid(format!("expected END {section}")));
+        }
+        return Ok(None);
+    }
+    if !first.is_keyword("-") {
+        return Err(invalid(format!(
+            "expected DEF {section} record at byte {}",
+            first.offset
+        )));
+    }
+    Ok(Some(first.offset))
 }
 
 fn skip_regular_nets<R: Read>(lexer: &mut Lexer<R>) -> io::Result<()> {
@@ -508,26 +524,15 @@ fn skip_regular_nets<R: Read>(lexer: &mut Lexer<R>) -> io::Result<()> {
     Err(invalid("expected DEF NETS record or END NETS"))
 }
 
-fn end_section<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<()> {
-    for expected in ["END", section] {
-        if !lexer
-            .next_token()?
-            .is_some_and(|token| token.is_keyword(expected))
-        {
-            return Err(invalid(format!("expected END {section}")));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn read_width_rules<R: Read>(
     lexer: &mut Lexer<R>,
     rules: &mut WidthRules,
 ) -> io::Result<()> {
-    let count = section_count(lexer, "NONDEFAULTRULES")?;
+    // The declared count is advisory in the reference parser, which
+    // accepts stale counts and parses records until `END NONDEFAULTRULES`.
+    let _declared = section_count(lexer, "NONDEFAULTRULES")?;
     let mut record = Vec::new();
-    for _ in 0..count {
-        record_start(lexer, "NONDEFAULTRULES")?;
+    while next_record(lexer, "NONDEFAULTRULES")?.is_some() {
         let name = lexer
             .next_token()?
             .ok_or_else(|| invalid("missing DEF rule name"))?;
@@ -553,7 +558,7 @@ pub(super) fn read_width_rules<R: Read>(
         }
         rules.insert(name.text, widths);
     }
-    end_section(lexer, "NONDEFAULTRULES")
+    Ok(())
 }
 
 fn read_layer_width(tokens: &mut ByteTokens<'_>) -> io::Result<i64> {

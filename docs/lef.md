@@ -53,3 +53,7 @@ has its own filter. All of this geometry stays in LEF microns.
 - **Unsupported port geometry (`POLYGON`, `PATH`, `VIA`) sets `port.has_unsupported_geometry = True`** while still returning all `RECT` shapes in the port.
 - **Rectangles are normalized** so `x0 <= x1` and `y0 <= y1`, preserving negative and out-of-boundary coordinates (power rails routinely extend past the macro boundary).
 - **`PROPERTYDEFINITIONS` sections are skipped** so property-type declarations (`MACRO <prop> STRING ;`) are never mistaken for macro definitions.
+- **`SIZE` is optional.** A macro without `SIZE` parses with `has_size = False`, zero width and height, matching the reference parser's defaults.
+- **Points may be parenthesized.** LEF 5.8 allows `RECT ( x y ) ( x y )` and parenthesized `POLYGON` vertices wherever a point appears (ports, OBS, VIA geometry, generated rules); both forms parse to the same model.
+- **Generated `VIARULE`s may list two layers.** Obsolete two-layer rules (LEF 5.5 style) parse with `cut_layer = None` and no cut geometry; cut geometry on a two-layer rule is an error.
+- **`TIMING` groups inside a macro are skipped without ending the macro.**

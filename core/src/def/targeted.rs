@@ -88,13 +88,11 @@ pub fn scan_clock_nets_and_instances(
         } else if token.is_keyword("NETS") {
             scan_nets(&mut lexer, &wanted, &mut clock_nets)?;
         } else if token.is_keyword("SPECIALNETS") {
-            let count = section_count(&mut lexer, "SPECIALNETS")?;
-            let mut seen = 0;
+            // The declared count is advisory; records run until END.
+            let _count = section_count(&mut lexer, "SPECIALNETS")?;
             while next_record(&mut lexer, "SPECIALNETS")?.is_some() {
                 lexer.skip_until_semicolon()?;
-                seen += 1;
             }
-            check_count("SPECIALNETS", count, seen)?;
         } else if token.is_keyword("END") {
             if lexer
                 .next_token()?
@@ -122,7 +120,7 @@ fn scan_instances(
     pitch: Option<i64>,
     visit: &mut impl FnMut(InstanceBBox) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let expected = section_count(lexer, "COMPONENTS")?;
+    let _expected = section_count(lexer, "COMPONENTS")?;
     let library = crate::lef::parse_cell_lef_metadata(lefs, false)?;
     let macros = macro_sizes_in_dbu(&library, dbu)?;
     let fallback = pitch
@@ -138,8 +136,7 @@ fn scan_instances(
             })
         })
         .transpose()?;
-    let mut seen = 0;
-    let mut batch = Vec::with_capacity(expected.min(BATCH_SIZE));
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
     loop {
         while batch.len() < BATCH_SIZE {
             let Some(offset) = next_record(lexer, "COMPONENTS")? else {
@@ -151,12 +148,11 @@ fn scan_instances(
             batch.push(RawRecord { bytes, offset });
         }
         let complete = batch.len() < BATCH_SIZE;
-        seen += batch.len();
         for row in parse_components_with_fallback(&batch, &macros, fallback.as_ref())? {
             visit(row.to_bbox())?;
         }
         if complete {
-            return Ok(check_count("COMPONENTS", expected, seen)?);
+            return Ok(());
         }
         batch.clear();
     }
@@ -167,15 +163,13 @@ fn scan_nets(
     wanted: &HashSet<Cow<'_, str>>,
     output: &mut Vec<ClockNetRecord>,
 ) -> Result<(), Error> {
-    let expected = section_count(lexer, "NETS")?;
-    let mut seen = 0;
+    let _expected = section_count(lexer, "NETS")?;
     while let Some(offset) = next_record(lexer, "NETS")? {
         let name = lexer
             .next_token()?
             .filter(|token| !token.is_keyword(";"))
             .ok_or_else(|| invalid("missing DEF net name"))?
             .text;
-        seen += 1;
         if !wanted.contains(&unescaped(&name)) {
             lexer.skip_until_semicolon()?;
             continue;
@@ -199,7 +193,7 @@ fn scan_nets(
             .collect();
         output.push(ClockNetRecord { name, connections });
     }
-    Ok(check_count("NETS", expected, seen)?)
+    Ok(())
 }
 
 fn row_pitch(lexer: &mut DefLexer, offset: u64) -> Result<Option<i64>, Error> {
@@ -273,15 +267,6 @@ fn section_count(lexer: &mut DefLexer, section: &str) -> io::Result<usize> {
         .ok_or_else(|| invalid(format!("invalid DEF {section} count")))?;
     expect_semicolon(lexer)?;
     Ok(count)
-}
-
-fn check_count(section: &str, expected: usize, seen: usize) -> io::Result<()> {
-    if expected != seen {
-        return Err(invalid(format!(
-            "DEF {section} declares {expected} records but contains {seen}"
-        )));
-    }
-    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

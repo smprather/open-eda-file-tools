@@ -166,6 +166,10 @@ impl LefMacro {
     fn height_microns(&self) -> f64 {
         self.inner.height
     }
+    #[getter]
+    fn has_size(&self) -> bool {
+        self.inner.has_size
+    }
 
     #[getter]
     fn origin_x_microns(&self) -> f64 {

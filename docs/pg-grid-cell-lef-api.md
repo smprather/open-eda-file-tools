@@ -129,6 +129,9 @@ class LefMacro:
     def name(self) -> str: ...
 
     @property
+    def has_size(self) -> bool: ...
+
+    @property
     def width_microns(self) -> float: ...
 
     @property
@@ -147,7 +150,7 @@ class LefMacro:
 
 Required behavior:
 
-- `SIZE` is required.
+- `SIZE` is optional; when omitted, `has_size` is false and both dimensions are `0.0`.
 - Missing `ORIGIN` defaults to `(0.0, 0.0)`.
 - Preserve source pin order.
 - Duplicate pin names within a macro are an error.
@@ -289,7 +292,7 @@ Parse errors must include:
 Examples:
 
 ```text
-cells.lef: MACRO BUF missing SIZE
+cells.lef: MACRO BUF missing END
 cells.lef: MACRO BUF PIN A: RECT appears before LAYER
 cells.lef: MACRO BUF PIN A: malformed RECT coordinate 'x'
 ```

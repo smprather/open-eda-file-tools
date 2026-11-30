@@ -486,18 +486,14 @@ fn read_section<R: Read>(
     section: &str,
     mut visit: impl FnMut(&mut Lexer<R>, u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    let count: usize = number(lexer, "DEF section count")?;
+    // The declared count is advisory in the reference parser, which
+    // accepts stale counts and parses records until the section's END.
+    let _count: usize = number(lexer, "DEF section count")?;
     expect(lexer, ";")?;
-    let mut found = 0;
     loop {
         let token = next(lexer, section)?;
         if token.is_keyword("END") {
             expect(lexer, section)?;
-            if found != count {
-                return Err(invalid(format!(
-                    "DEF {section} declares {count} records but contains {found}"
-                )));
-            }
             return Ok(());
         }
         if !token.is_keyword("-") {
@@ -507,7 +503,6 @@ fn read_section<R: Read>(
             )));
         }
         visit(lexer, token.offset)?;
-        found += 1;
     }
 }
 

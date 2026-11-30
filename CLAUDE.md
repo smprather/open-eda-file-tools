@@ -230,6 +230,11 @@ lef_tools/           Python wrapper and `lef-tools` CLI
 
 - **LEF coordinates stay in microns.** `parse_lef` never applies a DEF's
   `UNITS DISTANCE MICRONS`; DEF-derived outputs stay in database units (DBU).
+- **LEF 5.8 point syntax is accepted everywhere.** `RECT ( x y ) ( x y )` and
+  parenthesized `POLYGON` vertices parse wherever a point appears; generated
+  `VIARULE`s may list two layers (`cut_layer` is then `None`); a macro without
+  `SIZE` parses with `has_size = false` and zero dimensions, and nested `TIMING`
+  groups inside a macro are skipped without ending the macro.
 - **Unsupported port geometry is flagged, not dropped.** `POLYGON`, `PATH` and
   `VIA` set `port.has_unsupported_geometry` while the port's `RECT`s are still
   returned. Rects are normalized so `x0 <= x1` and `y0 <= y1`, but negative
@@ -375,6 +380,11 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   like `NETS` inside VIAS/PINS records are never read as section keywords.
   The connectivity pass keeps only a net's connection list
   (`read_until_plus_or_semicolon`), never its routing.
+- **Section record counts are advisory.** Like the reference parser, DEF readers
+  parse records to each section's `END` marker (`next_record` in `core/src/def/
+  pdn.rs`); stale counts in `COMPONENTS`, `PINS`, `VIAS`, `NETS`, `SPECIALNETS`
+  and `NONDEFAULTRULES` are accepted, and `read_width_rules`/`ViaTable::read_section`
+  do not bound loops by them.
 - **Connectivity is flat and id-based** (`core/src/connectivity.rs`). Instance
   ids `0..component_count` follow COMPONENTS order (duplicates keep both
   entries; nets resolve to the last definition); names seen only in nets get

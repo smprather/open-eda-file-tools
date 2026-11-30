@@ -501,24 +501,29 @@ END LIBRARY
         macro.pin("NOSUCH")
 
 
-def test_error_context_missing_size(tmp_path):
+def test_macro_without_size_defaults_to_zero(tmp_path):
     path = write_lef(
         tmp_path,
-        "bad.lef",
+        "nosize.lef",
         """\
 VERSION 5.8 ;
 MACRO BUF
   ORIGIN 0 0 ;
 END BUF
+MACRO SIZED
+  SIZE 2 BY 3 ;
+END SIZED
 END LIBRARY
 """,
     )
-    with pytest.raises(ValueError) as excinfo:
-        parse_lef(path)
-    msg = str(excinfo.value)
-    assert str(path) in msg
-    assert "MACRO BUF" in msg
-    assert "missing SIZE" in msg
+    library = parse_lef(path)
+    buf = library.macro("BUF")
+    assert buf.has_size is False
+    assert buf.width_microns == 0.0
+    assert buf.height_microns == 0.0
+    sized = library.macro("SIZED")
+    assert sized.has_size is True
+    assert (sized.width_microns, sized.height_microns) == (2.0, 3.0)
 
 
 def test_error_context_rect_before_layer(tmp_path):
@@ -614,6 +619,36 @@ def test_missing_file_raises_oserror(tmp_path):
     with pytest.raises(FileNotFoundError) as excinfo:
         parse_lef(tmp_path / "does_not_exist.lef")
     assert "does_not_exist.lef" in str(excinfo.value)
+
+
+def test_port_rect_accepts_parenthesized_points(tmp_path):
+    path = write_lef(
+        tmp_path,
+        "paren.lef",
+        """\
+VERSION 5.8 ;
+MACRO M
+  SIZE 10 BY 10 ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+      RECT ( 0.1 0.2 ) ( 1.3 1.4 ) ;
+      RECT MASK 2 ( -1 -2 ) ( 3 4 ) ;
+      RECT MASK 3 ITERATE ( 5 6 ) ( 7 8 ) DO 1 BY 2 STEP 2 1 ;
+    END
+  END A
+END M
+END LIBRARY
+""",
+    )
+    port = parse_lef(path).macro("M").pin("A").ports()[0]
+    rects = port.rects()
+    assert [(r.x0_microns, r.y0_microns, r.x1_microns, r.y1_microns) for r in rects] == [
+        (0.1, 0.2, 1.3, 1.4),
+        (-1.0, -2.0, 3.0, 4.0),
+    ]
+    assert port.has_unsupported_geometry is True
 
 
 def test_property_definitions_are_not_macros(tmp_path):

@@ -297,23 +297,19 @@ impl ViaTable {
     }
 
     pub(super) fn read_section<R: Read>(&mut self, lexer: &mut Lexer<R>) -> io::Result<()> {
-        let expected = number::<u32, _>(lexer)?;
+        // The declared count is advisory in the reference parser, which
+        // accepts stale counts and parses records until `END VIAS`.
+        let _declared = number::<u32, _>(lexer)?;
         expect_text(lexer, ";")?;
-        let mut seen = 0u32;
         loop {
             let marker = required(lexer)?;
             if marker.is_keyword("END") {
                 if !required(lexer)?.is_keyword("VIAS") {
                     return Err(invalid("expected END VIAS"));
                 }
-                if seen != expected {
-                    return Err(invalid(format!(
-                        "VIAS declares {expected} records but contains {seen}"
-                    )));
-                }
                 return Ok(());
             }
-            if !marker.is_keyword("-") || seen == expected {
+            if !marker.is_keyword("-") {
                 return Err(invalid(format!(
                     "unexpected token in VIAS at byte {}",
                     marker.offset
@@ -321,7 +317,6 @@ impl ViaTable {
             }
             let via = self.read_via(lexer)?;
             self.insert(via)?;
-            seen += 1;
         }
     }
 

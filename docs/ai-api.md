@@ -290,8 +290,9 @@ library.macro(name: str) -> lef_tools.LefMacro          # raises KeyError if abs
 library.duplicate_macro_names() -> list[str]            # last definition wins
 
 macro.name -> str
-macro.width_microns -> float
-macro.height_microns -> float
+macro.has_size -> bool                                # False when SIZE is absent
+macro.width_microns -> float                          # 0.0 when SIZE is absent
+macro.height_microns -> float                         # 0.0 when SIZE is absent
 macro.origin_x_microns -> float
 macro.origin_y_microns -> float
 macro.pin_names() -> list[str]
