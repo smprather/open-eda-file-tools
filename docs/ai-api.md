@@ -726,8 +726,10 @@ rectangles and polygons in microns. LEF vias retain layer geometry, routing
 transitions, and compact cut arrays. DEF via definitions override matching LEF
 masters and use DEF database units throughout the PDN.
 
-Both PDN readers stop at `END SPECIALNETS`. They return compact wire bounds,
-status, shape, layer and net IDs, and per-net metadata. Polygon vertices and
+Both PDN readers skip earlier regular `NETS` and stop at `END SPECIALNETS`.
+Repeated special-net records share an ID and contribute geometry in source
+order. The readers return compact wire bounds, status, shape, layer and net IDs,
+and per-net metadata. Polygon vertices and
 diagonal centerlines are available for rendering. Via placements retain array
 dimensions and steps. The combined reader also resolves placed components in
 the same stream. The header reader returns floorplan statements encountered

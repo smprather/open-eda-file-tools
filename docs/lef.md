@@ -39,7 +39,9 @@ uv run lef-tools show --lef cells.lef --macro sky130_fd_sc_hd__buf_8
 ## Rust physical layout API
 
 `lef::parse_lef_with_options` can read the technology layer stack, fixed and
-generated via definitions, and generated via rules. Pass technology LEFs first
+generated via definitions, and generated via rules. Trailing qualifiers on
+generated-rule `SPACING` and `ENCLOSURE` statements are accepted, with the
+base dimensions retained. Pass technology LEFs first
 to preserve their layer order. The parser can select pin rectangles and
 polygons by power or ground use or by hard-macro class. Obstruction geometry
 has its own filter. All of this geometry stays in LEF microns.

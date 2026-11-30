@@ -316,8 +316,8 @@ impl PdnDesign {
 }
 
 /// Read DEF floorplan context and special wiring in a single stream.
-/// Stops immediately after `END SPECIALNETS`. A DEF without that section
-/// yields an empty PDN and stops before reading regular `NETS` records.
+/// Skips any earlier regular `NETS` records and stops immediately after
+/// `END SPECIALNETS`. A DEF without that section yields an empty PDN.
 pub fn read_special_nets_pdn(
     path: &Path,
     lef: Option<&LibraryData>,
@@ -358,7 +358,8 @@ fn scan(
             break;
         }
         if token.is_keyword("NETS") {
-            break;
+            skip_regular_nets(&mut lexer)?;
+            continue;
         }
         if token.is_keyword("END") {
             let end = lexer
@@ -489,6 +490,24 @@ fn record_start<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<u64>
     Ok(token.offset)
 }
 
+fn skip_regular_nets<R: Read>(lexer: &mut Lexer<R>) -> io::Result<()> {
+    section_count(lexer, "NETS")?;
+    while let Some(token) = lexer.next_token()? {
+        if token.is_keyword("-") {
+            lexer.skip_until_semicolon()?;
+        } else if token.is_keyword("END")
+            && lexer
+                .next_token()?
+                .is_some_and(|name| name.is_keyword("NETS"))
+        {
+            return Ok(());
+        } else {
+            break;
+        }
+    }
+    Err(invalid("expected DEF NETS record or END NETS"))
+}
+
 fn end_section<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<()> {
     for expected in ["END", section] {
         if !lexer
@@ -520,25 +539,13 @@ pub(super) fn read_width_rules<R: Read>(
             if !quoted
                 && token == b"+"
                 && tokens
-                    .next()
-                    .is_some_and(|key| key.eq_ignore_ascii_case(b"LAYER"))
+                    .next_with_start()
+                    .is_some_and(|(_, key, quoted)| !quoted && key.eq_ignore_ascii_case(b"LAYER"))
             {
                 let layer = tokens
                     .next()
                     .ok_or_else(|| invalid("missing DEF rule layer"))?;
-                if tokens.peek() == Some(b"+") {
-                    tokens.next();
-                }
-                if !tokens
-                    .next()
-                    .is_some_and(|key| key.eq_ignore_ascii_case(b"WIDTH"))
-                {
-                    return Err(invalid("missing WIDTH in DEF layer rule"));
-                }
-                let width = tokens
-                    .next()
-                    .and_then(parse_rule_width)
-                    .ok_or_else(|| invalid("invalid WIDTH in DEF layer rule"))?;
+                let width = read_layer_width(&mut tokens)?;
                 let layer = std::str::from_utf8(layer)
                     .map_err(|_| invalid("invalid DEF rule layer name"))?;
                 widths.insert(layer.to_owned(), width);
@@ -547,6 +554,36 @@ pub(super) fn read_width_rules<R: Read>(
         rules.insert(name.text, widths);
     }
     end_section(lexer, "NONDEFAULTRULES")
+}
+
+fn read_layer_width(tokens: &mut ByteTokens<'_>) -> io::Result<i64> {
+    let first = tokens.pos;
+    while let Some((_, token, quoted)) = tokens.next_with_start() {
+        if quoted {
+            continue;
+        }
+        if token.eq_ignore_ascii_case(b"WIDTH") {
+            return tokens
+                .next_with_start()
+                .filter(|&(_, _, quoted)| !quoted)
+                .and_then(|(_, value, _)| parse_rule_width(value))
+                .ok_or_else(|| invalid("invalid WIDTH in DEF layer rule"));
+        }
+        if token == b"+" {
+            // Also accept the existing `+ LAYER name + WIDTH value` form.
+            if tokens.bytes[first..tokens.pos - 1]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+                && tokens
+                    .peek()
+                    .is_some_and(|key| key.eq_ignore_ascii_case(b"WIDTH"))
+            {
+                continue;
+            }
+            break;
+        }
+    }
+    Err(invalid("missing WIDTH in DEF layer rule"))
 }
 
 fn parse_rule_width(token: &[u8]) -> Option<i64> {

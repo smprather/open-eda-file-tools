@@ -406,8 +406,10 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   as in the DEF reference parser (`def.y`). Bare words outside a path are
   ignored. The compact Rust PDN parser shares point and wire-bound arithmetic,
   resolves via transitions with the unified via table, and stores polygons,
-  diagonal endpoints, and via arrays without expanding them. It stops at
-  `END SPECIALNETS` and merges independent route chunks in source order.
+  diagonal endpoints, and via arrays without expanding them. It skips regular
+  `NETS` ahead of `SPECIALNETS` and stops at `END SPECIALNETS`. Repeated
+  special-net records share a net ID and keep the first supplied value for
+  each metadata field. The parser merges independent route chunks in source order.
   Coordinate arithmetic is checked: out-of-range values are errors
   naming the DEF byte, never wrapped.
 - **`__version__` is the installed distribution version, with no git fallback.**

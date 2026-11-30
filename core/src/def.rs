@@ -2183,36 +2183,29 @@ fn net_shape(context: &RouteContext<'_>, ends: [i64; 4], bbox: [i64; 4]) -> NetS
     }
 }
 
-/// Offset of the first `+` outside parentheses and quotes, or the length.
-fn connection_list_end(body: &[u8]) -> usize {
+/// End of a connection list with no quotes or escapes, if splittable.
+fn unescaped_connection_list_end(body: &[u8]) -> Option<usize> {
     let mut depth = 0usize;
     let mut start = 0;
     while start < body.len() {
-        // The next quote or `+`; parentheses are counted only in the bytes
-        // skipped, so the common case is two memchr hops.
         let rest = &body[start..];
-        let plus = memchr::memchr(b'+', rest);
-        let quote = memchr::memchr(b'"', &rest[..plus.unwrap_or(rest.len())]);
-        let Some(index) = quote.or(plus) else {
+        let Some(index) = memchr::memchr3(b'+', b'"', b'\\', rest) else {
             break;
         };
+        if rest[index] != b'+' {
+            return None;
+        }
         let skipped = &rest[..index];
         let opens = memchr::memchr_iter(b'(', skipped).count();
         let closes = memchr::memchr_iter(b')', skipped).count();
         depth = (depth + opens).saturating_sub(closes);
-        if quote.is_some() {
-            // Skip the quoted text; an unterminated quote ends the scan.
-            match memchr::memchr(b'"', &rest[index + 1..]) {
-                Some(close) => start += index + close + 2,
-                None => return body.len(),
-            }
-        } else if depth == 0 {
-            return start + index;
-        } else {
-            start += index + 1;
+        let before = (start + index).checked_sub(1).map(|pos| body[pos]);
+        if depth == 0 && before.is_none_or(|byte| byte.is_ascii_whitespace() || byte == b')') {
+            return Some(start + index);
         }
+        start += index + 1;
     }
-    body.len()
+    Some(body.len())
 }
 
 /// Cut a long connection list into pieces that parse independently, or
@@ -2221,12 +2214,14 @@ fn connection_list_end(body: &[u8]) -> usize {
 /// The list ends at the first `+` outside parentheses. Pieces start at a
 /// `(` whose previous non-blank byte is `)`: a parse with no error is
 /// between connections there, and a misaligned parse is an error inside the
-/// piece before. Lists with quotes are never split, since `(`, `)` and `+`
-/// inside a quoted token are not delimiters.
+/// piece before. Quoted or escaped delimiters require the token cursor.
 pub(crate) fn split_connection_list(body: &[u8]) -> Option<Vec<&[u8]>> {
-    let end = connection_list_end(body);
+    if body.len() <= SPLIT_BYTES {
+        return None;
+    }
+    let end = unescaped_connection_list_end(body)?;
     let list = &body[..end];
-    if list.len() <= SPLIT_BYTES || memchr::memchr(b'"', list).is_some() {
+    if list.len() <= SPLIT_BYTES {
         return None;
     }
     let mut pieces = Vec::with_capacity(list.len() / SPLIT_BYTES + 1);
@@ -3556,11 +3551,11 @@ impl<'a> ByteTokens<'a> {
         }
         let start = self.pos;
         let byte = self.bytes[self.pos];
-        if matches!(byte, b'(' | b')' | b'+' | b';') {
+        if matches!(byte, b'(' | b')' | b';') {
             self.pos += 1;
             return Some((start, &self.bytes[start..self.pos], false));
         }
-        if byte == b'-' {
+        if matches!(byte, b'+' | b'-') {
             let next = self.bytes.get(self.pos + 1).copied();
             if !next.is_some_and(|value| value.is_ascii_digit() || value == b'.') {
                 self.pos += 1;
@@ -3570,8 +3565,11 @@ impl<'a> ByteTokens<'a> {
         if byte == b'"' {
             self.pos += 1;
             let value_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'"' {
-                self.pos += 1;
+            while let Some(&byte) = self.bytes.get(self.pos) {
+                if byte == b'"' {
+                    break;
+                }
+                self.pos += 1 + usize::from(byte == b'\\' && self.pos + 1 < self.bytes.len());
             }
             let value_end = self.pos;
             if self.pos < self.bytes.len() {
@@ -3579,12 +3577,11 @@ impl<'a> ByteTokens<'a> {
             }
             return Some((start, &self.bytes[value_start..value_end], true));
         }
-        self.pos += 1;
-        while self.pos < self.bytes.len()
-            && !self.bytes[self.pos].is_ascii_whitespace()
-            && !matches!(self.bytes[self.pos], b'(' | b')' | b'+' | b';')
-        {
-            self.pos += 1;
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            if byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b';') {
+                break;
+            }
+            self.pos += 1 + usize::from(byte == b'\\' && self.pos + 1 < self.bytes.len());
         }
         Some((start, &self.bytes[start..self.pos], false))
     }
@@ -3677,8 +3674,10 @@ pub(crate) fn parse_i64_bytes(bytes: &[u8]) -> Option<i64> {
     }
     let mut index = 0;
     let mut sign = 1i64;
-    if bytes[0] == b'-' {
-        sign = -1;
+    if matches!(bytes[0], b'-' | b'+') {
+        if bytes[0] == b'-' {
+            sign = -1;
+        }
         index = 1;
     }
     if index == bytes.len() {
@@ -3792,6 +3791,28 @@ pub(crate) fn append_csv_micron(out: &mut String, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_escaped_connection_names_and_signed_numbers() {
+        let conns =
+            parse_connection_list(br"( block\(x\) A\+B\[0\] ) ( PIN pad\(1\) ) + USE POWER", 0)
+                .unwrap();
+        assert!(matches!(
+            conns.as_slice(),
+            [
+                Conn::Pin {
+                    instance: r"block\(x\)",
+                    pin: r"A\+B\[0\]"
+                },
+                Conn::Port(r"pad\(1\)"),
+            ]
+        ));
+        let mut tokens = ByteTokens::new(b"(+10 -20)");
+        assert_eq!(tokens.next(), Some(b"(".as_slice()));
+        assert_eq!(tokens.next_i64_or_rewind(), Some(10));
+        assert_eq!(tokens.next_i64_or_rewind(), Some(-20));
+        assert_eq!(tokens.next(), Some(b")".as_slice()));
+    }
 
     pub fn parse_one_macro(lef: &str, dbu: i64) -> MacroMap {
         let path = tempfile_path("def_tools_macro_test.lef");

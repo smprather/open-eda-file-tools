@@ -11,7 +11,7 @@ use crate::def::{
     RoutePoint, SPLIT_BYTES, orthogonal_bend, parse_i64_bytes, read_rect_deltas, read_route_point,
     rect_bbox, wire_bbox,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 
 pub(super) fn read_section<R: Read>(
@@ -21,23 +21,17 @@ pub(super) fn read_section<R: Read>(
     widths: &WidthRules,
     opts: &PdnParseOptions,
 ) -> io::Result<()> {
-    let PdnDesign {
-        nets,
-        wires,
-        polygons,
-        via_table,
-        via_placements,
-        skipped,
-        unresolved_vias,
-        layers,
-        ..
-    } = design;
-    let mut layer_ids: HashMap<String, LayerId> = layers
+    let mut layer_ids: HashMap<String, LayerId> = design
+        .layers
         .iter()
         .enumerate()
         .map(|(index, name)| (name.clone(), LayerId(index as u16)))
         .collect();
-    let mut names = HashSet::new();
+    let mut names = HashMap::new();
+    let mut nets = Vec::<SpecialNetInfo>::new();
+    let mut selected = Vec::<Option<SpecialNetId>>::new();
+    let mut pending = VecDeque::<PendingRecord>::new();
+    let mut next_id = 0;
     let mut record = Vec::new();
     for _ in 0..count {
         let offset = record_start(lexer, "SPECIALNETS")?;
@@ -61,82 +55,187 @@ pub(super) fn read_section<R: Read>(
             record.push(b'+');
             lexer.read_until_semicolon(&mut record)?;
         }
-        let (mut info, chunks) = analyze(&record, name, offset)?;
-        if opts
-            .use_filter
-            .as_ref()
-            .is_some_and(|filter| !info.use_kind.is_some_and(|kind| filter.contains(&kind)))
-        {
-            continue;
-        }
-        if !names.insert(info.name.clone()) {
-            return Err(at(offset, format!("duplicate special net {}", info.name)));
-        }
-        info.id = SpecialNetId(
-            u16::try_from(nets.len()).map_err(|_| at(offset, "too many special nets"))?,
-        );
-        let settings = ParseSettings {
-            net_id: info.id,
-            via_table,
-            widths,
-            opts,
+        let (info, chunks) = analyze(&record, name, offset)?;
+        let index = if let Some(&index) = names.get(&info.name) {
+            let net: &mut SpecialNetInfo = &mut nets[index];
+            net.use_kind = net.use_kind.or(info.use_kind);
+            net.voltage = net.voltage.or(info.voltage);
+            if net.source.is_none() {
+                net.source = info.source;
+            }
+            if net.original.is_none() {
+                net.original = info.original;
+            }
+            index
+        } else {
+            let index = nets.len();
+            names.insert(info.name.clone(), index);
+            nets.push(info);
+            selected.push(None);
+            index
         };
-        for batch in chunks.chunks(32) {
-            let parse = |chunk| RouteParser::new(settings).parse(chunk);
-            // Collect errors in source order, independently of scheduling.
-            let parsed: Vec<_> = if batch.len() == 1 {
-                vec![parse(batch[0])]
-            } else {
-                crate::threads::install(|| batch.par_iter().copied().map(parse).collect())
-            };
-            for result in parsed {
-                let mut result = result?;
-                let remap: Vec<_> = result
-                    .layers
-                    .iter()
-                    .map(|&name| {
-                        if let Some(&id) = layer_ids.get(name) {
-                            return Ok(id);
-                        }
-                        let id = LayerId(
-                            u16::try_from(layers.len())
-                                .map_err(|_| at(offset, "too many PDN layers"))?,
-                        );
-                        layers.push(name.to_owned());
-                        layer_ids.insert(name.to_owned(), id);
-                        Ok::<_, io::Error>(id)
-                    })
-                    .collect::<io::Result<_>>()?;
-                let polygon_base =
-                    u32::try_from(polygons.len()).map_err(|_| invalid("too many PDN polygons"))?;
-                wires.extend(result.wires, &remap, polygon_base)?;
-                polygons.append(&mut result.polygons);
-                via_placements.append(&mut result.vias);
-                skipped.add(result.skipped);
-                *unresolved_vias += result.unresolved_vias;
+        let retained = retains_net(opts, &nets[index]);
+        if pending.is_empty() && retained == Some(true) {
+            let id = net_id(&mut selected[index], &mut next_id, offset)?;
+            emit_record(&record, &chunks, id, design, &mut layer_ids, widths, opts)?;
+        } else {
+            if retained != Some(false) {
+                // A later record can supply the first USE for a rail. Defer
+                // geometry only while it is needed to preserve source order.
+                pending.push_back(PendingRecord {
+                    index,
+                    offset,
+                    bytes: std::mem::take(&mut record),
+                    chunks,
+                });
+            }
+            while let Some(front) = pending.front() {
+                let Some(retained) = retains_net(opts, &nets[front.index]) else {
+                    break;
+                };
+                let front = pending.pop_front().expect("pending record");
+                if retained {
+                    let id = net_id(&mut selected[front.index], &mut next_id, front.offset)?;
+                    emit_record(
+                        &front.bytes,
+                        &front.chunks,
+                        id,
+                        design,
+                        &mut layer_ids,
+                        widths,
+                        opts,
+                    )?;
+                }
             }
         }
-        nets.push(info);
     }
-    end_section(lexer, "SPECIALNETS")
+    end_section(lexer, "SPECIALNETS")?;
+    // With no remaining records, a missing USE cannot satisfy the filter.
+    for front in pending {
+        if retains_net(opts, &nets[front.index]) == Some(true) {
+            let id = net_id(&mut selected[front.index], &mut next_id, front.offset)?;
+            emit_record(
+                &front.bytes,
+                &front.chunks,
+                id,
+                design,
+                &mut layer_ids,
+                widths,
+                opts,
+            )?;
+        }
+    }
+    design.nets = nets
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(mut info, id)| {
+            info.id = id?;
+            Some(info)
+        })
+        .collect();
+    Ok(())
+}
+
+struct PendingRecord {
+    index: usize,
+    offset: u64,
+    bytes: Vec<u8>,
+    chunks: Vec<RouteChunk>,
+}
+
+fn retains_net(opts: &PdnParseOptions, info: &SpecialNetInfo) -> Option<bool> {
+    match &opts.use_filter {
+        None => Some(true),
+        Some(filter) if filter.is_empty() => Some(false),
+        Some(filter) => info.use_kind.map(|kind| filter.contains(&kind)),
+    }
+}
+
+fn net_id(
+    slot: &mut Option<SpecialNetId>,
+    next: &mut usize,
+    offset: u64,
+) -> io::Result<SpecialNetId> {
+    if let Some(id) = *slot {
+        return Ok(id);
+    }
+    let id = SpecialNetId(u16::try_from(*next).map_err(|_| at(offset, "too many special nets"))?);
+    *slot = Some(id);
+    *next += 1;
+    Ok(id)
+}
+
+fn emit_record(
+    bytes: &[u8],
+    chunks: &[RouteChunk],
+    net_id: SpecialNetId,
+    design: &mut PdnDesign,
+    layer_ids: &mut HashMap<String, LayerId>,
+    widths: &WidthRules,
+    opts: &PdnParseOptions,
+) -> io::Result<()> {
+    let settings = ParseSettings {
+        net_id,
+        via_table: &design.via_table,
+        widths,
+        opts,
+    };
+    for batch in chunks.chunks(32) {
+        let parse = |chunk: RouteChunk| {
+            RouteParser::new(settings).parse(&bytes[chunk.start..chunk.end], chunk)
+        };
+        // Collect errors in source order, independently of scheduling.
+        let parsed: Vec<_> = if batch.len() == 1 {
+            vec![parse(batch[0])]
+        } else {
+            crate::threads::install(|| batch.par_iter().copied().map(parse).collect())
+        };
+        for result in parsed {
+            let mut result = result?;
+            let remap: Vec<_> = result
+                .layers
+                .iter()
+                .map(|&name| {
+                    if let Some(&id) = layer_ids.get(name) {
+                        return Ok(id);
+                    }
+                    let id = LayerId(
+                        u16::try_from(design.layers.len())
+                            .map_err(|_| at(batch[0].offset, "too many PDN layers"))?,
+                    );
+                    design.layers.push(name.to_owned());
+                    layer_ids.insert(name.to_owned(), id);
+                    Ok::<_, io::Error>(id)
+                })
+                .collect::<io::Result<_>>()?;
+            let polygon_base = u32::try_from(design.polygons.len())
+                .map_err(|_| invalid("too many PDN polygons"))?;
+            design.wires.extend(result.wires, &remap, polygon_base)?;
+            design.polygons.append(&mut result.polygons);
+            design.via_placements.append(&mut result.vias);
+            design.skipped.add(result.skipped);
+            design.unresolved_vias += result.unresolved_vias;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct RouteChunk<'a> {
-    bytes: &'a [u8],
+struct RouteChunk {
+    start: usize,
+    end: usize,
     offset: u64,
     continuing: Option<RouteStatus>,
 }
 
-struct ChunkBuilder<'a> {
-    source: &'a [u8],
+struct ChunkBuilder {
     offset: u64,
     start: usize,
     continuing: Option<RouteStatus>,
-    chunks: Vec<RouteChunk<'a>>,
+    chunks: Vec<RouteChunk>,
 }
 
-impl<'a> ChunkBuilder<'a> {
+impl ChunkBuilder {
     fn boundary(&mut self, next: usize, continuing: Option<RouteStatus>) {
         if next - self.start >= SPLIT_BYTES {
             self.push(next);
@@ -146,7 +245,8 @@ impl<'a> ChunkBuilder<'a> {
 
     fn push(&mut self, end: usize) {
         self.chunks.push(RouteChunk {
-            bytes: &self.source[self.start..end],
+            start: self.start,
+            end,
             offset: self.offset + self.start as u64,
             continuing: self.continuing,
         });
@@ -161,7 +261,7 @@ fn analyze(
     bytes: &[u8],
     name: String,
     offset: u64,
-) -> io::Result<(SpecialNetInfo, Vec<RouteChunk<'_>>)> {
+) -> io::Result<(SpecialNetInfo, Vec<RouteChunk>)> {
     let mut info = SpecialNetInfo {
         id: SpecialNetId(0),
         name,
@@ -171,7 +271,6 @@ fn analyze(
         original: None,
     };
     let mut builder = ChunkBuilder {
-        source: bytes,
         offset,
         start: 0,
         continuing: None,
@@ -222,7 +321,13 @@ fn analyze(
                     info.original = Some(word(&mut tokens, offset, "original net")?.to_owned());
                     active = None;
                     subnet = false;
-                } else if !is_path_modifier(key) {
+                } else if active.is_some() && is_inline_patch(key, &mut tokens) {
+                    // Parenthesized deltas belong to the current path.
+                } else if is_path_modifier(key) {
+                    if !key.eq_ignore_ascii_case(b"TAPER") {
+                        need(&mut tokens, offset, "route modifier value")?;
+                    }
+                } else {
                     active = None;
                     subnet = false;
                 }
@@ -232,6 +337,11 @@ fn analyze(
                     if active.is_some() {
                         builder.boundary(position, active);
                     }
+                } else if active.is_some()
+                    && is_path_modifier(token)
+                    && !token.eq_ignore_ascii_case(b"TAPER")
+                {
+                    need(&mut tokens, offset, "route modifier value")?;
                 } else if subnet && active.is_none() {
                     active = route_status(token);
                     if active == Some(RouteStatus::Shield) {
@@ -247,9 +357,19 @@ fn analyze(
 }
 
 fn is_path_modifier(word: &[u8]) -> bool {
-    [b"SHAPE".as_slice(), b"STYLE", b"MASK"]
-        .iter()
-        .any(|key| word.eq_ignore_ascii_case(key))
+    [
+        b"SHAPE".as_slice(),
+        b"STYLE",
+        b"MASK",
+        b"TAPER",
+        b"TAPERRULE",
+    ]
+    .iter()
+    .any(|key| word.eq_ignore_ascii_case(key))
+}
+
+fn is_inline_patch(word: &[u8], tokens: &mut ByteTokens<'_>) -> bool {
+    word.eq_ignore_ascii_case(b"RECT") && tokens.peek() == Some(b"(")
 }
 
 fn route_status(word: &[u8]) -> Option<RouteStatus> {
@@ -466,8 +586,8 @@ impl<'a> RouteParser<'a> {
         }
     }
 
-    fn parse(mut self, chunk: RouteChunk<'a>) -> io::Result<Parsed<'a>> {
-        let mut tokens = ByteTokens::new(chunk.bytes);
+    fn parse(mut self, bytes: &'a [u8], chunk: RouteChunk) -> io::Result<Parsed<'a>> {
+        let mut tokens = ByteTokens::new(bytes);
         self.offset = chunk.offset;
         self.status = chunk.continuing;
         while let Some(token) = tokens.next() {
@@ -499,6 +619,12 @@ impl<'a> RouteParser<'a> {
             self.modifier_style().mask = read_mask(tokens, self.offset)?;
         } else if key.eq_ignore_ascii_case(b"STYLE") {
             need(tokens, self.offset, "route style number")?;
+        } else if self.status.is_some()
+            && (key.eq_ignore_ascii_case(b"TAPER")
+                || key.eq_ignore_ascii_case(b"TAPERRULE")
+                || is_inline_patch(key, tokens))
+        {
+            self.path_token(tokens, key)?;
         } else if key.eq_ignore_ascii_case(b"RECT") || key.eq_ignore_ascii_case(b"POLYGON") {
             self.end_path()?;
             let layer = word(tokens, self.offset, "patch layer")?;
@@ -1018,11 +1144,13 @@ mod tests {
         while text.len() <= SPLIT_BYTES {
             text.extend_from_slice(b"( 0 0 ) ");
         }
-        text.extend_from_slice(b" NEW M2 10 ( 0 0 ) ( 1 0 ) + USE POWER");
+        text.extend_from_slice(
+            b" + TAPERRULE NEW + RECT ( 0 0 1 1 ) + TAPER NEW M2 10 ( 0 0 ) ( 1 0 ) + USE POWER",
+        );
         let (info, chunks) = analyze(&text, "x".to_owned(), 0).unwrap();
         assert_eq!(info.use_kind, Some(NetUse::Power));
         assert_eq!(chunks.len(), 2);
-        assert!(chunks[1].bytes.starts_with(b"NEW M2"));
+        assert!(text[chunks[1].start..chunks[1].end].starts_with(b"NEW M2"));
         assert_eq!(chunks[1].continuing, Some(RouteStatus::Routed));
     }
 }

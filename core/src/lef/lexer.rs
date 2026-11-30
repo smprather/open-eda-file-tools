@@ -5,7 +5,7 @@
 //! of MB per design the per-byte calls were the dominant cost of every DEF
 //! query.
 
-use memchr::{memchr, memchr3};
+use memchr::{memchr, memchr2, memchr3};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -27,10 +27,10 @@ pub fn open_input(path: &Path) -> io::Result<Box<dyn Read + Send>> {
     Ok(crate::input::open(path)?)
 }
 
-/// Bytes that end a word: ASCII whitespace, `(`, `)`, `;`, `+` and `#`.
+/// Word boundaries and the escape marker. A plus inside a word is literal.
 const WORD_END: [bool; 256] = {
     let mut table = [false; 256];
-    let ends = b" \t\n\r\x0c();+#";
+    let ends = b" \t\n\r\x0c();#\\";
     let mut index = 0;
     while index < ends.len() {
         table[ends[index] as usize] = true;
@@ -53,7 +53,7 @@ impl<R: Read> Lexer<R> {
         Self::with_buffer_limit(reader, LEXER_BUF_SIZE)
     }
 
-    pub(super) fn with_buffer_limit(reader: R, limit: usize) -> Self {
+    pub(crate) fn with_buffer_limit(reader: R, limit: usize) -> Self {
         Self {
             reader,
             buffer: vec![0; limit.clamp(1, LEXER_BUF_SIZE)],
@@ -106,6 +106,9 @@ impl<R: Read> Lexer<R> {
     fn read_word(&mut self, first: u8, offset: u64) -> io::Result<Option<Token>> {
         let mut bytes = Vec::with_capacity(16);
         bytes.push(first);
+        if first == b'\\' {
+            self.copy_escaped_byte(Some(&mut bytes))?;
+        }
         loop {
             if self.pos >= self.end && !self.refill()? {
                 break;
@@ -120,9 +123,18 @@ impl<R: Read> Lexer<R> {
             if self.pos < self.end {
                 // The delimiter stays unread, except a comment, which ends
                 // the word and is consumed with it.
-                if self.buffer[self.pos] == b'#' {
-                    self.pos += 1;
-                    self.skip_comment()?;
+                match self.buffer[self.pos] {
+                    b'#' => {
+                        self.pos += 1;
+                        self.skip_comment()?;
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        bytes.push(b'\\');
+                        self.copy_escaped_byte(Some(&mut bytes))?;
+                        continue;
+                    }
+                    _ => {}
                 }
                 break;
             }
@@ -141,11 +153,16 @@ impl<R: Read> Lexer<R> {
                 break;
             }
             let chunk = &self.buffer[self.pos..self.end];
-            match memchr(b'"', chunk) {
+            match memchr2(b'"', b'\\', chunk) {
                 Some(index) => {
+                    let delimiter = chunk[index];
                     bytes.extend_from_slice(&chunk[..index]);
                     self.pos += index + 1;
-                    break;
+                    if delimiter == b'"' {
+                        break;
+                    }
+                    bytes.push(b'\\');
+                    self.copy_escaped_byte(Some(&mut bytes))?;
                 }
                 None => {
                     bytes.extend_from_slice(chunk);
@@ -158,6 +175,15 @@ impl<R: Read> Lexer<R> {
             offset,
             quoted: true,
         }))
+    }
+
+    fn copy_escaped_byte(&mut self, out: Option<&mut Vec<u8>>) -> io::Result<()> {
+        if let Some((byte, _)) = self.next_byte()?
+            && let Some(out) = out
+        {
+            out.push(byte);
+        }
+        Ok(())
     }
 
     fn skip_comment(&mut self) -> io::Result<()> {
@@ -241,6 +267,7 @@ impl<R: Read> Lexer<R> {
         let mut in_quote = false;
         let mut in_comment = false;
         let mut depth = 0usize;
+        let mut previous = None;
         loop {
             if self.pos >= self.end && !self.refill()? {
                 return Err(io::Error::new(
@@ -254,6 +281,7 @@ impl<R: Read> Lexer<R> {
                     Some(index) => {
                         self.pos += index + 1;
                         in_comment = false;
+                        previous = Some(b' ');
                         if let Some(out) = out.as_deref_mut() {
                             out.push(b' ');
                         }
@@ -263,18 +291,22 @@ impl<R: Read> Lexer<R> {
                 continue;
             }
             if in_quote {
-                let (length, closed) = match memchr(b'"', chunk) {
-                    Some(index) => (index + 1, true),
-                    None => (chunk.len(), false),
-                };
+                let hit = memchr2(b'"', b'\\', chunk);
+                let length = hit.map_or(chunk.len(), |index| index + 1);
+                let delimiter = hit.map(|index| chunk[index]);
                 if let Some(out) = out.as_deref_mut() {
                     out.extend_from_slice(&chunk[..length]);
                 }
                 self.pos += length;
-                in_quote = !closed;
+                if delimiter == Some(b'\\') {
+                    self.copy_escaped_byte(out.as_deref_mut())?;
+                } else if delimiter == Some(b'"') {
+                    in_quote = false;
+                    previous = Some(b'"');
+                }
                 continue;
             }
-            let hit = if stop_at_plus {
+            let delimiter = if stop_at_plus {
                 // Hop to the next `+` or the next other delimiter, whichever
                 // comes first; parentheses are counted only in the skipped
                 // bytes, when a `+` needs a depth.
@@ -284,6 +316,8 @@ impl<R: Read> Lexer<R> {
             } else {
                 memchr3(b';', b'"', b'#', chunk)
             };
+            // Escapes are consumed before interpreting the following byte.
+            let hit = memchr(b'\\', &chunk[..delimiter.unwrap_or(chunk.len())]).or(delimiter);
             let skipped = &chunk[..hit.unwrap_or(chunk.len())];
             if stop_at_plus {
                 let opens = memchr::memchr_iter(b'(', skipped).count();
@@ -293,22 +327,29 @@ impl<R: Read> Lexer<R> {
             match hit {
                 Some(index) => {
                     let byte = chunk[index];
+                    let before = skipped.last().copied().or(previous);
                     if let Some(out) = out.as_deref_mut() {
                         out.extend_from_slice(&chunk[..index]);
-                        if byte == b'"' {
-                            out.push(b'"');
-                        }
                     }
                     self.pos += index + 1;
+                    previous = Some(byte);
                     match byte {
                         b';' => return Ok(false),
-                        b'+' if depth == 0 => return Ok(true),
-                        b'+' => {
-                            if let Some(out) = out.as_deref_mut() {
-                                out.push(b'+');
-                            }
+                        b'+' if depth == 0
+                            && before
+                                .is_none_or(|byte| byte.is_ascii_whitespace() || byte == b')') =>
+                        {
+                            return Ok(true);
                         }
-                        b'"' => in_quote = true,
+                        b'+' | b'"' | b'\\' => {
+                            if let Some(out) = out.as_deref_mut() {
+                                out.push(byte);
+                            }
+                            if byte == b'\\' {
+                                self.copy_escaped_byte(out.as_deref_mut())?;
+                            }
+                            in_quote = byte == b'"';
+                        }
                         _ => in_comment = true,
                     }
                 }
@@ -316,6 +357,7 @@ impl<R: Read> Lexer<R> {
                     if let Some(out) = out.as_deref_mut() {
                         out.extend_from_slice(chunk);
                     }
+                    previous = chunk.last().copied().or(previous);
                     self.pos = self.end;
                 }
             }
@@ -371,10 +413,7 @@ mod tests {
         assert_eq!(&texts[..5], ["UNITS", "DISTANCE", "MICRONS", "1000", ";"]);
         assert!(texts.contains(&"-10") && texts.contains(&"+20"));
         assert!(texts.contains(&"a;b # c"));
-        assert_eq!(
-            &texts[texts.len() - 7..],
-            ["A", "+", "B", "(", "x", ")", "q"]
-        );
+        assert_eq!(&texts[texts.len() - 5..], ["A+B", "(", "x", ")", "q"]);
     }
 
     #[test]
@@ -435,6 +474,24 @@ mod tests {
             assert!(lexer.read_until_plus_or_semicolon(&mut out).unwrap());
             assert_eq!(out, b"- n1 ( u1 A + SYNTHESIZED ) ( u2 B ) ", "step {step}");
             lexer.skip_until_semicolon().unwrap();
+        }
+    }
+
+    #[test]
+    fn escaped_delimiters_and_exponents_survive_buffer_boundaries() {
+        let data =
+            br#"rail\+a\(b\) ( u\(x A\+Z\[0\] ) + VOLTAGE 7.5e+02 + PROPERTY p "word \" ; + #" ;"#;
+        for step in [1, 2, 3, 5, data.len()] {
+            let mut lexer = Lexer::new(Trickle { data, step });
+            assert_eq!(lexer.next_token().unwrap().unwrap().text, r"rail\+a\(b\)");
+            let mut leading = Vec::new();
+            assert!(lexer.read_until_plus_or_semicolon(&mut leading).unwrap());
+            assert_eq!(leading, br" ( u\(x A\+Z\[0\] ) ");
+            assert_eq!(lexer.next_token().unwrap().unwrap().text, "VOLTAGE");
+            assert_eq!(lexer.next_token().unwrap().unwrap().text, "7.5e+02");
+            let mut tail = Vec::new();
+            lexer.read_until_semicolon(&mut tail).unwrap();
+            assert_eq!(tail, br#" + PROPERTY p "word \" ; + #" "#);
         }
     }
 

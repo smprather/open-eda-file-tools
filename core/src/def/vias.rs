@@ -116,6 +116,9 @@ pub struct DefVia {
     pub layers: Vec<DefViaLayer>,
     pub rule: Option<String>,
     pub cut_pattern: Option<String>,
+    /// Via-level DEF `CUTMASK` hexadecimal text, preserving its width, case,
+    /// and any `0x` prefix. [`ViaCut::mask`] carries shape and placement masks.
+    pub cut_mask: Option<String>,
     pub cut_array: Option<DefViaCutArray>,
     bbox: Option<[i64; 4]>,
 }
@@ -257,6 +260,7 @@ impl ViaTable {
                 layers,
                 rule: source.rule.clone(),
                 cut_pattern,
+                cut_mask: None,
                 cut_array,
                 bbox: None,
             })?;
@@ -325,6 +329,7 @@ impl ViaTable {
         let name = required(lexer)?.text;
         let mut layers = Vec::new();
         let mut generated = GeneratedVia::default();
+        let mut cut_mask = None;
         let mut marker = required(lexer)?;
         while marker.is_keyword("+") {
             let clause = required(lexer)?;
@@ -347,15 +352,12 @@ impl ViaTable {
                     "ORIGIN" => generated.origin = numbers(lexer)?,
                     "OFFSET" => generated.offset = numbers(lexer)?,
                     "PATTERN" => generated.pattern = Some(required(lexer)?.text),
-                    // A legacy property that does not change the local shapes.
-                    "PATTERNNAME" => {
-                        required(lexer)?;
-                    }
+                    "CUTMASK" => cut_mask = Some(read_cut_mask(lexer)?),
+                    // Via-level extensions such as MASK, RESISTANCE, and
+                    // PROPERTY do not define local shapes.
                     _ => {
-                        return Err(invalid(format!(
-                            "invalid VIAS clause '{}' at byte {}",
-                            clause.text, clause.offset,
-                        )));
+                        marker = skip_via_clause(lexer)?;
+                        continue;
                     }
                 }
                 marker = required(lexer)?;
@@ -365,7 +367,7 @@ impl ViaTable {
             return Err(invalid(format!("expected ';' after via {name}")));
         }
         if layers.is_empty() {
-            return generated.finish(name);
+            return generated.finish(name, cut_mask);
         }
         if generated.rule.is_some() {
             return Err(invalid(format!(
@@ -381,6 +383,7 @@ impl ViaTable {
             layers,
             rule: None,
             cut_pattern: None,
+            cut_mask,
             cut_array: None,
             bbox: None,
         })
@@ -396,19 +399,61 @@ impl ViaTable {
             .all(|&layer| self.layer_stack.contains_key(layer))
         {
             names.sort_by_key(|&layer| self.layer_stack[layer].0);
-        } else if let Some(index) = names
-            .iter()
-            .position(|&layer| self.layer_stack.get(layer).is_some_and(|&(_, cut)| cut))
-        {
-            // Keep the source order of the two routing layers when an entry
-            // is missing from the technology stack.
-            match index {
-                0 => names.swap(0, 1),
-                2 => names.swap(1, 2),
-                _ => {}
+        } else {
+            let cut_index = if self.layer_stack.is_empty() {
+                // Preserve the positional fallback when the names are ambiguous.
+                let mut candidates = (0..names.len()).filter(|&i| looks_like_cut_layer(names[i]));
+                candidates.next().filter(|_| candidates.next().is_none())
+            } else {
+                names
+                    .iter()
+                    .position(|&layer| self.layer_stack.get(layer).is_some_and(|&(_, cut)| cut))
+            };
+            // Keep the source order of the two routing layers when the
+            // technology stack cannot order them.
+            if let Some(index) = cut_index {
+                names.swap(index, 1);
             }
         }
         names.map(|name| Some(name.clone()))
+    }
+}
+
+fn looks_like_cut_layer(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'V' | b'v', b'0'..=b'9', ..])
+        || name.get(..3).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("VIA") || prefix.eq_ignore_ascii_case("CUT")
+        })
+}
+
+fn read_cut_mask<R: Read>(lexer: &mut Lexer<R>) -> io::Result<String> {
+    let token = required(lexer)?;
+    let digits = token
+        .text
+        .strip_prefix("0x")
+        .or_else(|| token.text.strip_prefix("0X"))
+        .unwrap_or(&token.text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid(format!(
+            "invalid via CUTMASK '{}' at byte {}",
+            token.text, token.offset,
+        )));
+    }
+    Ok(token.text)
+}
+
+fn skip_via_clause<R: Read>(lexer: &mut Lexer<R>) -> io::Result<Token> {
+    let mut depth = 0usize;
+    loop {
+        let token = required(lexer)?;
+        if token.is_keyword(";") || (depth == 0 && token.is_keyword("+")) {
+            return Ok(token);
+        }
+        if token.is_keyword("(") {
+            depth += 1;
+        } else if token.is_keyword(")") {
+            depth = depth.saturating_sub(1);
+        }
     }
 }
 
@@ -485,7 +530,7 @@ struct GeneratedVia {
 }
 
 impl GeneratedVia {
-    fn finish(self, name: String) -> io::Result<DefVia> {
+    fn finish(self, name: String, cut_mask: Option<String>) -> io::Result<DefVia> {
         let rule = self
             .rule
             .ok_or_else(|| invalid("generated via lacks VIARULE"))?;
@@ -556,6 +601,7 @@ impl GeneratedVia {
             layers,
             rule: Some(rule),
             cut_pattern: self.pattern,
+            cut_mask,
             cut_array: Some(array),
             bbox: None,
         })

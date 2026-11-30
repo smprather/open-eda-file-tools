@@ -334,7 +334,12 @@ pub(super) fn parse_generated_rule<R: Read>(
                     return value_error(format!("{}{key} appears before LAYER", ctx()));
                 };
                 match key.as_str() {
-                    "ENCLOSURE" => layer.enclosure = Some(numbers(lexer, &ctx, &key)?),
+                    "ENCLOSURE" => {
+                        let first = parse_number(lexer, &ctx, &key)?;
+                        let second = parse_number(lexer, &ctx, &key)?;
+                        rule_qualifiers(lexer, &ctx, &key)?;
+                        layer.enclosure = Some([first, second]);
+                    }
                     "RECT" => {
                         layer.rect = Some(rect_bounds(numbers(lexer, &ctx, &key)?));
                     }
@@ -345,7 +350,7 @@ pub(super) fn parse_generated_rule<R: Read>(
                             return value_error(format!("{}expected BY in SPACING", ctx()));
                         }
                         let y = parse_number(lexer, &ctx, &key)?;
-                        statement_end(lexer, &ctx, &key)?;
+                        rule_qualifiers(lexer, &ctx, &key)?;
                         layer.spacing = Some([x, y]);
                     }
                 }
@@ -453,6 +458,39 @@ fn numbers<const N: usize, R: Read>(
     }
     statement_end(lexer, ctx, statement)?;
     Ok(result)
+}
+
+fn rule_qualifiers<R: Read>(
+    lexer: &mut LefLexer<R>,
+    ctx: &impl Fn() -> String,
+    statement: &str,
+) -> LefResult<()> {
+    let missing = || format!("{}expected ';' after {statement}", ctx());
+    loop {
+        let token = lexer.required(missing)?;
+        if token.is_keyword(";") {
+            return Ok(());
+        }
+        // A new rule statement before the semicolon indicates a missing terminator.
+        if [
+            "LAYER",
+            "ENCLOSURE",
+            "RECT",
+            "SPACING",
+            "RESISTANCE",
+            "PROPERTY",
+            "DIRECTION",
+            "OVERHANG",
+            "METALOVERHANG",
+            "BEGINEXT",
+            "END",
+        ]
+        .iter()
+        .any(|keyword| token.is_keyword(keyword))
+        {
+            return value_error(missing());
+        }
+    }
 }
 
 fn statement_end<R: Read>(

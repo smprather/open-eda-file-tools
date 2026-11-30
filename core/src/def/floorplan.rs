@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-use super::{Lexer, Token, open_input, parse_def_units, skip_unrequested_def_data};
+use super::{ByteTokens, Lexer, Token, open_input, parse_def_units, skip_unrequested_def_data};
 use crate::{Error, Orient};
 
 /// Floorplan context in the DEF's database units.
@@ -165,18 +165,28 @@ pub(super) fn read_floorplan_item<R: Read>(
     } else if token.is_keyword("ROW") {
         floorplan.rows.push(read_row(lexer)?);
     } else if token.is_keyword("PINS") {
-        read_section(lexer, "PINS", |lexer| {
-            if include_pg_pins {
-                if let Some(pin) = read_pin(lexer)? {
-                    floorplan.pg_pins.push(pin);
-                }
-                Ok(())
-            } else {
-                lexer.skip_until_semicolon()
+        let mut record = Vec::new();
+        read_section(lexer, "PINS", |lexer, offset| {
+            if !include_pg_pins {
+                return lexer.skip_until_semicolon();
             }
+            record.clear();
+            lexer.read_until_semicolon(&mut record)?;
+            if is_pg_pin(&record) {
+                record.push(b';');
+                let mut pin_lexer = Lexer::with_buffer_limit(record.as_slice(), record.len());
+                let pin = read_pin(&mut pin_lexer).map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("DEF PINS record starting at byte {offset}: {err}"),
+                    )
+                })?;
+                floorplan.pg_pins.push(pin);
+            }
+            Ok(())
         })?;
     } else if token.is_keyword("BLOCKAGES") {
-        read_section(lexer, "BLOCKAGES", |lexer| {
+        read_section(lexer, "BLOCKAGES", |lexer, _| {
             if include_blockages {
                 floorplan.blockages.push(read_blockage(lexer)?);
                 Ok(())
@@ -238,7 +248,40 @@ fn read_row<R: Read>(lexer: &mut Lexer<R>) -> io::Result<DefRow> {
     Ok(row)
 }
 
-fn read_pin<R: Read>(lexer: &mut Lexer<R>) -> io::Result<Option<DefPgPin>> {
+fn is_pg_pin(record: &[u8]) -> bool {
+    let mut tokens = ByteTokens::new(record);
+    tokens.next(); // Pin name.
+    let mut pg_use = false;
+    let mut depth = 0usize;
+    while let Some((_, token, quoted)) = tokens.next_with_start() {
+        if quoted {
+            continue;
+        }
+        if token == b"(" {
+            depth += 1;
+        } else if token == b")" {
+            depth = depth.saturating_sub(1);
+        }
+        if depth != 0 || token != b"+" {
+            continue;
+        }
+        let Some((_, keyword, false)) = tokens.next_with_start() else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case(b"SPECIAL") {
+            return true;
+        }
+        if keyword.eq_ignore_ascii_case(b"USE") {
+            pg_use = tokens.next_with_start().is_some_and(|(_, kind, quoted)| {
+                !quoted
+                    && (kind.eq_ignore_ascii_case(b"POWER") || kind.eq_ignore_ascii_case(b"GROUND"))
+            });
+        }
+    }
+    pg_use
+}
+
+fn read_pin<R: Read>(lexer: &mut Lexer<R>) -> io::Result<DefPgPin> {
     let mut pin = DefPgPin {
         name: next(lexer, "DEF pin name")?.text,
         net: None,
@@ -263,6 +306,8 @@ fn read_pin<R: Read>(lexer: &mut Lexer<R>) -> io::Result<Option<DefPgPin>> {
                 last_port(&mut pin).shapes.push(shape);
                 token = end;
                 continue;
+            } else if keyword.is_keyword("VIA") {
+                skip_pin_via(lexer)?;
             } else if let Some(status) = pin_status(&keyword) {
                 expect(lexer, "(")?;
                 let (x, y) = read_point(lexer, None)?;
@@ -277,20 +322,12 @@ fn read_pin<R: Read>(lexer: &mut Lexer<R>) -> io::Result<Option<DefPgPin>> {
         }
         token = next(lexer, "end of DEF pin record")?;
     }
-    if !pin.special
-        && !pin.use_kind.as_ref().is_some_and(|kind| {
-            kind.eq_ignore_ascii_case("POWER") || kind.eq_ignore_ascii_case("GROUND")
-        })
-    {
-        return Ok(None);
-    }
-
     for port in &mut pin.ports {
         if let Some(placement) = port.placement {
             place_port(port, placement)?;
         }
     }
-    Ok(Some(pin))
+    Ok(pin)
 }
 
 fn pin_status(token: &Token) -> Option<DefPinStatus> {
@@ -319,12 +356,20 @@ fn read_pin_shape<R: Read>(
     let layer = next(lexer, "DEF pin layer name")?.text;
     let mut mask = None;
     let mut first = next(lexer, "DEF pin shape")?;
-    if first.is_keyword("MASK") {
-        mask = Some(number(lexer, "DEF pin mask")?);
-        first = next(lexer, "DEF pin shape")?;
-    }
-    if first.is_keyword("SPACING") || first.is_keyword("DESIGNRULEWIDTH") {
-        let _ = number::<i64, _>(lexer, "DEF pin spacing or rule width")?;
+    while !first.is_keyword("(") {
+        if first.is_keyword("+") {
+            first = next(lexer, "DEF pin shape modifier")?;
+        }
+        if first.is_keyword("MASK") {
+            mask = Some(number(lexer, "DEF pin mask")?);
+        } else if first.is_keyword("SPACING") || first.is_keyword("DESIGNRULEWIDTH") {
+            let _: i64 = number(lexer, "DEF pin spacing or rule width")?;
+        } else {
+            return Err(invalid(format!(
+                "invalid DEF pin shape before byte {}",
+                first.offset
+            )));
+        }
         first = next(lexer, "DEF pin shape")?;
     }
     let (geometry, end) = geometry(lexer, first, polygon)?;
@@ -336,6 +381,26 @@ fn read_pin_shape<R: Read>(
         },
         end,
     ))
+}
+
+fn skip_pin_via<R: Read>(lexer: &mut Lexer<R>) -> io::Result<()> {
+    next(lexer, "DEF pin via name")?;
+    let mut point = next(lexer, "DEF pin via mask or point")?;
+    if point.is_keyword("+") {
+        point = next(lexer, "DEF pin via mask")?;
+    }
+    if point.is_keyword("MASK") {
+        next(lexer, "DEF pin via mask value")?;
+        point = next(lexer, "DEF pin via point")?;
+    }
+    if !point.is_keyword("(") {
+        return Err(invalid(format!(
+            "expected DEF pin via point at byte {}",
+            point.offset
+        )));
+    }
+    read_point(lexer, None)?;
+    Ok(())
 }
 
 fn place_port(port: &mut DefPinPort, placement: DefPinPlacement) -> io::Result<()> {
@@ -419,7 +484,7 @@ fn read_blockage<R: Read>(lexer: &mut Lexer<R>) -> io::Result<DefBlockage> {
 fn read_section<R: Read>(
     lexer: &mut Lexer<R>,
     section: &str,
-    mut visit: impl FnMut(&mut Lexer<R>) -> io::Result<()>,
+    mut visit: impl FnMut(&mut Lexer<R>, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     let count: usize = number(lexer, "DEF section count")?;
     expect(lexer, ";")?;
@@ -441,7 +506,7 @@ fn read_section<R: Read>(
                 token.offset
             )));
         }
-        visit(lexer)?;
+        visit(lexer, token.offset)?;
         found += 1;
     }
 }

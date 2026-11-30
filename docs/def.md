@@ -233,7 +233,10 @@ return identical rows and counts to direct scans.
 ## Rust physical layout API
 
 `def::read_special_nets_pdn(path, library, options)` scans a DEF once, skips
-component and special-net connection bytes, and stops after `END SPECIALNETS`.
+component and special-net connection bytes and any regular `NETS` before
+`SPECIALNETS`, and stops after `END SPECIALNETS`. Repeated records for a
+special net share an ID. The first supplied value of each metadata field
+wins, and the reader emits geometry in source order.
 Pass a `lef::LibraryData` from `lef::parse_lef_with_options` to seed the layer
 stack and via masters. DEF via definitions take precedence over matching LEF
 names. Call `def::read_def_instances_and_pdn` to collect placed component boxes
@@ -241,7 +244,8 @@ from that same stream.
 
 The result exposes design name, units, die polygon, rows, nets, wires,
 polygons, and via placements. Enable `include_pg_pins` or `include_blockages`
-to read those layers of floorplan context. The standalone
+to read those layers of floorplan context. Only qualifying PG pins have their
+geometry decoded. The standalone
 `def::read_def_floorplan` stops at the `COMPONENTS` header, so it includes
 only sections seen before that point. Component boxes anchor the oriented
 LEF `SIZE` boundary at the DEF location. When placing raw LEF port or
@@ -255,6 +259,8 @@ Via array steps are in die axes. Use `PdnViaPlacement::try_overall_bbox` for
 checked bounds and `cuts` to enumerate cut boxes lazily. A missing via
 master increments `unresolved_vias`. Segments with an unresolved route layer
 are counted in `skipped.after_via`.
+DEF via masters expose an optional producer-supplied `DefVia::cut_mask`
+as raw hex text, including its prefix when present.
 
 The readers accept plain, gzip, and application-decoded DEF through the
 [Rust input opener](ai-api.md#physical-layout-and-power-distribution).
