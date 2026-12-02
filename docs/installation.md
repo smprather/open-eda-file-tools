@@ -1,7 +1,8 @@
 # Installation
 
-`open-eda-file-tools` is a single Python project that installs all five
-libraries (`liberty_tools`, `lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`)
+`open-eda-file-tools` is a single Python project that installs all the
+libraries (`liberty_tools`, `lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`,
+`timing_data`)
 and all command-line tools (`liberty-tools`, `liberty-format`, `liberty-view`,
 `lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`).
 

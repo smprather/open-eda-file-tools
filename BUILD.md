@@ -133,7 +133,8 @@ output: /tmp/run/instances.parquet (… MB)
 ```
 
 The helper sets `CARGO_HOME`/`CARGO_TARGET_DIR` under `$PWD`, builds with
-`--offline --locked`, assembles `py/{liberty_tools,lef_tools,def_tools}`,
+`--offline --locked`, assembles
+`py/{liberty_tools,lef_tools,def_tools,timing_data,sdc_tools}`,
 disables bytecode writes, and pins the interpreter (`PYTHON` override, checked
 against `.python-version`). Nothing outside `$PWD` is written and the checkout
 may be read-only. Once installed, `def-tools instances` uses the same pin
@@ -146,7 +147,7 @@ checkout.
 
 - Rust backend: `src/lib.rs`, `src/lef/`, `src/def.rs`. Python API/CLI:
   `liberty_tools/`, `lef_tools/`, `def_tools/` (`__init__.py`, `cli.py`,
-  `instances.py`, `io_config.py`, `sdc.py`).
+  `instances.py`, `io_config.py`, `sdc.py`), and `timing_data/`.
 - Rebuild incrementally with the same command. The helper is safe to re-run:
   it reuses `$PWD/.cargo-target`.
 - **Do not add crates offline.** A new dependency needs a networked

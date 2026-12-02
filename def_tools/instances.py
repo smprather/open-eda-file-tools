@@ -23,12 +23,9 @@ from liberty_tools._native import (
     write_instance_table,
 )
 
-from .clock_data import (
-    ClockDataError,
-    read_clock_cells,
-    read_clock_data,
-    resolve_clock_instances,
-)
+from timing_data import ClockDataError, read_clock_cells, read_clock_data
+
+from .clock_data import resolve_clock_instances
 from .clock_roles import cell_clock_roles, cell_sequential_flags
 
 FORMATS = ("csv", "parquet", "table")

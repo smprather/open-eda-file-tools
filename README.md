@@ -14,7 +14,7 @@ tool for each. One package, one version, one install.
 | Cell LEF `.lef` | `lef_tools` | `lef-tools` | [docs/lef.md](docs/lef.md) |
 | DEF `.def` | `def_tools` | `def-tools` | [docs/def.md](docs/def.md) |
 | SDC `.sdc`, `.sdc.gz` | `sdc_tools` | `sdc-tools` | [docs/sdc.md](docs/sdc.md) |
-| OTD `.otd` (open timing data) | `def_tools.otd` | `def-tools` | [docs/otd.md](docs/otd.md) |
+| OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `def-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
 | SPEF / DSPF `.spef`, `.dspf` | `pex_tools` | `pex-tools` | [docs/pex.md](docs/pex.md) |
 
 The text-format readers accept plain or gzip-compressed input and detect
@@ -171,7 +171,9 @@ and pass that instead: `--clock-data design.otd.gz` reads
 [OTD](docs/otd-overview.md), an open interchange format for timing data.
 An OTD net record can optionally name its driving instance and pin.
 Vendor timing-window files are not read here; a reader for one plugs in as a
-named backend (`--twf design.twf.gz` uses the backend called `twf`).
+named backend (`--twf design.twf.gz` uses the backend called `twf`). The
+shared Python API can report clock roles and domains from either source
+without a DEF. [Timing-data readers and reports](docs/timing-data.md).
 
 ## Things worth knowing before you trust a number
 

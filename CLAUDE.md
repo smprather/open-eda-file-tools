@@ -10,6 +10,7 @@ libraries and command-line tools under the `open-eda-file-tools` umbrella:
   (`liberty-view`, `liberty-tools format`, and the `liberty-format` wrapper).
 - `lef_tools` — cell LEF parser and queries (`lef-tools`).
 - `def_tools` — DEF parser, binary cache and design queries (`def-tools`).
+- `timing_data` — shared clock/data roles, reader discovery, reports, and OTD.
 - `sdc_tools` — SDC clock extraction (`sdc-tools`), evaluated in a real Tcl
   interpreter with stubbed SDC commands.
 - `pex_tools` — SPEF/DSPF parasitic parser (`pex-tools`), parallel net-block
@@ -262,8 +263,11 @@ def_tools/cli.py          click CLI (`def-tools <command>`)
 def_tools/instances.py    instance bbox dumper (`def-tools instances`, CSV/Parquet/table in microns)
 def_tools/sdc.py          clock roots for `clock-instances` (adapter over `sdc_tools.clocks`)
 def_tools/clock_roles.py  Liberty cell clock roles (through pins, endpoints, clock gates)
-def_tools/clock_data.py   clock/data classification backends and net/pin -> instance resolution
-def_tools/otd.py          OTD (Open Timing Data) reader/writer; parser in `src/otd.rs`
+def_tools/clock_data.py   DEF/Liberty instance resolution and legacy clock-data imports
+def_tools/otd.py          compatibility imports for OTD
+timing_data/clock_data.py reader contract, discovery, and source selection
+timing_data/otd.py        OTD (Open Timing Data) reader/writer over `src/otd.rs`
+timing_data/report.py     clock role and domain CSV report
 def_tools/io_config.py    storage benchmark / IO policy config
 tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
 ```
@@ -297,10 +301,10 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   rotations and mirrors in the common DBU scale. CSV, Parquet, and table
   share the flat dump's column formatting. Clock net and pin resolution
   reads top-level connectivity.
-- **`is_clock` sources are backends that answer, not formats.**
-  `def_tools/clock_data.py` defines the seam: a backend maps one file to a
-  role (`c`/`d`/`u`/`z`) per net, pin or instance (`ClockData`), and this repo
-  resolves clock objects to instances. Built-ins are `otd` and `names`; any
+- **Timing-data backends supply roles and domains.** A `timing_data` backend
+  maps one file to a role (`c`/`d`/`u`/`z`) per net, pin or instance in
+  `ClockData`. `def_tools.clock_data` resolves those objects to instances
+  using DEF and Liberty. Built-ins are `otd` and `names`. Any
   other name (`twf` included) is a plug-in via the
   `open_eda_file_tools.clock_data` entry-point group, the
   `OPEN_EDA_CLOCK_DATA_BACKENDS` env var, or `register_backend`. Built-in

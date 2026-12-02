@@ -139,36 +139,11 @@ automatically for `.otd` / `.otd.gz`) and `names` (the `--clock-cells` list).
 There is no open TWF format, so **no vendor TWF reader ships here**; a `.twf`
 file maps to the backend name `twf`, which must be plugged in.
 
-**Plugging in a backend** (for example a vendor TWF reader kept outside this
-repository). A backend is a callable `reader(path: Path) -> ClockData`:
+The [timing-data API](timing-data.md) documents backend registration and
+role reports. Backend authors can import `ClockData` from `timing_data`.
 
-```python
-from pathlib import Path
-from def_tools.clock_data import ClockData
+**Mapping clock roles to DEF instances**
 
-def read(path: Path) -> ClockData:
-    # nets: {net: role}; pins: {(instance, pin): role}; instances: {instance: role}
-    return ClockData("twf", path, nets={"clk_leaf_3": "c"}, pins={("u_icg", "CK"): "c"})
-```
-
-Make it available by any of:
-
-- an entry point in the `open_eda_file_tools.clock_data` group of an installed
-  package: `twf = "my_package.twf_reader:read"`;
-- the environment variable
-  `OPEN_EDA_CLOCK_DATA_BACKENDS="twf=my_package.twf_reader:read"`
-  (comma-separated, for builds without package metadata);
-- `def_tools.clock_data.register_backend("twf", read)` from Python.
-
-The built-in names `otd` and `names` cannot be replaced. Raise `ValueError`
-from a reader for a malformed file.
-
-**Semantics every backend shares.**
-
-- *One role per object.* If the source holds several records for one object
-  (one per launching clock edge is common, and then every clock net also has
-  data records), the backend applies the precedence rule: **any clock record
-  makes the object `c`**.
 - A clock net marks the instances that **drive** it, including sequential
   drivers such as divider flip-flops.
 - A clock pin marks its instance through an output or a clock-through

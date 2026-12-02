@@ -42,6 +42,8 @@ include = [
   "lef_tools/py.typed",
   "def_tools/*.py",
   "def_tools/py.typed",
+  "timing_data/*.py",
+  "timing_data/py.typed",
   "sdc_tools/*.py",
   "sdc_tools/py.typed",
   "pex_tools/*.py",

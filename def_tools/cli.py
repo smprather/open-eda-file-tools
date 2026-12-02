@@ -15,6 +15,15 @@ from liberty_tools._native import (
     write_net_shapes_csv_from_cache,
 )
 
+from timing_data import (
+    ClockDataError,
+    ClockDataFormatError,
+    parse_source,
+    read_clock_data,
+    write_clock_roles_csv,
+)
+
+from .clock_data import resolve_clock_instances
 from .instances import (
     AVAILABLE_COLUMNS,
     CANONICAL_COLUMNS,
@@ -31,13 +40,6 @@ from .instances import (
     read_header,
     rss_bytes,
     run_instances,
-)
-from .clock_data import (
-    ClockDataError,
-    ClockDataFormatError,
-    parse_source,
-    read_clock_data,
-    resolve_clock_instances,
 )
 from .clock_roles import cell_clock_roles
 from .io_config import DEFAULT_PROBE_MIB, write_io_config
@@ -324,7 +326,6 @@ def clock_data_command(
 ) -> None:
     """Inspect a clock/data source, or resolve it to clock-tree instances."""
     set_threads(threads)
-    import csv
     import io
 
     try:
@@ -351,15 +352,7 @@ def clock_data_command(
             rendered = "".join(f"{name}\n" for name in resolved.cells)
         else:
             buffer = io.StringIO()
-            writer = csv.writer(buffer, lineterminator="\n")
-            writer.writerow(["kind", "instance", "name", "role"])
-            writer.writerows(["net", "", name, role] for name, role in data.nets.items())
-            writer.writerows(
-                ["pin", instance, pin, role] for (instance, pin), role in data.pins.items()
-            )
-            writer.writerows(
-                ["instance", name, "", role] for name, role in data.instances.items()
-            )
+            write_clock_roles_csv(data, buffer, include_domains=False)
             rendered = buffer.getvalue()
     except ClockDataError as exc:
         raise _clock_data_failure(exc) from exc
