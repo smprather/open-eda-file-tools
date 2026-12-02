@@ -231,6 +231,9 @@ lef_tools/           Python wrapper and `lef-tools` CLI
 
 - **LEF coordinates stay in microns.** `parse_lef` never applies a DEF's
   `UNITS DISTANCE MICRONS`; DEF-derived outputs stay in database units (DBU).
+- **Technology layer subtypes supplement the base kind.** `LayerData.lef58_type`
+  records the uppercase subtype from the quoted `LEF58_TYPE` property.
+  Passivation layers keep their cut kind and stack order.
 - **LEF 5.8 point syntax is accepted everywhere.** `RECT ( x y ) ( x y )` and
   parenthesized `POLYGON` vertices parse wherever a point appears; generated
   `VIARULE`s may list two layers (`cut_layer` is then `None`); a macro without

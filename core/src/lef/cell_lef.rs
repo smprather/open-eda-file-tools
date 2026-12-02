@@ -685,6 +685,21 @@ fn parse_layer_body<R: Read>(
                 }
                 lexer.consume_statement(missing)?;
             }
+            "PROPERTY" => loop {
+                let property = lexer.required(missing)?;
+                if property.is_keyword(";") {
+                    break;
+                }
+                let value = lexer.required(missing)?;
+                if value.is_keyword(";") {
+                    break;
+                }
+                if property.is_keyword("LEF58_TYPE")
+                    && let Some(subtype) = value.quoted_text().and_then(parse_lef58_type)
+                {
+                    layer.lef58_type = Some(subtype);
+                }
+            },
             "PITCH" | "OFFSET" => {
                 let x = parse_number(lexer, &ctx, &key)?;
                 let next = lexer.required(missing)?;
@@ -740,6 +755,19 @@ fn parse_layer_body<R: Read>(
             _ => lexer.skip_statement(missing)?,
         }
     }
+}
+
+fn parse_lef58_type(value: &str) -> Option<String> {
+    let statement = value.trim().strip_suffix(';')?;
+    let mut words = statement.split_ascii_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("TYPE") {
+        return None;
+    }
+    let subtype = words.next()?;
+    if subtype.contains(';') {
+        return None;
+    }
+    Some(subtype.to_ascii_uppercase())
 }
 
 /// Skip LEF technology sections. Recognize nested groups at statement

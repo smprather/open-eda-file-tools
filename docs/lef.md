@@ -45,6 +45,9 @@ base dimensions retained. Pass technology LEFs first
 to preserve their layer order. The parser can select pin rectangles and
 polygons by power or ground use or by hard-macro class. Obstruction geometry
 has its own filter. All of this geometry stays in LEF microns.
+Layer metadata includes the uppercase `lef58_type` subtype when the layer
+supplies a quoted `LEF58_TYPE` property. A passivation opening has subtype
+`PASSIVATION` and retains `LayerKind::Cut` and its position in the stack.
 [Rust API guide](ai-api.md#physical-layout-and-power-distribution)
 
 ## Key Invariants

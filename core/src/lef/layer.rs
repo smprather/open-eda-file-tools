@@ -51,6 +51,8 @@ impl LayerDirection {
 pub struct LayerData {
     pub name: String,
     pub kind: LayerKind,
+    /// Uppercase subtype from the quoted LEF58_TYPE property, if present.
+    pub lef58_type: Option<String>,
     /// Zero-based ordinal across the full stack.
     pub stack_index: u16,
     /// Zero-based ordinal among routing layers.
@@ -78,6 +80,7 @@ impl LayerData {
         Self {
             name,
             kind: LayerKind::Other(String::new()),
+            lef58_type: None,
             stack_index: 0,
             routing_order: None,
             cut_order: None,
