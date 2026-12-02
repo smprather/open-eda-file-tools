@@ -685,22 +685,21 @@ fn parse_layer_body<R: Read>(
                 }
                 lexer.consume_statement(missing)?;
             }
-            "PROPERTY" => {
+            "PROPERTY" => loop {
                 let property = lexer.required(missing)?;
                 if property.is_keyword(";") {
-                    continue;
+                    break;
                 }
-                if property.is_keyword("LEF58_TYPE") {
-                    let value = lexer.required(missing)?;
-                    if value.is_keyword(";") {
-                        continue;
-                    }
-                    if let Some(subtype) = value.quoted_text().and_then(parse_lef58_type) {
-                        layer.lef58_type = Some(subtype);
-                    }
+                let value = lexer.required(missing)?;
+                if value.is_keyword(";") {
+                    break;
                 }
-                lexer.skip_statement(missing)?;
-            }
+                if property.is_keyword("LEF58_TYPE")
+                    && let Some(subtype) = value.quoted_text().and_then(parse_lef58_type)
+                {
+                    layer.lef58_type = Some(subtype);
+                }
+            },
             "PITCH" | "OFFSET" => {
                 let x = parse_number(lexer, &ctx, &key)?;
                 let next = lexer.required(missing)?;

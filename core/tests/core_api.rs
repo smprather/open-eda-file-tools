@@ -214,7 +214,7 @@ PROPERTYDEFINITIONS
 END PROPERTYDEFINITIONS
 LAYER OpeningExample
   TYPE CUT ;
-  PROPERTY LEF58_TYPE "type Passivation;" ;
+  PROPERTY NOTE ";" LEF58_TYPE "type Passivation;" ;
   WIDTH 0.8 ;
 END OpeningExample
 LAYER CutExample
