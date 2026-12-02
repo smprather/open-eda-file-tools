@@ -6,7 +6,6 @@ from typing import Any
 import rich_click as click
 
 from liberty_tools._native import (
-    _write_otd_windows_report,
     set_threads,
     write_clock_instances_csv,
     write_clock_instances_csv_from_cache,
@@ -15,15 +14,8 @@ from liberty_tools._native import (
     write_net_shapes_csv_from_cache,
 )
 
-from timing_data import (
-    ClockDataError,
-    ClockDataFormatError,
-    parse_source,
-    read_clock_data,
-    write_clock_roles_csv,
-)
+from timing_data import ClockDataError, read_clock_data
 
-from .clock_data import resolve_clock_instances
 from .instances import (
     AVAILABLE_COLUMNS,
     CANONICAL_COLUMNS,
@@ -44,6 +36,7 @@ from .instances import (
 from .clock_roles import cell_clock_roles
 from .io_config import DEFAULT_PROBE_MIB, write_io_config
 from .sdc import clock_roots_from_sdc
+from .timing_instances import resolve_clock_instances
 from .version import get_version
 
 __all__ = [
@@ -142,14 +135,6 @@ def main() -> None:
     help="Liberty library. Supply it to make the is_seq column available.",
 )
 @click.option(
-    "--clock-cells",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help=(
-        "Clock-tree instance names (from sdc-tools): one per line, or a JSON "
-        "list. Supply it to make the is_clock column available."
-    ),
-)
-@click.option(
     "--clock-data",
     metavar="[BACKEND:]PATH",
     help=(
@@ -157,14 +142,6 @@ def main() -> None:
         "otd:design.otd.gz. Backends: otd (open timing data), names, and any "
         "installed plug-in. Net/pin sources need --lib. Exit code 3 means the "
         "backend is not installed, 4 that the source is malformed."
-    ),
-)
-@click.option(
-    "--twf",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help=(
-        "Shorthand for --clock-data twf:PATH. Vendor TWF needs a plug-in `twf` "
-        "backend; none ships with this project."
     ),
 )
 @click.option(
@@ -191,7 +168,7 @@ def main() -> None:
         "for example instance=instance_name,base_cell,llx=llx_um. "
         f"Sources: {','.join(AVAILABLE_COLUMNS)}. "
         "Defaults to the canonical six, plus is_seq with --lib and is_clock "
-        "with --clock-cells, --clock-data or --twf."
+        "with --clock-data."
     ),
 )
 @click.option(
@@ -222,9 +199,7 @@ def instances(
     def_path: Path,
     block_def_args: tuple[str, ...],
     libs: tuple[Path, ...],
-    clock_cells: Path | None,
     clock_data: str | None,
-    twf: Path | None,
     fmt: str,
     output: Path | None,
     columns: list[tuple[str, str]] | None,
@@ -241,7 +216,7 @@ def instances(
     set_threads(threads)
     try:
         sequential, clock, warnings = instance_flag_inputs(
-            def_path, list(libs), clock_cells, clock_data, twf
+            def_path, list(libs), clock_data
         )
     except ClockDataError as exc:
         raise _clock_data_failure(exc) from exc
@@ -275,36 +250,26 @@ def _clock_data_failure(exc: ClockDataError) -> click.ClickException:
     return failure
 
 
-@main.command(name="clock-data")
+@main.command(name="timing-instances")
 @click.option(
     "--source",
     required=True,
     metavar="[BACKEND:]PATH",
-    help="Clock/data source, e.g. design.otd.gz, otd:PATH, names:PATH or a plug-in backend.",
-)
-@click.option(
-    "--report",
-    type=click.Choice(["objects", "windows", "instances"]),
-    default="objects",
-    show_default=True,
-    help=(
-        "objects: kind,instance,name,role per net/pin/instance. windows: every "
-        "OTD timing window as CSV. instances: clock-tree instance names, one per "
-        "line (needs --def; net/pin sources also need --lib)."
-    ),
+    help="Clock/data source, e.g. design.otd.gz, names:PATH or a plug-in backend.",
 )
 @click.option(
     "--def",
     "def_path",
+    required=True,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="DEF design, for --report instances.",
+    help="DEF design.",
 )
 @click.option(
     "--lib",
     "libs",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     multiple=True,
-    help="Liberty library, for --report instances.",
+    help="Liberty library, required for clock nets and pins.",
 )
 @click.option(
     "--output",
@@ -316,52 +281,30 @@ def _clock_data_failure(exc: ClockDataError) -> click.ClickException:
     type=click.IntRange(min=1),
     help="Use at most N CPUs. Defaults to all logical CPUs.",
 )
-def clock_data_command(
+def timing_instances(
     source: str,
-    report: str,
-    def_path: Path | None,
+    def_path: Path,
     libs: tuple[Path, ...],
     output: Path | None,
     threads: int | None,
 ) -> None:
-    """Inspect a clock/data source, or resolve it to clock-tree instances."""
+    """Report clock-tree instance names from timing data and DEF connectivity."""
     set_threads(threads)
-    import io
-
     try:
-        if report == "windows":
-            backend, path = parse_source(source)
-            if backend != "otd":
-                data = read_clock_data(source)
-                if data.backend != "otd":
-                    raise click.UsageError("--report windows needs an OTD source")
-                path = data.source
-            try:
-                _write_otd_windows_report(path, output)
-            except ValueError as exc:
-                raise ClockDataFormatError(str(exc)) from exc
-            return
         data = read_clock_data(source)
-        if report == "instances":
-            if def_path is None:
-                raise click.UsageError("--report instances needs --def")
-            roles = cell_clock_roles(list(libs)) if libs else None
-            resolved = resolve_clock_instances(data, def_path, roles)
-            for warning in resolved.warnings():
-                click.echo(f"warning: {warning}", err=True)
-            rendered = "".join(f"{name}\n" for name in resolved.cells)
+        roles = cell_clock_roles(libs) if libs and (data.nets or data.pins) else None
+        resolved = resolve_clock_instances(data, def_path, roles)
+        for warning in resolved.warnings():
+            click.echo(f"warning: {warning}", err=True)
+        rendered = "".join(f"{name}\n" for name in resolved.cells)
+        if output is None:
+            click.echo(rendered, nl=False)
         else:
-            buffer = io.StringIO()
-            write_clock_roles_csv(data, buffer, include_domains=False)
-            rendered = buffer.getvalue()
+            output.write_text(rendered, encoding="utf-8")
     except ClockDataError as exc:
         raise _clock_data_failure(exc) from exc
     except (OSError, ValueError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
-    if output is None:
-        click.echo(rendered, nl=False)
-    else:
-        output.write_text(rendered, encoding="utf-8")
 
 
 @main.command(name="net-shapes")

@@ -13,6 +13,14 @@ with Path("clock-roles.csv").open("w", encoding="utf-8", newline="") as report:
     write_clock_roles_csv(data, report)
 ```
 
+The `sta-tools` command writes the same report. Use `--report windows` to
+export individual timing windows from an OTD file.
+
+```bash
+sta-tools --source design.otd.gz --output clock-roles.csv
+sta-tools --source design.otd.gz --report windows --output windows.csv
+```
+
 The CSV has columns `kind,instance,name,role,domains` and covers nets, pins,
 and instances in that order. The instance column is empty for nets and uses
 `-` for top-level ports. Instance rows carry the instance name in `instance`
@@ -28,10 +36,10 @@ directly. It returns the backend name, source path and its object roles in
 `u` for unconstrained and `z` for constant. When a source has several records
 for one object, collapse them to one role and give any clock record priority.
 Pin keys are `(instance, pin)` tuples. Optional `domains` values are tuples
-of clock names keyed by net name, pin key or instance name. Nets and
-instances with the same name share a domains key.
+of clock names. Keys are `("net", name)`, `("pin", instance, pin)`, or
+`("instance", name)`.
 
-A separate package can publish its reader through the existing entry-point
+A separate package can publish its reader through the entry-point
 group in its `pyproject.toml`:
 
 ```toml
@@ -45,18 +53,19 @@ report. You can also supply
 `OPEN_EDA_CLOCK_DATA_BACKENDS="site-reader=site_timing.reader:read"` (a
 comma-separated list) or call `timing_data.register_backend(name, reader)`.
 In-process registrations take precedence over the environment, which takes
-precedence over installed entry points.
+precedence over installed entry points. Call `backends()` to list
+the registered names. The loader imports the reader selected for the source.
 
 The reserved built-in readers are `otd` for [Open Timing Data](otd.md) and
 `names` for a JSON list or newline-separated list of clock instances. Use
 `[BACKEND:]PATH` to select a source. The suffixes `.otd` and `.otd.gz` select
-`otd`. The suffixes `.twf` and `.twf.gz` select an installed `twf` plug-in.
+`otd`. Select external readers with an explicit `BACKEND:PATH`.
 
 Raise `ValueError` when a reader encounters malformed data. The loader
 reports this as `ClockDataFormatError` and unavailable readers as
 `ClockDataBackendError`. File errors propagate as `OSError`.
 
 Use `timing_data.otd` to work with OTD-specific data, including timing windows.
-Use `def_tools.clock_data.resolve_clock_instances` to join the common timing
-roles with DEF connectivity and Liberty pin directions. The original imports
-from `def_tools.clock_data` and `def_tools.otd` continue to work.
+Use `def_tools.timing_instances.resolve_clock_instances` or
+`def-tools timing-instances` to join timing roles with DEF connectivity
+and Liberty pin directions.

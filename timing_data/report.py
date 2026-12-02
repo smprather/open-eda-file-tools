@@ -4,38 +4,31 @@ import csv
 import json
 from typing import TextIO
 
-from .clock_data import ClockData, ObjectKey
+from .clock_data import ClockData, DomainKey
 
 
-def write_clock_roles_csv(
-    data: ClockData,
-    stream: TextIO,
-    *,
-    include_domains: bool = True,
-) -> None:
-    """Write one CSV row per net, pin, or instance with its role.
+def write_clock_roles_csv(data: ClockData, stream: TextIO) -> None:
+    """Write one CSV row per net, pin, or instance with its role and domains.
 
-    Domain names are written as a JSON array in the domains column. An empty
-    field means the source did not supply domains for the object.
+    Domain names are written as a JSON array. An empty field means the source
+    did not supply domains for the object.
     """
     writer = csv.writer(stream, lineterminator="\n")
-    header = ["kind", "instance", "name", "role"]
-    if include_domains:
-        header.append("domains")
-    writer.writerow(header)
+    writer.writerow(["kind", "instance", "name", "role", "domains"])
 
-    def row(kind: str, instance: str, name: str, role: str, key: ObjectKey) -> list[str]:
-        fields = [kind, instance, name, role]
-        if include_domains:
-            domains = data.domains.get(key)
-            fields.append("" if domains is None else json.dumps(domains, ensure_ascii=False))
-        return fields
+    def domains_field(key: DomainKey) -> str:
+        domains = data.domains.get(key)
+        return "" if domains is None else json.dumps(domains, ensure_ascii=False)
 
-    writer.writerows(row("net", "", name, role, name) for name, role in data.nets.items())
     writer.writerows(
-        row("pin", instance, pin, role, (instance, pin))
+        ["net", "", name, role, domains_field(("net", name))]
+        for name, role in data.nets.items()
+    )
+    writer.writerows(
+        ["pin", instance, pin, role, domains_field(("pin", instance, pin))]
         for (instance, pin), role in data.pins.items()
     )
     writer.writerows(
-        row("instance", name, "", role, name) for name, role in data.instances.items()
+        ["instance", name, "", role, domains_field(("instance", name))]
+        for name, role in data.instances.items()
     )

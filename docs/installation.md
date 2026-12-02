@@ -4,7 +4,7 @@
 libraries (`liberty_tools`, `lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`,
 `timing_data`)
 and all command-line tools (`liberty-tools`, `liberty-format`, `liberty-view`,
-`lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`).
+`lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`, `sta-tools`).
 
 ## Prerequisites
 
@@ -61,6 +61,7 @@ uv run liberty-tools --version
 uv run lef-tools --version
 uv run def-tools --version
 uv run sdc-tools --version
+uv run sta-tools --version
 uv run pex-tools --version
 ```
 

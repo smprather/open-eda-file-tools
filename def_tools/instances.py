@@ -23,10 +23,10 @@ from liberty_tools._native import (
     write_instance_table,
 )
 
-from timing_data import ClockDataError, read_clock_cells, read_clock_data
+from timing_data import ClockDataError, read_clock_data
 
-from .clock_data import resolve_clock_instances
 from .clock_roles import cell_clock_roles, cell_sequential_flags
+from .timing_instances import resolve_clock_instances
 
 FORMATS = ("csv", "parquet", "table")
 CANONICAL_COLUMNS = ("instance", "base_cell", "llx", "lly", "urx", "ury")
@@ -69,45 +69,24 @@ def sequential_macros(libs: Sequence[Path]) -> set[str]:
 def instance_flag_inputs(
     def_path: Path,
     libs: Sequence[Path],
-    clock_cells: Path | None = None,
     clock_data: str | None = None,
-    twf: Path | None = None,
 ) -> tuple[list[str] | None, list[str] | None, list[str]]:
     """Resolve the ``is_seq`` / ``is_clock`` inputs of an instance dump.
 
     Returns ``(sequential macros, clock instances, warnings)``; an input that
-    was not supplied is ``None``, never an empty list. ``clock_cells``,
-    ``clock_data`` (``[BACKEND:]PATH``) and ``twf`` (shorthand for
-    ``twf:PATH``) are alternatives. The libraries are parsed once for both
-    columns.
-
-    Raises ``ClockDataError`` (its ``exit_code`` tells a missing backend from
-    a malformed source), ``ValueError`` for conflicting options, and
-    ``OSError`` for unreadable files.
+    was not supplied is None. The libraries are parsed once for both columns
+    when a clock-data source is supplied.
     """
-    given = [
-        option
-        for option, value in (
-            ("--clock-cells", clock_cells),
-            ("--clock-data", clock_data),
-            ("--twf", twf),
-        )
-        if value is not None
-    ]
-    if len(given) > 1:
-        raise ValueError(f"{' and '.join(given)} are alternatives; supply one")
-    spec = f"twf:{twf}" if twf is not None else clock_data
-    roles = cell_clock_roles(libs) if libs and spec is not None else None
+    data = read_clock_data(clock_data) if clock_data is not None else None
+    roles = cell_clock_roles(libs) if libs and data is not None and (data.nets or data.pins) else None
     sequential = None
     if roles is not None:
         sequential = sorted(name for name, role in roles.items() if role.sequential)
     elif libs:
         sequential = sorted(sequential_macros(libs))
-    if clock_cells is not None:
-        return sequential, sorted(read_clock_cells(clock_cells)), []
-    if spec is None:
+    if data is None:
         return sequential, None, []
-    resolved = resolve_clock_instances(read_clock_data(spec), def_path, roles)
+    resolved = resolve_clock_instances(data, def_path, roles)
     return sequential, list(resolved.cells), resolved.warnings()
 
 
@@ -445,9 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--def", dest="def_path", type=Path, required=True)
     parser.add_argument("--block-def", action="append", default=[], metavar="MACRO=PATH")
     parser.add_argument("--lib", type=Path, action="append", default=[])
-    parser.add_argument("--clock-cells", type=Path, default=None)
     parser.add_argument("--clock-data", default=None, metavar="[BACKEND:]PATH")
-    parser.add_argument("--twf", type=Path, default=None)
     parser.add_argument("--format", dest="fmt", choices=FORMATS, default="csv")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--columns", type=parse_column_spec, default=None)
@@ -467,7 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     set_threads(args.threads)
     try:
         sequential, clock, warnings = instance_flag_inputs(
-            args.def_path, args.lib, args.clock_cells, args.clock_data, args.twf
+            args.def_path, args.lib, args.clock_data
         )
     except ClockDataError as exc:
         print(f"error: {exc}", file=sys.stderr)

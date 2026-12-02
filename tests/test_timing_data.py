@@ -7,6 +7,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 
 @pytest.mark.parametrize("backend", ["otd", "synthetic"])
@@ -14,6 +15,7 @@ def test_clock_roles_report_reads_supported_sources(
     backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from timing_data import read_clock_data, write_clock_roles_csv
+    from timing_data.cli import main
 
     if backend == "otd":
         source = tmp_path / "design.otd"
@@ -31,7 +33,7 @@ def test_clock_roles_report_reads_supported_sources(
             "    pin_key = ('u_leaf', pin)\n"
             "    return ClockData('synthetic', path, nets={net: 'c', 'payload': 'd'},\n"
             "                     pins={pin_key: 'c'},\n"
-            "                     domains={net: ('main', 'aux'), pin_key: ('aux',)})\n",
+            "                     domains={('net', net): ('main', 'aux'), ('pin', *pin_key): ('aux',)})\n",
             encoding="utf-8",
         )
         metadata = tmp_path / "synthetic_timing_reader-1.0.dist-info"
@@ -53,6 +55,9 @@ def test_clock_roles_report_reads_supported_sources(
     assert data.source == source
     report = StringIO()
     write_clock_roles_csv(data, report)
+    result = CliRunner().invoke(main, ["--source", spec])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == report.getvalue()
     assert list(csv.reader(StringIO(report.getvalue()))) == [
         ["kind", "instance", "name", "role", "domains"],
         ["net", "", "clk", "c", '["main", "aux"]'],
@@ -82,28 +87,48 @@ def test_loading_and_reporting_otd_does_not_import_def(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
 
 
-def test_old_modules_share_public_api_and_backend_registration(tmp_path: Path) -> None:
-    import timing_data
-    from def_tools import clock_data as legacy_clock_data
-    from def_tools import otd as legacy_otd
-    from timing_data import otd
+def test_net_and_instance_with_same_name_have_distinct_domains(tmp_path: Path) -> None:
+    from timing_data import ClockData, write_clock_roles_csv
 
-    for name in (
-        "ClockData", "ClockDataError", "ClockDataBackendError", "ClockDataFormatError",
-        "backends", "parse_source", "read_clock_cells", "read_clock_data", "register_backend",
-    ):
-        assert getattr(legacy_clock_data, name) is getattr(timing_data, name)
-    for name in legacy_otd.__all__:
-        assert getattr(legacy_otd, name) is getattr(otd, name)
+    data = ClockData(
+        "synthetic",
+        tmp_path / "design.synthetic",
+        nets={"shared": "c"},
+        instances={"shared": "c"},
+        domains={
+            ("net", "shared"): ("net_clock",),
+            ("instance", "shared"): ("instance_clock",),
+        },
+    )
+    report = StringIO()
+    write_clock_roles_csv(data, report)
+    rows = list(csv.reader(StringIO(report.getvalue())))
+    assert rows[1:] == [
+        ["net", "", "shared", "c", '["net_clock"]'],
+        ["instance", "shared", "", "c", '["instance_clock"]'],
+    ]
 
-    source = tmp_path / "names"
-    source.write_text("u_clock\n", encoding="utf-8")
 
-    def read(path: Path) -> timing_data.ClockData:
-        return timing_data.ClockData(
-            "unit-shared", path, instances=dict.fromkeys(path.read_text().splitlines(), "c"),
-        )
+def test_unselected_reader_is_not_imported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from timing_data import backends, read_clock_data
+    from timing_data.cli import main
 
-    legacy_clock_data.register_backend("unit-shared", read)
-    data = timing_data.read_clock_data(f"unit-shared:{source}")
-    assert legacy_clock_data.resolve_clock_instances(data, "unused.def", None).cells == ("u_clock",)
+    metadata = tmp_path / "broken_timing_reader-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: broken-timing-reader\nVersion: 1.0\n")
+    (metadata / "entry_points.txt").write_text(
+        "[open_eda_file_tools.clock_data]\nbroken = missing_timing_reader:read\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = tmp_path / "design.otd"
+    source.write_text("otd 1\nn clk c\nend 1 0 0\n")
+
+    assert "broken" in backends()
+    assert read_clock_data(source).nets == {"clk": "c"}
+
+    failure = CliRunner().invoke(main, ["--source", f"broken:{source}"])
+    assert failure.exit_code == 3, failure.output
+    assert "cannot load" in failure.stderr
+    assert "missing_timing_reader" in failure.stderr

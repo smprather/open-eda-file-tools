@@ -9,12 +9,12 @@ from click.testing import CliRunner
 import liberty_tools
 import pex_tools
 from def_tools import instance_bboxes
-from def_tools.clock_data import read_clock_cells
 from def_tools.instances import read_header
-from def_tools.otd import read_otd
 from lef_tools import parse_lef
 from liberty_tools.cli import main as liberty_main
 from sdc_tools import clocks
+from timing_data import read_clock_data
+from timing_data.otd import read_otd
 
 LIB = "library (test) { cell (BUF) { area : 1; } }\n"
 LEF = "VERSION 5.8 ;\nMACRO BUF\n  SIZE 1 BY 1 ;\nEND BUF\nEND LIBRARY\n"
@@ -63,7 +63,8 @@ def test_format_readers_choose_compression_by_content(tmp_path: Path, compressed
     assert read_otd(otd).nets == {"clk": "c"}
     sdc = input_file("design.sdc", "create_clock -name clk -period 10 [get_ports clk]\r\n")
     assert [clock.name for clock in clocks(sdc)] == ["clk"]
-    assert read_clock_cells(input_file("clock_cells.txt", '["u"]\n')) == {"u"}
+    names = input_file("clock_cells.txt", '["u"]\n')
+    assert read_clock_data(f"names:{names}").clock_instances() == ["u"]
 
 
 def test_formatter_detects_gzip_under_a_plain_name(tmp_path: Path) -> None:

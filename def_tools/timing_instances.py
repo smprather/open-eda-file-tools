@@ -1,4 +1,4 @@
-"""Resolve clock data to DEF instances and preserve the original reader API."""
+"""Resolve clock data to DEF instances."""
 
 from __future__ import annotations
 
@@ -6,25 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from timing_data import (
-    BACKENDS_ENV,
-    CLOCK_ROLE,
-    ENTRY_POINT_GROUP,
-    EXIT_BACKEND_MISSING,
-    EXIT_SOURCE_MALFORMED,
-    ROLES,
-    Backend,
-    ClockData,
-    ClockDataBackendError,
-    ClockDataError,
-    ClockDataFormatError,
-    PinKey as PinKey,
-    backends,
-    parse_source,
-    read_clock_cells,
-    read_clock_data,
-    register_backend,
-)
+from timing_data import ClockData, ClockDataError, PinKey
 
 from .clock_roles import CellClockRole, native_macro_roles
 
@@ -111,33 +93,4 @@ def resolve_clock_instances(
     )
 
 
-def clock_instances(
-    spec: str | Path,
-    def_path: Path | str,
-    roles: Mapping[str, CellClockRole] | None = None,
-) -> ClockInstances:
-    """Read a ``[BACKEND:]PATH`` source and resolve it to clock-tree instances."""
-    return resolve_clock_instances(read_clock_data(spec), def_path, roles)
-
-
-__all__ = [
-    "BACKENDS_ENV",
-    "CLOCK_ROLE",
-    "ENTRY_POINT_GROUP",
-    "EXIT_BACKEND_MISSING",
-    "EXIT_SOURCE_MALFORMED",
-    "ROLES",
-    "Backend",
-    "ClockData",
-    "ClockDataBackendError",
-    "ClockDataError",
-    "ClockDataFormatError",
-    "ClockInstances",
-    "backends",
-    "clock_instances",
-    "parse_source",
-    "read_clock_cells",
-    "read_clock_data",
-    "register_backend",
-    "resolve_clock_instances",
-]
+__all__ = ["ClockInstances", "resolve_clock_instances"]

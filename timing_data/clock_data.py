@@ -7,10 +7,9 @@ or instance it describes: ``c`` clock network, ``d`` data, ``u`` unconstrained,
 Built-in backends:
 
 ``otd``    OTD, this project's open timing-data format (``docs/otd.md``).
-``names``  A plain list of clock-tree instance names (``--clock-cells``).
+``names``  A list of clock-tree instance names.
 
-Other backends (a vendor ``twf`` reader, for example) live outside this
-project and plug in by name, through any of:
+External readers register by name through any of:
 
 * the ``open_eda_file_tools.clock_data`` entry-point group of an installed
   package (``name = "package.module:reader"``);
@@ -23,14 +22,14 @@ A backend that is not installed is an error, never an empty answer.
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from importlib.metadata import entry_points
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
+from typing import Literal
 
 from liberty_tools._text_input import open_text
 
@@ -43,7 +42,7 @@ EXIT_BACKEND_MISSING = 3
 EXIT_SOURCE_MALFORMED = 4
 
 PinKey = tuple[str, str]
-ObjectKey = str | PinKey
+DomainKey = tuple[Literal["net", "instance"], str] | tuple[Literal["pin"], str, str]
 
 
 class ClockDataError(Exception):
@@ -76,8 +75,8 @@ class ClockData:
     port. Consumers that join this data to other sources need matching names.
 
     ``domains`` is optional: the names of the clocks reaching an object, keyed
-    by net name, pin key or instance name. A backend that does not know leaves
-    the object out.
+    by ("net", name), ("pin", instance, pin), or ("instance", name).
+    A reader can omit the key when it has no domain information.
     """
 
     backend: str
@@ -85,7 +84,7 @@ class ClockData:
     nets: Mapping[str, str] = field(default_factory=dict)
     pins: Mapping[PinKey, str] = field(default_factory=dict)
     instances: Mapping[str, str] = field(default_factory=dict)
-    domains: Mapping[ObjectKey, tuple[str, ...]] = field(default_factory=dict)
+    domains: Mapping[DomainKey, tuple[str, ...]] = field(default_factory=dict)
 
     def clock_nets(self) -> list[str]:
         return [name for name, role in self.nets.items() if role == CLOCK_ROLE]
@@ -100,7 +99,7 @@ class ClockData:
 Backend = Callable[[Path], ClockData]
 
 
-def read_clock_cells(path: Path) -> set[str]:
+def _read_clock_cells(path: Path) -> set[str]:
     """Read clock-tree instance names: a JSON list or one name per line."""
     with open_text(path) as (source, _):
         text = source.read()
@@ -115,7 +114,7 @@ def read_clock_cells(path: Path) -> set[str]:
 
 
 def _names_backend(path: Path) -> ClockData:
-    names = read_clock_cells(path)
+    names = _read_clock_cells(path)
     return ClockData("names", path, instances=dict.fromkeys(sorted(names), CLOCK_ROLE))
 
 
@@ -123,18 +122,15 @@ def _otd_backend(path: Path) -> ClockData:
     from .otd import read_otd
 
     parsed = read_otd(path)
-    domains = {key: parsed.domain_names(key) for key in parsed.domains}
+    domains: dict[DomainKey, tuple[str, ...]] = {}
+    for key in parsed.domains:
+        domain_key = ("net", key) if isinstance(key, str) else ("pin", *key)
+        domains[domain_key] = parsed.domain_names(key)
     return ClockData("otd", path, nets=parsed.nets, pins=parsed.pins, domains=domains)
 
 
 _BUILTIN: dict[str, Backend] = {"names": _names_backend, "otd": _otd_backend}
 _REGISTERED: dict[str, Backend] = {}
-_SUFFIX_BACKENDS = (
-    (".otd", "otd"),
-    (".otd.gz", "otd"),
-    (".twf", "twf"),
-    (".twf.gz", "twf"),
-)
 _BACKEND_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]+")
 
 
@@ -151,16 +147,10 @@ def register_backend(name: str, reader: Backend) -> None:
     _REGISTERED[name] = reader
 
 
-def _entry_point_backends() -> dict[str, Backend]:
-    found: dict[str, Backend] = {}
-    for entry in entry_points(group=ENTRY_POINT_GROUP):
-        if entry.name not in _BUILTIN:
-            found[entry.name] = entry.load()
-    return found
-
-
-def _environment_backends() -> dict[str, Backend]:
-    found: dict[str, Backend] = {}
+def _external_backends() -> dict[str, Backend | EntryPoint]:
+    readers: dict[str, Backend | EntryPoint] = {
+        entry.name: entry for entry in entry_points(group=ENTRY_POINT_GROUP)
+    }
     for item in os.environ.get(BACKENDS_ENV, "").split(","):
         item = item.strip()
         if not item:
@@ -171,44 +161,50 @@ def _environment_backends() -> dict[str, Backend]:
             raise ClockDataBackendError(
                 f"{BACKENDS_ENV}: expected name=package.module:reader, got {item!r}"
             )
-        if name in _BUILTIN:
-            continue
+        readers[name] = EntryPoint(name, target, ENTRY_POINT_GROUP)
+    readers.update(_REGISTERED)
+    return readers
+
+
+def backends() -> tuple[str, ...]:
+    """Return the sorted backend names without importing their modules."""
+    return tuple(sorted(_BUILTIN.keys() | _external_backends().keys()))
+
+
+def _select_reader(name: str, path: Path) -> Backend:
+    reader = _BUILTIN.get(name)
+    if reader is not None:
+        return reader
+    readers = _external_backends()
+    selected = readers.get(name)
+    if selected is None:
+        available = ", ".join(sorted(_BUILTIN.keys() | readers.keys()))
+        raise ClockDataBackendError(
+            f"{path}: no {name!r} clock-data backend is installed (available: {available})"
+        )
+    if isinstance(selected, EntryPoint):
         try:
-            found[name] = getattr(importlib.import_module(module_name), attribute)
-        except (ImportError, AttributeError) as exc:
+            selected = selected.load()
+        except Exception as exc:
             raise ClockDataBackendError(
-                f"{BACKENDS_ENV}: cannot load backend `{name}` from {target}: {exc}"
+                f"{path}: cannot load backend {name!r} from {selected.value}: {exc}"
             ) from exc
-    return found
-
-
-def backends() -> dict[str, Backend]:
-    """Every available backend.
-
-    Later sources win: entry points, the environment variable,
-    ``register_backend``, then the built-ins (which nothing can replace).
-    """
-    return {
-        **_entry_point_backends(),
-        **_environment_backends(),
-        **_REGISTERED,
-        **_BUILTIN,
-    }
+        if not callable(selected):
+            raise ClockDataBackendError(f"{path}: backend {name!r} must be callable")
+    return selected
 
 
 def parse_source(spec: str | Path) -> tuple[str, Path]:
     """Split ``[BACKEND:]PATH``; without a prefix the suffix picks the backend."""
     text = str(spec)
     prefix, separator, rest = text.partition(":")
-    if separator and rest and _BACKEND_NAME.fullmatch(prefix) and not Path(text).exists():
+    if isinstance(spec, str) and separator and rest and _BACKEND_NAME.fullmatch(prefix):
         return prefix, Path(rest)
-    lowered = text.lower()
-    for suffix, backend in _SUFFIX_BACKENDS:
-        if lowered.endswith(suffix):
-            return backend, Path(text)
+    if text.lower().endswith((".otd", ".otd.gz")):
+        return "otd", Path(text)
     raise ClockDataBackendError(
-        f"--clock-data {text}: cannot tell the backend from the file name; "
-        f"write it as BACKEND:PATH (available: {', '.join(sorted(backends()))})"
+        f"{text}: cannot tell the backend from the file name. "
+        f"Use BACKEND:PATH (available: {', '.join(backends())})"
     )
 
 
@@ -220,20 +216,7 @@ def read_clock_data(spec: str | Path) -> ClockData:
     object; an unreadable file raises ``OSError``.
     """
     name, path = parse_source(spec)
-    available = backends()
-    reader = available.get(name)
-    if reader is None:
-        hint = (
-            " Vendor TWF dialects are proprietary and are not read by this project: "
-            "convert the file to OTD (docs/otd.md) or install a package that provides "
-            f"a `twf` backend (`{ENTRY_POINT_GROUP}` entry point or {BACKENDS_ENV})."
-            if name == "twf"
-            else ""
-        )
-        raise ClockDataBackendError(
-            f"--clock-data {name}:{path}: no `{name}` clock-data backend is installed "
-            f"(available: {', '.join(sorted(available))}).{hint}"
-        )
+    reader = _select_reader(name, path)
     try:
         data = reader(path)
     except ClockDataError:

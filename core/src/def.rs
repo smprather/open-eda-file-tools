@@ -123,10 +123,7 @@ pub fn parse_columns(
             }
             "is_clock" => {
                 if !has_clock {
-                    return Err(
-                        "column 'is_clock' requires clock-cell data (--clock-cells, produced by sdc-tools)"
-                            .to_string(),
-                    );
+                    return Err("column 'is_clock' requires clock-cell data".to_string());
                 }
                 ColumnKind::IsClock
             }

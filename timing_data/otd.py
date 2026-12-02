@@ -16,7 +16,9 @@ from pathlib import Path
 from liberty_tools._native import read_otd as _read_otd
 from liberty_tools._native import write_otd_windows_csv
 
-from .clock_data import ROLES, ObjectKey, PinKey
+from .clock_data import ROLES, PinKey
+
+ObjectKey = str | PinKey
 
 OTD_VERSION = "1"
 WINDOW_FIELDS = (
