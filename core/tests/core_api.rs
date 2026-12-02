@@ -10,7 +10,8 @@ use open_eda_file_tools_core::def::{
     scan_instance_bboxes, scan_instance_bboxes_with_library, scan_net_shapes,
 };
 use open_eda_file_tools_core::lef::{
-    LayerDirection, LayerKind, MacroSize, macro_sizes, parse_cell_lef, parse_cell_lef_metadata,
+    LayerDirection, LayerKind, LefParseOptions, MacroSize, macro_sizes, parse_cell_lef,
+    parse_cell_lef_metadata, parse_lef_with_options,
 };
 use open_eda_file_tools_core::liberty::{
     CellAttributes, LibraryIndex, ParseLoadError, cell_attributes,
@@ -197,6 +198,69 @@ fn test_macro_sizes_microns() {
         sizes.get("INV").map(|size| (size.width_um, size.height_um)),
         Some((1.2, 2.4))
     );
+}
+
+#[test]
+fn test_lef58_type_distinguishes_passivation_from_an_ordinary_cut() {
+    let tmp = temp_dir("lef58_type");
+    let path = write(
+        &tmp,
+        "stack.lef",
+        r#"
+VERSION 5.8 ;
+PROPERTYDEFINITIONS
+  LAYER LEF58_TYPE STRING ;
+  LAYER NOTE STRING ;
+END PROPERTYDEFINITIONS
+LAYER OpeningExample
+  TYPE CUT ;
+  PROPERTY LEF58_TYPE "type Passivation;" ;
+  WIDTH 0.8 ;
+END OpeningExample
+LAYER CutExample
+  TYPE CUT ;
+  PROPERTY NOTE "TYPE PASSIVATION ;" ;
+END CutExample
+LAYER TsvExample
+  TYPE CUT ;
+  PROPERTY LEF58_TYPE "TYPE TSV LAYER bottom top ; " ;
+END TsvExample
+END LIBRARY
+"#,
+    );
+
+    let library = parse_lef_with_options(&[path], &LefParseOptions::default()).unwrap();
+    let stack: Vec<_> = library
+        .layers()
+        .iter()
+        .map(|layer| {
+            assert_eq!(layer.kind, LayerKind::Cut);
+            (
+                layer.name.as_str(),
+                layer.lef58_type.as_deref(),
+                layer.stack_index,
+                layer.cut_order,
+            )
+        })
+        .collect();
+    assert_eq!(
+        stack,
+        [
+            ("OpeningExample", Some("PASSIVATION"), 0, Some(0)),
+            ("CutExample", None, 1, Some(1)),
+            ("TsvExample", Some("TSV"), 2, Some(2)),
+        ]
+    );
+    assert_eq!(library.layer("OpeningExample").unwrap().width_um, Some(0.8));
+
+    let unterminated = write(
+        &tmp,
+        "unterminated.lef",
+        "LAYER OpeningExample TYPE CUT ; PROPERTY LEF58_TYPE \"TYPE PASSIVATION ;\" END OpeningExample",
+    );
+    let error = parse_lef_with_options(&[unterminated], &LefParseOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("unterminated PROPERTY"));
+    std::fs::remove_dir_all(tmp).unwrap();
 }
 
 #[test]

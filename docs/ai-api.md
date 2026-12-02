@@ -709,7 +709,10 @@ The first declaration of each case-sensitive layer name supplies its metadata.
 `stack_index` starts at zero across all layers. `routing_order` and `cut_order`
 count only their respective layer kinds. Layer dimensions are in microns. A
 single `PITCH` or `OFFSET` value applies to both axes. `spacing_um` contains the
-first unqualified `SPACING` value when present.
+first unqualified `SPACING` value when present. `lef58_type: Option<String>`
+contains the uppercase subtype from a quoted `LEF58_TYPE` property. A
+passivation opening has `Some("PASSIVATION")` and retains `LayerKind::Cut`
+and its normal `cut_order`.
 
 ### Physical layout and power distribution
 

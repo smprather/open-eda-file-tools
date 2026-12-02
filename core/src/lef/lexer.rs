@@ -21,6 +21,10 @@ impl Token {
     pub(crate) fn is_keyword(&self, keyword: &str) -> bool {
         !self.quoted && self.text.eq_ignore_ascii_case(keyword)
     }
+
+    pub(super) fn quoted_text(&self) -> Option<&str> {
+        self.quoted.then_some(self.text.as_str())
+    }
 }
 
 pub fn open_input(path: &Path) -> io::Result<Box<dyn Read + Send>> {
