@@ -29,7 +29,8 @@ the input format or backend still use the filename to select the parser.
 | Extract SDC clocks (`create_clock` / `create_generated_clock`) | `sdc_tools.clocks(sdc_path)` or `sdc-tools clocks` | Evaluates in safe `tclsh` >= 8.6 with stubs | `list[Clock]` / TSV / JSON |
 | Positively identify clock-tree cells from SDC + DEF + Liberty | `sdc_tools.clock_cells(def_path, libs, sdc_path)` or `sdc-tools clock-cells` | Forward trace from clock roots; through ICGs, stops at `ff`/`latch`/memory, pruned to cells that reach a clock pin | `ClockCells` / instance list |
 | Identify clock-tree cells from STA clock/data roles (OTD or plug-in backend) + DEF + Liberty | `def_tools.clock_data.clock_instances(spec, def_path, roles)` or `def-tools instances --clock-data [BACKEND:]PATH` | Net- and pin-based; exit 3 = backend missing, 4 = malformed | `ClockInstances` / `is_clock` column |
-| Read / write OTD (open timing data) | `def_tools.otd.read_otd(path)` / `write_otd(path, ...)` | Spec: `docs/otd.md`; no vendor TWF reader ships | `OtdFile` |
+| Report object roles and domains from timing data | `timing_data.write_clock_roles_csv(timing_data.read_clock_data(spec), stream)` | Built-in OTD and plug-in readers | CSV with JSON domains column |
+| Read / write OTD (open timing data) | `timing_data.otd.read_otd(path)` / `write_otd(path, ...)` | Spec: `docs/otd.md`; no vendor TWF reader ships | `OtdFile` |
 | Summarize SPEF/DSPF parasitics or build capacitance histogram | `pex_tools.summaries(path)` / `pex_tools.histogram(path)` / `pex-tools` | `mode="auto"` (parallel Rayon) or `mode="stream"` (low-memory) | `list[PexSummary]` / `PexHistogram` |
 | Limit CPU use of the native readers | `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
@@ -413,9 +414,9 @@ role.clock_pins -> tuple[str, ...]  # pins a clock is delivered to
 role.clock_gate -> bool             # clock_gating_integrated_cell present
 role.sequential -> bool             # ff or latch group (the is_seq definition; true for ICGs)
 
-# Clock/data classification backends (def_tools.clock_data):
-from def_tools.clock_data import (
-    ClockData, ClockInstances, read_clock_data, resolve_clock_instances, clock_instances,
+# Clock/data classification backends and reporting (timing_data)
+from timing_data import (
+    ClockData, read_clock_data, write_clock_roles_csv,
     register_backend, backends, parse_source,
     ClockDataError, ClockDataBackendError, ClockDataFormatError,
 )
@@ -426,6 +427,10 @@ data.pins -> Mapping[tuple[str, str], str]        # (instance, pin) -> role; ins
 data.instances -> Mapping[str, str]               # instance -> role
 data.domains -> Mapping[str | tuple[str, str], tuple[str, ...]]   # optional: object -> clock names (not used for is_clock)
 data.clock_nets() / data.clock_pins() / data.clock_instances()   # objects with role "c"
+write_clock_roles_csv(data, stream, *, include_domains=True) -> None  # text stream, JSON array or empty domain field
+
+# Join timing roles to DEF and Liberty
+from def_tools.clock_data import ClockInstances, resolve_clock_instances, clock_instances
 result = resolve_clock_instances(data, def_path, roles) -> ClockInstances
 result = clock_instances(spec, def_path, roles)   # read + resolve
 result.cells -> tuple[str, ...]                   # sorted DEF instance names
@@ -440,8 +445,8 @@ result.warnings() -> list[str]
 #   ("name=pkg.module:reader,..."). Built-ins "otd" and "names" cannot be replaced.
 # Backend contract: one role per object; any clock record makes the object "c".
 
-# OTD (def_tools.otd), formal spec in docs/otd.md:
-from def_tools.otd import read_otd, write_otd, write_otd_windows_csv, OtdClock, OtdWindow
+# OTD (timing_data.otd), formal spec in docs/otd.md:
+from timing_data.otd import read_otd, write_otd, write_otd_windows_csv, OtdClock, OtdWindow
 otd = read_otd(path) -> OtdFile     # ValueError "file:line: ..." when malformed
 otd.design -> str; otd.clocks -> tuple[OtdClock, ...]   # OtdClock(name, period, rise_edge, fall_edge, attributes=())
 otd.time_unit / otd.cap_unit / otd.res_unit -> float | None   # seconds / farads / ohms per unit

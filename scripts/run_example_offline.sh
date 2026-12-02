@@ -155,9 +155,10 @@ if [ -z "$SUFFIX" ]; then
 fi
 
 rm -rf "$RUN/py"
-mkdir -p "$RUN/py/liberty_tools" "$RUN/py/lef_tools" "$RUN/py/def_tools" "$RUN/py/sdc_tools"
+mkdir -p "$RUN/py"
 : > "$MARKER"
-for pkg in liberty_tools lef_tools def_tools sdc_tools; do
+for pkg in liberty_tools lef_tools def_tools timing_data sdc_tools; do
+    mkdir -p "$RUN/py/$pkg"
     cp "$REPO_DIR/$pkg"/*.py "$RUN/py/$pkg"/
     for extra in __init__.pyi _native.pyi py.typed; do
         if [ -f "$REPO_DIR/$pkg/$extra" ]; then

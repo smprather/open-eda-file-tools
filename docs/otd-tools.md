@@ -14,8 +14,10 @@ field guide. Use the specification to evaluate conformance to the full draft.
 The Python API preserves `export_scope` as text in `OtdFile.attributes`.
 [Export scope](otd.md#42-export-scope).
 
-The reader detects gzip from the file contents. The `def-tools` backend
-selector uses the filename or an explicit `otd:` prefix.
+The reader detects gzip from the file contents. The backend selector uses
+the filename or an explicit `otd:` prefix. Use the shared timing-data API
+to report roles and domains from OTD or a plug-in format.
+[Timing-data readers and reports](timing-data.md).
 
 ## Clock classification and window inspection
 
@@ -40,7 +42,7 @@ attributes, and the window report exposes individual timing windows.
 [DEF tools guide](def.md#clock-sources-for-is_clock).
 
 ```python
-from def_tools.otd import OtdClock, OtdWindow, read_otd, write_otd
+from timing_data.otd import OtdClock, OtdWindow, read_otd, write_otd
 
 write_otd(
     "design.otd.gz",
@@ -91,6 +93,6 @@ instance groups, 2,000,000 windows.
 | Every window to CSV | 0.22 s | 0.92 s |
 
 These time the native reader. Building Python dictionaries for the two million
-objects (`def_tools.otd.read_otd`) takes a further 1.6 s. An earlier,
+objects (`timing_data.otd.read_otd`) takes a further 1.6 s. An earlier,
 sequential reader of the pre-grouping grammar took 1.33 s on the equivalent
 file. The benchmark did not measure write performance.
