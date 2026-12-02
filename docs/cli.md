@@ -171,7 +171,7 @@ sta-tools --source [BACKEND:]PATH [--report roles|windows] [--threads N] [--outp
 
 - `roles` is the default. It writes `kind,instance,name,role,domains` for every net, pin, and instance. The domains field contains a JSON array of clock names or is blank when the source supplies none.
 - `windows` streams individual OTD timing windows. The `object_attrs` column includes the net driver pair when supplied. The exporter validates the source before publishing a named output and requires the output to be a different file.
-- Exit codes are 3 for unavailable readers or unrecognized suffixes, 4 for malformed data, and 1 for file errors.
+- Exit codes are 1 for file errors, 2 for command usage errors such as requesting windows from an external reader, 3 for unavailable readers or unrecognized suffixes, and 4 for malformed data.
 
 ## `sdc-tools`
 

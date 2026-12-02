@@ -53,7 +53,8 @@ report. You can also supply
 `OPEN_EDA_CLOCK_DATA_BACKENDS="site-reader=site_timing.reader:read"` (a
 comma-separated list) or call `timing_data.register_backend(name, reader)`.
 In-process registrations take precedence over the environment, which takes
-precedence over installed entry points.
+precedence over installed entry points. Call `backends()` to list
+the registered names. The loader imports the reader selected for the source.
 
 The reserved built-in readers are `otd` for [Open Timing Data](otd.md) and
 `names` for a JSON list or newline-separated list of clock instances. Use

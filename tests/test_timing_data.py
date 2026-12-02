@@ -107,3 +107,28 @@ def test_net_and_instance_with_same_name_have_distinct_domains(tmp_path: Path) -
         ["net", "", "shared", "c", '["net_clock"]'],
         ["instance", "shared", "", "c", '["instance_clock"]'],
     ]
+
+
+def test_unselected_reader_is_not_imported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from timing_data import backends, read_clock_data
+    from timing_data.cli import main
+
+    metadata = tmp_path / "broken_timing_reader-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: broken-timing-reader\nVersion: 1.0\n")
+    (metadata / "entry_points.txt").write_text(
+        "[open_eda_file_tools.clock_data]\nbroken = missing_timing_reader:read\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = tmp_path / "design.otd"
+    source.write_text("otd 1\nn clk c\nend 1 0 0\n")
+
+    assert "broken" in backends()
+    assert read_clock_data(source).nets == {"clk": "c"}
+
+    failure = CliRunner().invoke(main, ["--source", f"broken:{source}"])
+    assert failure.exit_code == 3, failure.output
+    assert "cannot load" in failure.stderr
+    assert "missing_timing_reader" in failure.stderr

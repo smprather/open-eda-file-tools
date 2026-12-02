@@ -440,6 +440,7 @@ result.warnings() -> list[str]
 # Plug-in: reader(path: Path) -> ClockData, registered via register_backend(name, reader),
 #   entry-point group "open_eda_file_tools.clock_data", or env OPEN_EDA_CLOCK_DATA_BACKENDS
 #   ("name=pkg.module:reader,..."). Built-ins "otd" and "names" cannot be replaced.
+backends() -> tuple[str, ...]  # backend names without importing reader modules
 # Backend contract: one role per object; any clock record makes the object "c".
 
 # OTD (timing_data.otd), formal spec in docs/otd.md:

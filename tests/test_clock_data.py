@@ -489,10 +489,17 @@ def test_write_otd_refuses_what_the_reader_would_reject(tmp_path: Path) -> None:
 # --- backend seam -----------------------------------------------------------
 
 
-def test_backend_is_chosen_by_prefix_or_suffix(tmp_path: Path) -> None:
+def test_backend_is_chosen_by_prefix_or_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert parse_source("otd:/x/y.txt") == ("otd", Path("/x/y.txt"))
     assert parse_source("/x/design.otd.gz") == ("otd", Path("/x/design.otd.gz"))
     assert parse_source("site:/x/design.timing") == ("site", Path("/x/design.timing"))
+
+    monkeypatch.chdir(tmp_path)
+    Path("site:design.otd").touch()
+    assert parse_source("site:design.otd") == ("site", Path("design.otd"))
+    assert parse_source(Path("site:design.otd")) == ("otd", Path("site:design.otd"))
     with pytest.raises(ClockDataBackendError, match="BACKEND:PATH"):
         parse_source("/x/design.txt")
 
