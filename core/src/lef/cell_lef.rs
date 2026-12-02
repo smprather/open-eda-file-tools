@@ -458,26 +458,7 @@ fn parse_library_file(
     selection: Option<&HashSet<String>>,
     mode: MacroMode,
 ) -> LefResult<Vec<MacroData>> {
-    let input = open_input(path).map_err(|err| io_error(path, err))?;
-    let mut lexer = LefLexer::new(input);
-    let mut macros = Vec::new();
-    while let Some(token) = lexer.next()? {
-        if token.text.eq_ignore_ascii_case("PROPERTYDEFINITIONS") {
-            // Property definitions can contain MACRO property declarations.
-            skip_property_definitions(&mut lexer, path)?;
-            continue;
-        }
-        if !token.text.eq_ignore_ascii_case("MACRO") {
-            continue;
-        }
-        let name = group_name(&mut lexer, path, "MACRO")?;
-        if selection.is_none_or(|wanted| wanted.contains(&name)) {
-            macros.push(parse_macro_body(&mut lexer, path, &name, mode)?);
-        } else {
-            consume_group(&mut lexer, Some(&name), path, "MACRO", &name)?;
-        }
-    }
-    Ok(macros)
+    Ok(parse_metadata_file(path, mode, selection, false, false, false)?.macros)
 }
 
 #[derive(Default)]
@@ -492,6 +473,8 @@ struct MetadataFile {
 fn parse_metadata_file(
     path: &Path,
     mode: MacroMode,
+    selection: Option<&HashSet<String>>,
+    parse_sites: bool,
     parse_layers: bool,
     parse_vias: bool,
 ) -> LefResult<MetadataFile> {
@@ -503,10 +486,14 @@ fn parse_metadata_file(
             match token.text.to_ascii_uppercase().as_str() {
                 "MACRO" => {
                     let name = group_name(&mut lexer, path, "MACRO")?;
-                    file.macros
-                        .push(parse_macro_body(&mut lexer, path, &name, mode)?);
+                    if selection.is_none_or(|wanted| wanted.contains(&name)) {
+                        file.macros
+                            .push(parse_macro_body(&mut lexer, path, &name, mode)?);
+                    } else {
+                        consume_group(&mut lexer, Some(&name), path, "MACRO", &name)?;
+                    }
                 }
-                "SITE" => {
+                "SITE" if parse_sites => {
                     let name = group_name(&mut lexer, path, "SITE")?;
                     file.sites.push(parse_site_body(&mut lexer, path, name)?);
                 }
@@ -530,7 +517,7 @@ fn parse_metadata_file(
                         skip_named_metadata_group(&mut lexer, path, "VIARULE", Some(&name), false)?;
                     }
                 }
-                "LAYER" | "VIA" | "VIARULE" | "NONDEFAULTRULE" | "ARRAY" => {
+                "SITE" | "LAYER" | "VIA" | "VIARULE" | "NONDEFAULTRULE" | "ARRAY" => {
                     let name = group_name(&mut lexer, path, &token.text)?;
                     skip_named_metadata_group(
                         &mut lexer,
@@ -539,6 +526,11 @@ fn parse_metadata_file(
                         Some(&name),
                         token.is_keyword("NONDEFAULTRULE"),
                     )?;
+                }
+                "UNITS" if !parse_sites => {
+                    if skip_library_units(&mut lexer, path)? {
+                        break;
+                    }
                 }
                 "UNITS" | "SPACING" | "IRDROP" | "PROPERTYDEFINITIONS" => {
                     skip_named_metadata_group(&mut lexer, path, &token.text, None, false)?;
@@ -573,6 +565,48 @@ fn parse_metadata_file(
         LefError::Io(err) => io_error(path, err),
         err => err,
     })
+}
+
+/// The macro reader has historically accepted abbreviated LEFs with unit
+/// declarations but no `END UNITS`. Follow complete unit statements in
+/// either spelling and return the first following top-level declaration.
+fn skip_library_units<R: Read>(lexer: &mut LefLexer<R>, path: &Path) -> LefResult<bool> {
+    let missing = || format!("{}: unterminated UNITS statement", path.display());
+    while let Some(token) = lexer.next()? {
+        if token.is_keyword("END") {
+            let end = lexer.required(missing)?;
+            if end.is_keyword("UNITS") {
+                return Ok(false);
+            }
+            if end.is_keyword("LIBRARY") {
+                return Ok(true);
+            }
+            return value_error(format!(
+                "{}: expected END UNITS, got END {}",
+                path.display(),
+                end.text
+            ));
+        }
+        if [
+            "TIME",
+            "CAPACITANCE",
+            "RESISTANCE",
+            "POWER",
+            "CURRENT",
+            "VOLTAGE",
+            "DATABASE",
+            "FREQUENCY",
+        ]
+        .iter()
+        .any(|name| token.is_keyword(name))
+        {
+            lexer.skip_statement(missing)?;
+        } else {
+            lexer.push(token);
+            break;
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn group_name<R: Read>(
@@ -1284,32 +1318,6 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
     })
 }
 
-/// Skip the `PROPERTYDEFINITIONS` section without interpreting it.
-///
-/// Property declarations can begin with the same words as groups (`MACRO`,
-/// `PIN`, `PORT`), so the whole section is consumed rather than parsed.
-fn skip_property_definitions<R: Read>(lexer: &mut LefLexer<R>, path: &Path) -> LefResult<()> {
-    loop {
-        let Some(token) = lexer.next()? else {
-            return value_error(format!(
-                "{}: unterminated PROPERTYDEFINITIONS",
-                path.display()
-            ));
-        };
-        if token.text.eq_ignore_ascii_case("END") {
-            let Some(next) = lexer.next()? else {
-                return value_error(format!(
-                    "{}: unterminated PROPERTYDEFINITIONS",
-                    path.display()
-                ));
-            };
-            if next.text.eq_ignore_ascii_case("PROPERTYDEFINITIONS") {
-                return Ok(());
-            }
-        }
-    }
-}
-
 /// Skip a group without allocating its contents, tracking nested groups so the
 /// terminating `END` is matched at the right level.
 fn consume_group<R: Read>(
@@ -1618,7 +1626,7 @@ fn parse_metadata_library(
 ) -> Result<LibraryData, crate::Error> {
     let mut library = LibraryData::default();
     let files = parse_lef_files(paths, |path| {
-        parse_metadata_file(path, mode, parse_layers, parse_vias)
+        parse_metadata_file(path, mode, None, true, parse_layers, parse_vias)
     });
     for file in files {
         let file = file?;

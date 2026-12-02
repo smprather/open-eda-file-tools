@@ -96,6 +96,10 @@ doc.templates()["delay_template_7x7_x1"]
 # ["input_net_transition", "total_output_net_capacitance", None]
 ```
 
+Each table inherits omitted `index_N` coordinates from its named template,
+including templates declared after the cell. A local `index_N` overrides
+that axis independently. Full and indexed reads apply the same rules.
+
 Do not assume a fixed axis order: one library stores `index_1 =
 input_net_transition`, another stores `index_1 =
 total_output_net_capacitance`. Using the wrong one does not raise — it
@@ -291,6 +295,7 @@ diff.axis_role_mismatches  # tables whose axis roles are known on both sides but
 diff.malformed_tables      # tables whose values do not fill their grid
 diff.duplicate_arcs        # arcs whose identity is not unique
 diff.duplicate_cells       # cell names that occur more than once in a document
+diff.waveform_mismatches   # CCS vector identity and reference-time differences
 diff.unmatched             # points with a value on only one side
 diff.has_differences       # True when the two libraries differ in any way
 ```
@@ -314,10 +319,8 @@ diff.has_differences       # True when the two libraries differ in any way
   other cells, so a targeted comparison can still report a duplicated cell
   name.
 
-Those three classes — `UnitMismatch`, `AxisRoleMismatch` and
-`MalformedTable` — live in `liberty_tools.comparison` and are re-exported
-from the package (`lt.UnitMismatch`, `lt.AxisRoleMismatch`,
-`lt.MalformedTable`).
+The package re-exports `UnitMismatch`, `AxisRoleMismatch`, `MalformedTable`
+and `WaveformMismatch` from `liberty_tools.comparison`.
 
 Arcs are matched by pin, related pin, timing type and timing sense; within
 such a group the `when` conditions are matched by logical equivalence, so
@@ -325,6 +328,16 @@ such a group the `when` conditions are matched by logical equivalence, so
 aligned by axis role, so the load axis of one library is compared against the
 load axis of the other even when the two files store them in a different
 order.
+
+An axisless scalar contributes one value. CCS vectors match one-to-one by
+the roles and coordinates of their operating point, such as slew and load.
+The `waveform_mismatches` list reports missing, ambiguous or invalid
+operating points and records changed `reference_time` values separately
+from the current deltas. The summary counts these diagnostics.
+
+Interpolation at an exact axis coordinate uses the samples at that
+coordinate. Interior interpolation requires finite values at every
+contributing corner.
 
 Points that have a value on only one side — missing from the other grid,
 non-finite there, or dropped because the other side's table is malformed —
@@ -343,6 +356,9 @@ diff = lt.compare(a, b, cell="mycell", interpolate=True)
 ```
 
 ## Boolean `when` Filtering
+
+Liberty operators bind from strongest to weakest as inversion, XOR,
+explicit or implicit AND, and OR. Parentheses override that order.
 
 `when` filters are parsed as Boolean expressions, not string matches. A query
 matches an arc when the arc condition implies the requested condition.

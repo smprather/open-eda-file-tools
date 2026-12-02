@@ -16,22 +16,43 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    env:
-      # The native extension must build from vendor/cargo alone. Any crate
-      # cargo tries to fetch fails loudly instead of falling back to crates.io.
-      CARGO_NET_OFFLINE: "true"
     steps:
       - uses: actions/checkout@v6
 
       - name: Verify vendor/cargo matches its checksum manifests
         run: python3 scripts/check_vendored_crates.py
 
-      - name: Build the Rust crate offline
-        run: cargo build --offline --locked
-
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           python-version: "3.14"
 
-      - name: Build open-eda-file-tools wheel offline
-        run: uv build --wheel
+      - name: Build and smoke-test the wheel from the extracted source archive
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          uv venv --python 3.14 "$scratch/build-env"
+          uv pip install --python "$scratch/build-env/bin/python" 'maturin>=1.8,<2'
+          "$scratch/build-env/bin/maturin" sdist --out "$scratch/sdist"
+          mkdir "$scratch/source" "$scratch/cargo"
+          tar -xzf "$scratch"/sdist/*.tar.gz -C "$scratch/source"
+
+          (
+            cd "$scratch"/source/open_eda_file_tools-*
+            export CARGO_HOME="$scratch/cargo" CARGO_NET_OFFLINE=true
+            python3 scripts/check_vendored_crates.py
+            cargo check --offline --locked -p open-eda-file-tools-core
+            "$scratch/build-env/bin/maturin" build --release --locked \
+              --interpreter "$scratch/build-env/bin/python" --out "$scratch/wheel"
+          )
+
+          cd "$scratch"
+          uv venv --python 3.14 "$scratch/wheel-env"
+          uv pip install --python "$scratch/wheel-env/bin/python" "$scratch"/wheel/*.whl
+          "$scratch/wheel-env/bin/python" -c '
+          from importlib.resources import files
+          import def_tools, lef_tools, liberty_tools, pex_tools, sdc_tools, viewer
+          assert files(viewer).joinpath("static", "app.js").is_file()
+          '
+          printf 'library (packaged) { cell (BUF) { area : 1; } }\n' > fixture.lib
+          "$scratch/wheel-env/bin/liberty-tools" format fixture.lib -o formatted.lib
+          "$scratch/wheel-env/bin/liberty-tools" format formatted.lib --check

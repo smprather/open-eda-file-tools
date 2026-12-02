@@ -34,6 +34,7 @@ python-source = "."
 # packages and static assets explicitly so all libraries and CLIs work after a
 # non-editable wheel install (`uv tool install .` / `uv build --wheel`).
 include = [
+  { path = "vendor/cargo/**/*", format = "sdist" },
   "viewer/**/*.py",
   "viewer/static/*",
   "liberty_format/**/*.py",
@@ -51,10 +52,8 @@ exclude = [
   "*.def.gz",
   "*.lef",
   "*.lef.gz",
-  "*.pdf",
   "*.sdc",
   "*.ldefcache",
-  "*.parquet",
   "*.table",
   "dist",
   "target",

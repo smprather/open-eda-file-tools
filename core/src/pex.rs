@@ -9,7 +9,7 @@
 //! coordinate metadata and are retained as extensions.
 
 use rayon::prelude::*;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 use crate::Error;
@@ -183,16 +183,17 @@ fn unquote(value: &str) -> String {
     }
 }
 
-fn split_extension(line: &[u8]) -> (&[u8], Option<String>) {
+fn split_extension(line: &[u8]) -> (&[u8], Option<&[u8]>) {
     if let Some(index) = line.iter().position(|&byte| byte == b'$') {
-        let ext = String::from_utf8_lossy(trim(&line[index + 1..])).into_owned();
-        (
-            &line[..index],
-            if ext.is_empty() { None } else { Some(ext) },
-        )
+        let ext = trim(&line[index + 1..]);
+        (trim(&line[..index]), (!ext.is_empty()).then_some(ext))
     } else {
-        (line, None)
+        (trim(line), None)
     }
+}
+
+fn extension_text(ext: Option<&[u8]>) -> Option<String> {
+    ext.map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn is_comment(line: &[u8]) -> bool {
@@ -237,21 +238,21 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn net_start(line: &[u8]) -> bool {
-    line.starts_with(b"*D_NET")
-        || line.starts_with(b"*R_NET")
-        || line.starts_with(b"*D_PNET")
-        || line.starts_with(b"*R_PNET")
+    matches!(
+        header_keyword(line),
+        Some("D_NET" | "R_NET" | "D_PNET" | "R_PNET")
+    )
 }
 
 fn is_physical(line: &[u8]) -> bool {
-    line.starts_with(b"*D_PNET") || line.starts_with(b"*R_PNET")
+    matches!(header_keyword(line), Some("D_PNET" | "R_PNET"))
 }
 
 fn header_keyword(line: &[u8]) -> Option<&str> {
     let rest = line.strip_prefix(b"*")?;
     let end = rest
         .iter()
-        .position(|byte| byte.is_ascii_whitespace())
+        .position(|byte| byte.is_ascii_whitespace() || *byte == b'$')
         .unwrap_or(rest.len());
     std::str::from_utf8(&rest[..end]).ok()
 }
@@ -268,57 +269,65 @@ fn header_value(line: &[u8], keyword: &str) -> Option<String> {
     Some(unquote(rest.trim()))
 }
 
-fn parse_header(data: &[u8]) -> (PexHeader, Vec<Option<String>>, usize) {
-    let mut header = PexHeader::default();
-    let mut names: Vec<Option<String>> = vec![None];
-    let mut section = "";
-    let mut first_net = data.len();
-    let mut name_map_entries: Vec<(usize, String)> = Vec::new();
-    let mut ports: Vec<(String, String)> = Vec::new();
+fn name_map_entry(content: &[u8]) -> Option<(usize, String)> {
+    let rest = content.strip_prefix(b"*")?;
+    let digits = rest
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let id = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+    let name = std::str::from_utf8(trim(&rest[digits..])).ok()?;
+    Some((id, name.to_owned()))
+}
 
-    for line in (Lines { data, pos: 0 }) {
-        if line.start >= first_net {
-            break;
-        }
-        let (content, _) = split_extension(line.bytes);
-        let content = trim(content);
+fn port_entry(content: &[u8]) -> Option<(String, String)> {
+    let text = std::str::from_utf8(content).ok()?;
+    let mut fields = text.split_ascii_whitespace();
+    let name = fields.next()?;
+    let tagged = name == "*P";
+    let name = if tagged {
+        fields.next()?
+    } else if name
+        .strip_prefix('*')
+        .is_some_and(|rest| !rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    {
+        return None;
+    } else {
+        name
+    };
+    let direction = fields.next()?;
+    (tagged || matches!(direction, "I" | "O" | "B"))
+        .then(|| (name.to_owned(), direction.to_owned()))
+}
+
+#[derive(Default)]
+struct HeaderBuilder {
+    header: PexHeader,
+    section: &'static str,
+    name_map_entries: Vec<(usize, String)>,
+    ports: Vec<(String, String)>,
+}
+
+impl HeaderBuilder {
+    fn push(&mut self, content: &[u8]) {
         if content.is_empty() || is_comment(content) {
-            continue;
+            return;
         }
-        if content[0] == b'*' {
-            if section == "name_map" {
-                let rest = &content[1..];
-                if rest.first().is_some_and(u8::is_ascii_digit) {
-                    let digits = rest
-                        .iter()
-                        .position(|byte| !byte.is_ascii_digit())
-                        .unwrap_or(rest.len());
-                    if let (Ok(id), Ok(name)) = (
-                        std::str::from_utf8(&rest[..digits])
-                            .unwrap_or("")
-                            .parse::<usize>(),
-                        std::str::from_utf8(trim(&rest[digits..])),
-                    ) {
-                        name_map_entries.push((id, name.to_string()));
-                    }
-                    continue;
-                }
-            }
-            if section == "ports" {
-                let text = std::str::from_utf8(content).unwrap_or("");
-                let mut fields = text.split_ascii_whitespace();
-                if fields.next() == Some("*P") {
-                    if let (Some(name), Some(direction)) = (fields.next(), fields.next()) {
-                        ports.push((name.to_string(), direction.to_string()));
-                    }
-                    continue;
-                }
-            }
-            if net_start(content) {
-                first_net = line.start;
-                break;
-            }
-            let keyword = header_keyword(content).unwrap_or("");
+        if self.section == "name_map"
+            && let Some(entry) = name_map_entry(content)
+        {
+            self.name_map_entries.push(entry);
+            return;
+        }
+        if self.section == "ports"
+            && let Some(entry) = port_entry(content)
+        {
+            self.ports.push(entry);
+            return;
+        }
+        if let Some(keyword) = header_keyword(content) {
+            self.section = "";
+            let header = &mut self.header;
             match keyword {
                 "SPEF" | "DSPF" => {
                     header.standard = header_value(content, keyword).unwrap_or_default();
@@ -343,79 +352,72 @@ fn parse_header(data: &[u8]) -> (PexHeader, Vec<Option<String>>, usize) {
                 "C_UNIT" => header.c_unit = header_value(content, "C_UNIT").unwrap_or_default(),
                 "R_UNIT" => header.r_unit = header_value(content, "R_UNIT").unwrap_or_default(),
                 "L_UNIT" => header.l_unit = header_value(content, "L_UNIT").unwrap_or_default(),
-                "NAME_MAP" => section = "name_map",
-                "PORTS" => section = "ports",
-                "POWER_NETS" | "GROUND_NETS" | "DEFINE" | "PDEFINE" => section = "skip",
-                _ => section = "",
+                "NAME_MAP" => self.section = "name_map",
+                "PORTS" => self.section = "ports",
+                _ => {}
             }
-            continue;
-        }
-        match section {
-            "name_map" => {
-                if let Some(rest) = content.strip_prefix(b"*") {
-                    let digits = rest
-                        .iter()
-                        .position(|byte| !byte.is_ascii_digit())
-                        .unwrap_or(rest.len());
-                    if digits > 0 {
-                        if let (Ok(id), Ok(name)) = (
-                            std::str::from_utf8(&rest[..digits])
-                                .unwrap_or("")
-                                .parse::<usize>(),
-                            std::str::from_utf8(trim(&rest[digits..])),
-                        ) {
-                            name_map_entries.push((id, name.to_string()));
-                        }
-                    }
-                }
-            }
-            "ports" => {
-                let text = std::str::from_utf8(content).unwrap_or("");
-                let mut fields = text.split_ascii_whitespace();
-                if fields.next() == Some("*P") {
-                    if let (Some(name), Some(direction)) = (fields.next(), fields.next()) {
-                        ports.push((name.to_string(), direction.to_string()));
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
-    let max_id = name_map_entries
-        .iter()
-        .map(|(id, _)| *id)
-        .max()
-        .unwrap_or(0);
-    names.resize(max_id + 1, None);
-    for (id, name) in &name_map_entries {
-        if let Some(slot) = names.get_mut(*id) {
-            *slot = Some(name.clone());
+    fn finish(self) -> (PexHeader, Vec<Option<String>>) {
+        let Self {
+            mut header,
+            name_map_entries,
+            ports,
+            ..
+        } = self;
+        let max_id = name_map_entries
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0);
+        let mut names = vec![None; max_id + 1];
+        for (id, name) in name_map_entries {
+            names[id] = Some(name);
         }
+        let delimiter = header.delimiter.chars().next().unwrap_or(':');
+        header.ports = ports
+            .into_iter()
+            .map(|(name, direction)| (resolve_name(&name, &names, delimiter), direction))
+            .collect();
+        (header, names)
     }
-    let delimiter = header.delimiter.chars().next().unwrap_or(':');
-    header.ports = ports
-        .into_iter()
-        .map(|(name, direction)| (resolve_name(&name, &names, delimiter), direction))
-        .collect();
+}
+
+fn parse_header(data: &[u8]) -> (PexHeader, Vec<Option<String>>, usize) {
+    let mut builder = HeaderBuilder::default();
+    let mut first_net = data.len();
+    for line in (Lines { data, pos: 0 }) {
+        let (content, _) = split_extension(line.bytes);
+        if net_start(content) {
+            first_net = line.start;
+            break;
+        }
+        builder.push(content);
+    }
+    let (header, names) = builder.finish();
     (header, names, first_net)
 }
+
+const UNTERMINATED_NET: &str = "unterminated net block (missing *END)";
 
 fn index_blocks(data: &[u8], start: usize) -> Result<Vec<(usize, usize)>, String> {
     let mut blocks = Vec::new();
     let mut current: Option<(usize, bool)> = None;
     for line in (Lines { data, pos: start }) {
-        let (content, _) = split_extension(line.bytes);
-        let content = trim(content);
+        let content = trim(line.bytes);
         if content.is_empty() || is_comment(content) {
             continue;
         }
-        if current.is_none() && net_start(content) {
+        if net_start(content) {
+            if current.is_some() {
+                return Err(UNTERMINATED_NET.to_owned());
+            }
             current = Some((line.start, is_physical(content)));
             continue;
         }
         if let Some((block_start, physical)) = current {
-            if content.starts_with(b"*END") {
+            if header_keyword(content) == Some("END") {
                 if !physical {
                     blocks.push((block_start, line.end));
                 }
@@ -424,9 +426,61 @@ fn index_blocks(data: &[u8], start: usize) -> Result<Vec<(usize, usize)>, String
         }
     }
     if current.is_some() {
-        return Err("unterminated net block (missing *END)".to_string());
+        return Err(UNTERMINATED_NET.to_owned());
     }
     Ok(blocks)
+}
+
+fn rc_value(
+    net: &str,
+    section: &str,
+    id: Option<&str>,
+    token: Option<&str>,
+) -> Result<f64, String> {
+    let parse = |value: &str| value.parse::<f64>().ok().filter(|value| value.is_finite());
+    let value = token.and_then(|token| {
+        if let Some((min, rest)) = token.split_once(':') {
+            let (typ, max) = rest.split_once(':')?;
+            parse(min)?;
+            parse(max)?;
+            parse(typ)
+        } else {
+            parse(token)
+        }
+    });
+    value.ok_or_else(|| {
+        let record = id.map_or_else(
+            || section.to_owned(),
+            |id| format!("{section} record {id:?}"),
+        );
+        match token {
+            Some(token) => format!("net {net:?}, {record}: invalid RC value {token:?}"),
+            None => format!("net {net:?}, {record}: missing RC value"),
+        }
+    })
+}
+
+struct ParsedNet {
+    summary: PexSummary,
+    conns: Vec<PexConn>,
+    caps: Vec<PexCap>,
+    res: Vec<PexRes>,
+    ext: Option<String>,
+}
+
+impl ParsedNet {
+    fn into_net(self) -> PexNet {
+        PexNet {
+            name: self.summary.name,
+            total_cap: self.summary.total_cap,
+            ground_cap: self.summary.ground_cap,
+            coupling_cap: self.summary.coupling_cap,
+            conns: self.conns,
+            caps: self.caps,
+            res: self.res,
+            ext: self.ext,
+        }
+    }
 }
 
 fn parse_net_block(
@@ -434,7 +488,7 @@ fn parse_net_block(
     names: &[Option<String>],
     delimiter: char,
     keep_entries: bool,
-) -> Result<(PexNet, PexSummary), String> {
+) -> Result<ParsedNet, String> {
     let mut lines = Lines {
         data: block,
         pos: 0,
@@ -443,7 +497,7 @@ fn parse_net_block(
         return Err("empty net block".to_string());
     };
     let (first_content, first_ext) = split_extension(first.bytes);
-    let first_text = std::str::from_utf8(trim(first_content)).unwrap_or("");
+    let first_text = std::str::from_utf8(first_content).unwrap_or("");
     let mut fields = first_text.split_ascii_whitespace();
     let kind = fields.next().unwrap_or("");
     if kind != "*D_NET" && kind != "*R_NET" {
@@ -451,10 +505,7 @@ fn parse_net_block(
     }
     let raw_name = fields.next().unwrap_or("");
     let name = resolve_name(raw_name, names, delimiter);
-    let total_cap = fields
-        .next()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0.0);
+    let total_cap = rc_value(&name, kind, None, fields.next())?;
 
     let mut mode = "";
     let mut conns = Vec::new();
@@ -468,7 +519,6 @@ fn parse_net_block(
 
     for line in lines {
         let (content, ext) = split_extension(line.bytes);
-        let content = trim(content);
         if content.is_empty() || is_comment(content) {
             continue;
         }
@@ -496,7 +546,7 @@ fn parse_net_block(
             }
         }
         match mode {
-            "conn" => {
+            "conn" if keep_entries => {
                 let mut fields = text.split_ascii_whitespace();
                 let tag = fields.next().unwrap_or("");
                 if tag != "*P" && tag != "*I" {
@@ -517,28 +567,30 @@ fn parse_net_block(
                         index += 1;
                     }
                 }
-                if keep_entries {
-                    conns.push(PexConn {
-                        name: resolve_name(raw, names, delimiter),
-                        direction,
-                        attrs,
-                        x,
-                        y,
-                    });
-                }
+                conns.push(PexConn {
+                    name: resolve_name(raw, names, delimiter),
+                    direction,
+                    attrs,
+                    x,
+                    y,
+                });
             }
             "cap" => {
-                let fields: Vec<&str> = text.split_ascii_whitespace().collect();
-                if fields.len() < 3 {
-                    continue;
+                let mut fields = text.split_ascii_whitespace();
+                let id = fields.next();
+                let node1 = fields.next();
+                let third = fields.next();
+                let (node2, value) = match fields.next() {
+                    Some(fourth) => (third, Some(fourth)),
+                    None => (None, third),
+                };
+                let value = rc_value(&name, "*CAP", id, value)?;
+                if let Some(extra) = fields.next() {
+                    return Err(format!(
+                        "net {name:?}, *CAP record {:?}: unexpected token {extra:?}",
+                        id.unwrap_or_default()
+                    ));
                 }
-                let id = fields[0].to_string();
-                let value: f64 = fields[fields.len() - 1].parse().unwrap_or(0.0);
-                let nodes = &fields[1..fields.len() - 1];
-                let node1 = resolve_name(nodes[0], names, delimiter);
-                let node2 = nodes
-                    .get(1)
-                    .map(|node| resolve_name(node, names, delimiter));
                 if node2.is_some() {
                     coupling_cap += value;
                 } else {
@@ -547,29 +599,29 @@ fn parse_net_block(
                 cap_count += 1;
                 if keep_entries {
                     caps.push(PexCap {
-                        id,
-                        node1,
-                        node2,
+                        id: id.unwrap_or_default().to_owned(),
+                        node1: resolve_name(node1.unwrap_or_default(), names, delimiter),
+                        node2: node2.map(|node| resolve_name(node, names, delimiter)),
                         value,
-                        ext,
+                        ext: extension_text(ext),
                     });
                 }
             }
             "res" => {
-                let fields: Vec<&str> = text.split_ascii_whitespace().collect();
-                if fields.len() < 4 {
-                    continue;
-                }
-                let value: f64 = fields[3].parse().unwrap_or(0.0);
+                let mut fields = text.split_ascii_whitespace();
+                let id = fields.next();
+                let node1 = fields.next();
+                let node2 = fields.next();
+                let value = rc_value(&name, "*RES", id, fields.next())?;
                 res_total += value;
                 res_count += 1;
                 if keep_entries {
                     res.push(PexRes {
-                        id: fields[0].to_string(),
-                        node1: resolve_name(fields[1], names, delimiter),
-                        node2: resolve_name(fields[2], names, delimiter),
+                        id: id.unwrap_or_default().to_owned(),
+                        node1: resolve_name(node1.unwrap_or_default(), names, delimiter),
+                        node2: resolve_name(node2.unwrap_or_default(), names, delimiter),
                         value,
-                        ext,
+                        ext: extension_text(ext),
                     });
                 }
             }
@@ -577,16 +629,6 @@ fn parse_net_block(
         }
     }
 
-    let net = PexNet {
-        name: name.clone(),
-        total_cap,
-        ground_cap,
-        coupling_cap,
-        conns,
-        caps,
-        res,
-        ext: first_ext,
-    };
     let summary = PexSummary {
         name,
         total_cap,
@@ -596,83 +638,117 @@ fn parse_net_block(
         res_count,
         res_total,
     };
-    Ok((net, summary))
+    Ok(ParsedNet {
+        summary,
+        conns,
+        caps,
+        res,
+        ext: extension_text(first_ext),
+    })
 }
 
-fn parse_all(path: &Path, keep_entries: bool) -> Result<(PexFile, Vec<PexSummary>), Error> {
-    let data = read_bytes(path)?;
-    let (header, names, first_net) = parse_header(&data);
-    let delimiter = header.delimiter.chars().next().unwrap_or(':');
-    let blocks = index_blocks(&data, first_net)?;
-    let parsed: Vec<(PexNet, PexSummary)> = crate::threads::install(|| {
-        blocks
-            .par_iter()
-            .map(|(start, end)| {
-                parse_net_block(&data[*start..*end], &names, delimiter, keep_entries)
-            })
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    let (nets, summaries): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
-    Ok((PexFile { header, nets }, summaries))
+struct NetStream<'a> {
+    path: &'a Path,
+    reader: Box<dyn BufRead + Send>,
+    line: Vec<u8>,
 }
 
-/// Low-memory pass: one net block is buffered at a time, never the whole file.
-fn summaries_streaming(path: &Path) -> Result<Vec<PexSummary>, Error> {
-    let mut reader = crate::input::open(path).map_err(|err| path_io_error(path, err))?;
-    let mut header_buf = Vec::new();
-    let mut pending: Option<Vec<u8>> = None;
-    loop {
-        let mut line = Vec::new();
-        if reader
-            .read_until(b'\n', &mut line)
-            .map_err(|err| path_io_error(path, err))?
-            == 0
-        {
-            break;
-        }
-        if net_start(trim(&line)) {
-            pending = Some(line);
-            break;
-        }
-        header_buf.extend_from_slice(&line);
+impl NetStream<'_> {
+    fn read_line(&mut self) -> io::Result<bool> {
+        self.line.clear();
+        self.reader
+            .read_until(b'\n', &mut self.line)
+            .map(|count| count != 0)
+            .map_err(|err| path_io_error(self.path, err))
     }
-    let (header, names, _) = parse_header(&header_buf);
-    let delimiter = header.delimiter.chars().next().unwrap_or(':');
 
-    let mut summaries = Vec::new();
-    let mut current: Option<(Vec<u8>, bool)> = None;
-    loop {
-        let line = if let Some(pending_line) = pending.take() {
-            pending_line
-        } else {
-            let mut next = Vec::new();
-            if reader
-                .read_until(b'\n', &mut next)
-                .map_err(|err| path_io_error(path, err))?
-                == 0
-            {
-                break;
+    fn read_nets<T>(
+        mut self,
+        mut parse: impl FnMut(&[u8]) -> Result<T, String>,
+    ) -> Result<Vec<T>, Error> {
+        let mut results = Vec::new();
+        let mut block = Vec::new();
+        let mut electrical = None;
+        // `open_stream` leaves the first net header in `line`.
+        while !self.line.is_empty() {
+            let content = trim(&self.line);
+            if net_start(content) {
+                if electrical.is_some() {
+                    break;
+                }
+                electrical = Some(!is_physical(content));
             }
-            next
-        };
-        let content = trim(&line);
-        if let Some((block, _physical)) = current.as_mut() {
-            block.extend_from_slice(&line);
-            if content.starts_with(b"*END") {
-                let (block, physical) = current.take().unwrap();
-                if !physical {
-                    let (_, summary) = parse_net_block(&block, &names, delimiter, false)?;
-                    summaries.push(summary);
+            if electrical == Some(true) {
+                block.extend_from_slice(&self.line);
+            }
+            if header_keyword(content) == Some("END") {
+                if electrical.take() == Some(true) {
+                    results.push(parse(&block)?);
+                    block.clear();
                 }
             }
-        } else if net_start(content) {
-            current = Some((line.clone(), is_physical(content)));
+            if !self.read_line()? {
+                break;
+            }
+        }
+        if electrical.is_some() {
+            return Err(format!("{}: {UNTERMINATED_NET}", self.path.display()).into());
+        }
+        Ok(results)
+    }
+}
+
+fn open_stream(path: &Path) -> Result<(PexHeader, Vec<Option<String>>, NetStream<'_>), Error> {
+    let reader = crate::input::open(path).map_err(|err| path_io_error(path, err))?;
+    let mut stream = NetStream {
+        path,
+        reader,
+        line: Vec::new(),
+    };
+    let mut builder = HeaderBuilder::default();
+    while stream.read_line()? {
+        let (content, _) = split_extension(&stream.line);
+        if net_start(content) {
+            break;
+        }
+        builder.push(content);
+    }
+    let (header, names) = builder.finish();
+    Ok((header, names, stream))
+}
+
+fn parse_nets<T: Send>(
+    path: &Path,
+    keep_entries: bool,
+    mode: SummaryMode,
+    convert: impl Fn(ParsedNet) -> T + Sync,
+) -> Result<(PexHeader, Vec<T>), Error> {
+    match mode {
+        SummaryMode::Parallel => {
+            let data = read_bytes(path)?;
+            let (header, names, first_net) = parse_header(&data);
+            let delimiter = header.delimiter.chars().next().unwrap_or(':');
+            let blocks = index_blocks(&data, first_net)?;
+            let results = crate::threads::install(|| {
+                blocks
+                    .par_iter()
+                    .map(|(start, end)| {
+                        parse_net_block(&data[*start..*end], &names, delimiter, keep_entries)
+                            .map(&convert)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
+            Ok((header, results))
+        }
+        SummaryMode::Stream => {
+            let (header, names, stream) = open_stream(path)?;
+            let delimiter = header.delimiter.chars().next().unwrap_or(':');
+            let results = stream.read_nets(|block| {
+                parse_net_block(block, &names, delimiter, keep_entries).map(&convert)
+            })?;
+            Ok((header, results))
         }
     }
-    if current.is_some() {
-        return Err(format!("{}: unterminated net block (missing *END)", path.display()).into());
-    }
-    Ok(summaries)
 }
 
 /// Select how per-net summaries are read.
@@ -685,12 +761,11 @@ pub enum SummaryMode {
     Stream,
 }
 
-/// Read the header and resolve port names without parsing net blocks.
+/// Read the header and resolve port names, stopping at the first net header.
 ///
 /// Detects plain or gzip-compressed input by its contents.
 pub fn header(path: &Path) -> Result<PexHeader, Error> {
-    let data = read_bytes(path)?;
-    let (header, _, _) = parse_header(&data);
+    let (header, _, _) = open_stream(path)?;
     Ok(header)
 }
 
@@ -700,21 +775,34 @@ pub fn header(path: &Path) -> Result<PexHeader, Error> {
 /// resistor lists empty while retaining each net's capacitance totals.
 /// Use [`summaries`] to include per-net resistor counts and totals.
 pub fn parse(path: &Path, keep_entries: bool) -> Result<PexFile, Error> {
-    let (file, _) = parse_all(path, keep_entries)?;
-    Ok(file)
+    let (header, nets) = parse_nets(
+        path,
+        keep_entries,
+        SummaryMode::Parallel,
+        ParsedNet::into_net,
+    )?;
+    Ok(PexFile { header, nets })
+}
+
+/// Read a file with entries omitted, buffering at most one net block at a time.
+pub fn parse_streaming(path: &Path) -> Result<PexFile, Error> {
+    let (header, nets) = parse_nets(path, false, SummaryMode::Stream, ParsedNet::into_net)?;
+    Ok(PexFile { header, nets })
 }
 
 /// Read per-net electrical RC totals in file order without retaining entries.
 ///
 /// Detects plain or gzip-compressed input by its contents.
 pub fn summaries(path: &Path, mode: SummaryMode) -> Result<Vec<PexSummary>, Error> {
-    match mode {
-        SummaryMode::Parallel => {
-            let (_, summaries) = parse_all(path, false)?;
-            Ok(summaries)
-        }
-        SummaryMode::Stream => summaries_streaming(path),
-    }
+    summaries_with_header(path, mode).map(|(_, summaries)| summaries)
+}
+
+/// Read the header and per-net electrical RC totals from a single open.
+pub fn summaries_with_header(
+    path: &Path,
+    mode: SummaryMode,
+) -> Result<(PexHeader, Vec<PexSummary>), Error> {
+    parse_nets(path, false, mode, |net| net.summary)
 }
 
 /// Bin each electrical net by its declared total capacitance.

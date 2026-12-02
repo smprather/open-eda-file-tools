@@ -8,6 +8,12 @@ with stubbed SDC commands. Variables, `[command]` substitution, `foreach`,
 `lmap`, `if`, and flow-generated Tcl work as authored, while unsupported
 constraints are recorded and return `{}` instead of aborting.
 
+`create_generated_clock` accepts an explicit `-master_clock` as a clock
+name or a one-clock `[get_clocks ...]` collection. That selection takes
+precedence over inference from `-source`. `-duty_cycle` consumes its value
+as an option. The extracted generated clock period still comes from the
+master and the divide or multiply setting.
+
 ## CLI
 
 ```bash
@@ -37,6 +43,7 @@ print(trace.cells)   # tuple of clock-tree instance names
 ## Forward Clock-Tree Trace Semantics
 
 - Seeds nets from the symbolic sources (`port:clk`, `pin:div/Q`, `net:clk`, `cell:u1`) of every clock in the SDC.
+- Resolves unescaped `*` and `?` against DEF objects of the requested kind. Bus brackets and escaped characters are literal, and a pattern with no matches seeds no nets. `sdc-tools clocks` returns the symbolic sources without loading a DEF.
 - Parses Liberty libraries concurrently across threads (at most `--threads N`, default all CPUs) using `parse_file(..., skip_tables=True)` to obtain each cell's clock role (`def_tools.clock_roles`): pin directions, `ff`/`latch` groups, `clock : true` pins and `clock_gating_integrated_cell`.
 - Follows `input -> output` through combinational cells whose input pin sits on a clock net.
 - **Integrated clock gates are traced through**, clock pin -> gated-clock output (`clock_gate_clock_pin` / `clock_gate_out_pin`, falling back to the `clock : true` pin or the latch's enable clock). A clock arriving on a gate's enable or test pin does not make it a clock cell.

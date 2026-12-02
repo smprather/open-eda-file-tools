@@ -31,7 +31,9 @@ class _PrefixedInput(RawIOBase):
 
 
 @contextmanager
-def open_text(path: Path, *, errors: str = "strict") -> Iterator[tuple[TextIOWrapper, bool]]:
+def open_text(
+    path: Path, *, errors: str = "strict", newline: str | None = None,
+) -> Iterator[tuple[TextIOWrapper, bool]]:
     """Open a UTF-8 input and report whether its bytes are gzip-compressed."""
     with ExitStack() as stack:
         source = stack.enter_context(path.open("rb"))
@@ -41,4 +43,6 @@ def open_text(path: Path, *, errors: str = "strict") -> Iterator[tuple[TextIOWra
             source = stack.enter_context(BufferedReader(_PrefixedInput(prefix, source)))
         compressed = _has_gzip_magic(prefix)
         binary = stack.enter_context(GzipFile(fileobj=source)) if compressed else source
-        yield stack.enter_context(TextIOWrapper(binary, encoding="utf-8", errors=errors)), compressed
+        yield stack.enter_context(
+            TextIOWrapper(binary, encoding="utf-8", errors=errors, newline=newline)
+        ), compressed

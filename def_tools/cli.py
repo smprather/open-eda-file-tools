@@ -6,6 +6,7 @@ from typing import Any
 import rich_click as click
 
 from liberty_tools._native import (
+    _write_otd_windows_report,
     set_threads,
     write_clock_instances_csv,
     write_clock_instances_csv_from_cache,
@@ -33,6 +34,8 @@ from .instances import (
 )
 from .clock_data import (
     ClockDataError,
+    ClockDataFormatError,
+    parse_source,
     read_clock_data,
     resolve_clock_instances,
 )
@@ -324,18 +327,21 @@ def clock_data_command(
     import csv
     import io
 
-    from .otd import write_otd_windows_csv
-
     try:
-        data = read_clock_data(source)
         if report == "windows":
-            if data.backend != "otd":
-                raise click.UsageError("--report windows needs an OTD source")
-            write_otd_windows_csv(
-                str(data.source), None if output is None else str(output)
-            )
-            rendered = None
-        elif report == "instances":
+            backend, path = parse_source(source)
+            if backend != "otd":
+                data = read_clock_data(source)
+                if data.backend != "otd":
+                    raise click.UsageError("--report windows needs an OTD source")
+                path = data.source
+            try:
+                _write_otd_windows_report(path, output)
+            except ValueError as exc:
+                raise ClockDataFormatError(str(exc)) from exc
+            return
+        data = read_clock_data(source)
+        if report == "instances":
             if def_path is None:
                 raise click.UsageError("--report instances needs --def")
             roles = cell_clock_roles(list(libs)) if libs else None
@@ -359,8 +365,6 @@ def clock_data_command(
         raise _clock_data_failure(exc) from exc
     except (OSError, ValueError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
-    if rendered is None:
-        return
     if output is None:
         click.echo(rendered, nl=False)
     else:

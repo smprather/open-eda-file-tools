@@ -18,14 +18,14 @@
     peek() { return this.s[this.i]; }
     eof() { return this.i >= this.s.length; }
     eat(ch) { if (this.peek() === ch) { this.i++; return true; } return false; }
-    parseOr() { let e = this.parseXor(); for (;;) { this.ws(); if (this.eat("|") || this.eat("+")) e = { op: "or", args: [e, this.parseXor()] }; else return e; } }
-    parseXor() { let e = this.parseAnd(); for (;;) { this.ws(); if (this.eat("^")) e = { op: "xor", args: [e, this.parseAnd()] }; else return e; } }
+    parseOr() { let e = this.parseAnd(); for (;;) { this.ws(); if (this.eat("|") || this.eat("+")) e = { op: "or", args: [e, this.parseAnd()] }; else return e; } }
+    parseXor() { let e = this.parseNot(); for (;;) { this.ws(); if (this.eat("^")) e = { op: "xor", args: [e, this.parseNot()] }; else return e; } }
     parseAnd() {
-      let e = this.parseNot();
+      let e = this.parseXor();
       for (;;) {
         this.ws();
-        if (this.eat("&") || this.eat("*")) e = { op: "and", args: [e, this.parseNot()] };
-        else if (this.atPrimary()) e = { op: "and", args: [e, this.parseNot()] };
+        if (this.eat("&") || this.eat("*")) e = { op: "and", args: [e, this.parseXor()] };
+        else if (this.atPrimary()) e = { op: "and", args: [e, this.parseXor()] };
         else return e;
       }
     }

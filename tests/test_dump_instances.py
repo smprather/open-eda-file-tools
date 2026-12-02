@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import polars as pl
@@ -9,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from def_tools import cli
+from def_tools import instances
 
 
 def write_fixture(tmp_path: Path) -> tuple[Path, Path]:
@@ -109,6 +111,82 @@ def test_instances_default_csv_microns_and_columns(tmp_path: Path) -> None:
         "u1,INV,PLACED,N,0.01",
         "u2,INV,PLACED,E,0.03",
     ]
+
+
+@pytest.mark.parametrize("declared", [0, 5])
+def test_instance_counts_are_advisory(tmp_path: Path, declared: int) -> None:
+    from def_tools import instance_bboxes, read_def_hierarchy
+
+    lef, design = write_fixture(tmp_path)
+    design.write_text(
+        design.read_text().replace("COMPONENTS 2", f"COMPONENTS {declared}")
+        .replace("+ PLACED ( 30 40 ) E", "+ UNPLACED")
+    )
+    assert [row.instance for row in instance_bboxes([lef], design)] == ["u1"]
+    assert len(list(read_def_hierarchy([lef], design, []).instances())) == 1
+    out = tmp_path / "out.csv"
+    assert instances.run_instances([lef], design, output=out) == 0
+    assert [line.split(",")[0] for line in out.read_text().splitlines()] == ["instance", "u1"]
+
+
+@pytest.mark.parametrize("fmt", ["csv", "table", "parquet"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_late_memory_failure_preserves_instance_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str, existing: bool
+) -> None:
+    lef, design = write_fixture(tmp_path)
+    out = tmp_path / f"out.{fmt}"
+    if existing:
+        out.write_bytes(b"published export\n")
+    paths = set(tmp_path.iterdir())
+    monkeypatch.setattr(instances, "peak_rss_bytes", lambda: 2 * 1024**3)
+    assert instances.run_instances([lef], design, fmt=fmt, output=out) == 1
+    assert set(tmp_path.iterdir()) == paths
+    if existing:
+        assert out.read_bytes() == b"published export\n"
+
+
+def test_truncated_components_preserve_instance_destination(tmp_path: Path) -> None:
+    from def_tools import instance_bboxes
+
+    lef, design = write_fixture(tmp_path)
+    design.write_text(design.read_text().split("END COMPONENTS")[0])
+    out = tmp_path / "out.csv"
+    out.write_bytes(b"published export\n")
+    with pytest.raises((OSError, RuntimeError), match="missing END COMPONENTS"):
+        list(instance_bboxes([lef], design))
+    assert instances.run_instances([lef], design, output=out) == 1
+    assert out.read_bytes() == b"published export\n"
+
+
+def test_instance_rename_failure_keeps_published_export(tmp_path: Path, monkeypatch) -> None:
+    lef, design = write_fixture(tmp_path)
+    out = tmp_path / "published.csv"
+    out.write_bytes(b"previous export\n")
+    paths = set(tmp_path.iterdir())
+
+    def reject_rename(staged, destination):
+        assert destination == out
+        assert staged.parent.parent == out.parent and staged != out
+        assert b"u1,INV" in staged.read_bytes()
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(Path, "replace", reject_rename)
+    assert instances.run_instances([lef], design, output=out) == 1
+    assert out.read_bytes() == b"previous export\n"
+    assert set(tmp_path.iterdir()) == paths
+
+
+@pytest.mark.skipif(os.name != "posix", reason="checks POSIX file permissions")
+def test_named_instance_exports_use_ordinary_file_permissions(tmp_path: Path) -> None:
+    lef, design = write_fixture(tmp_path)
+    control, out = tmp_path / "control", tmp_path / "out.csv"
+    control.touch()
+    assert instances.run_instances([lef], design, output=out) == 0
+    assert out.stat().st_mode & 0o777 == control.stat().st_mode & 0o777
+    out.chmod(0o640)
+    assert instances.run_instances([lef], design, output=out) == 0
+    assert out.stat().st_mode & 0o777 == 0o640
 
 
 def test_instances_variadic_and_glob_lef(tmp_path: Path) -> None:

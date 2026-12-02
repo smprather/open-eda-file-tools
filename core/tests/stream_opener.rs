@@ -1,6 +1,7 @@
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::{Compression, write::GzEncoder};
 use open_eda_file_tools_core::{Error, def, input, lef, liberty, pex};
@@ -21,6 +22,11 @@ const SPEF: &str = "\
     *D_NET clk 0.5\n\
     *END\n";
 
+static COMBINED_OPENS: AtomicUsize = AtomicUsize::new(0);
+const COMBINED_DEF: &str = "\
+    COMPONENTS 1 ; - one BUF + PLACED ( 0 0 ) N ; END COMPONENTS\n\
+    SPECIALNETS 1 ; - VDD + ROUTED M1 10 ( 0 0 ) ( 20 0 ) ; END SPECIALNETS\n";
+
 fn install_opener() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -29,6 +35,11 @@ fn install_opener() {
                 Some("virtual/first.lef.bz2") => FIRST_LEF,
                 Some("virtual/second.lef.zst") => SECOND_LEF,
                 Some("virtual/chip.def.xz") => DEF,
+                Some("virtual/combined.def") => {
+                    COMBINED_OPENS.fetch_add(1, Ordering::Relaxed);
+                    // A byte-slice reader advances only forward and implements no Seek.
+                    return Ok(Some(Box::new(COMBINED_DEF.as_bytes())));
+                }
                 Some("virtual/top.def") => {
                     "COMPONENTS 2 ; - a A + PLACED ( 0 0 ) N ; - b B + PLACED ( 4000 0 ) N ; END COMPONENTS"
                 }
@@ -40,6 +51,10 @@ fn install_opener() {
                 }
                 Some("virtual/cells.lib.zst") => "library (virtual) { cell (BUF) { area : 2; } }",
                 Some("virtual/chip.spef.xz") => SPEF,
+                Some("virtual/header-only.spef") => {
+                    let available = Cursor::new(SPEF.split_once("*END").unwrap().0.as_bytes());
+                    return Ok(Some(Box::new(GuardedPexHeader(available))));
+                }
                 Some("virtual/denied.def") => return Err(ErrorKind::PermissionDenied.into()),
                 _ => return Ok(None),
             };
@@ -48,6 +63,41 @@ fn install_opener() {
         }))
         .unwrap();
     });
+}
+
+struct GuardedPexHeader<R>(R);
+
+#[test]
+fn combined_def_extracts_instances_and_power_from_one_nonseekable_open() {
+    install_opener();
+    let library = lef::parse_cell_lef(&[PathBuf::from("virtual/first.lef.bz2")]).unwrap();
+    let (instances, grid) = def::read_def_instances_and_pdn(
+        Path::new("virtual/combined.def"),
+        &library,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(COMBINED_OPENS.load(Ordering::Relaxed), 1);
+    assert_eq!(instances[0].instance, "one");
+    assert_eq!(grid.nets[0].name, "VDD");
+    assert_eq!(grid.wires.get(0).unwrap().bbox(), [0, -5, 20, 5]);
+}
+
+impl<R: Read> Read for GuardedPexHeader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buffer)? {
+            0 if !buffer.is_empty() => Err(io::Error::other("read entered the net body")),
+            count => Ok(count),
+        }
+    }
+}
+
+#[test]
+fn pex_header_stops_before_entering_net_bodies() {
+    install_opener();
+    let path = Path::new("virtual/header-only.spef");
+    assert_eq!(pex::header(path).unwrap().design, "virtual");
+    assert!(pex::summaries(path, pex::SummaryMode::Stream).is_err());
 }
 
 #[test]

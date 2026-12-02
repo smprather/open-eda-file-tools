@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use open_eda_file_tools_core::{
@@ -43,6 +45,80 @@ SPECIALNETS 2 ;
 END SPECIALNETS
 NETS this section is deliberately malformed
 "#;
+
+static THREAD_LIMIT: Mutex<()> = Mutex::new(());
+
+#[test]
+fn combined_component_batch_boundaries_match_separate_readers() {
+    let _lock = THREAD_LIMIT.lock().unwrap();
+    let lef = fixture("MACRO BUF SIZE 2 BY 3 ; END BUF");
+    let library = lef::parse_cell_lef(&[lef.clone()]).unwrap();
+    std::fs::remove_file(lef).unwrap();
+    let options = PdnParseOptions::default();
+    for count in [0, 1, 65_535, 65_536, 65_537] {
+        let (header, suffix) = PDN.split_once("SPECIALNETS 2 ;").unwrap();
+        let mut design = format!("{header}COMPONENTS {count} ;\n");
+        for index in 0..count {
+            let placement = match index % 4 {
+                0 => "+ PLACED ( 20 40 ) N",
+                1 => "+ FIXED ( 30 60 ) FS",
+                2 => "+ COVER ( 40 80 ) W",
+                _ => "+ UNPLACED",
+            };
+            writeln!(design, "- u{index} BUF {placement} ;").unwrap();
+        }
+        writeln!(design, "END COMPONENTS\nSPECIALNETS 2 ;{suffix}").unwrap();
+        let path = fixture(&design);
+        let expected = def::scan_instance_bboxes_with_library(&path, &library)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let expected_grid = def::read_special_nets_pdn(&path, Some(&library), &options).unwrap();
+        for workers in [1, 4] {
+            threads::set_threads(Some(workers)).unwrap();
+            let (observed, grid) =
+                def::read_def_instances_and_pdn(&path, &library, &options).unwrap();
+            assert_eq!(observed, expected, "{count} components, {workers} workers");
+            assert_eq!(grid.nets, expected_grid.nets);
+            assert_eq!(grid.layer_names(), expected_grid.layer_names());
+            assert!(grid.wires.iter().eq(expected_grid.wires.iter()));
+            assert_eq!(grid.via_placements, expected_grid.via_placements);
+            assert_eq!(grid.polygons, expected_grid.polygons);
+            assert_eq!(grid.skipped, expected_grid.skipped);
+            assert_eq!(grid.unresolved_vias, expected_grid.unresolved_vias);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    threads::set_threads(None).unwrap();
+}
+
+#[test]
+fn combined_component_errors_follow_file_order() {
+    let _lock = THREAD_LIMIT.lock().unwrap();
+    let library = lef::parse_cell_lef(&[]).unwrap();
+    let mut records =
+        String::from("COMPONENTS 3005 ;\n- first MissingFirst + PLACED ( 0 0 ) N ;\n");
+    for index in 1..3004 {
+        writeln!(records, "- u{index} unplaced + UNPLACED ;").unwrap();
+    }
+    records.push_str("- late MissingLate + PLACED ( 0 0 ) N ;\n");
+    for end in ["END COMPONENTS", "END DESIGN"] {
+        let path = fixture(&format!("{records}{end}\n"));
+        let mut errors = Vec::new();
+        for workers in [1, 4] {
+            threads::set_threads(Some(workers)).unwrap();
+            errors.push(
+                def::read_def_instances_and_pdn(&path, &library, &Default::default())
+                    .unwrap_err()
+                    .to_string(),
+            );
+        }
+        assert_eq!(errors[0], errors[1]);
+        assert!(errors[0].contains("MissingFirst"), "{}", errors[0]);
+        std::fs::remove_file(path).unwrap();
+    }
+    threads::set_threads(None).unwrap();
+}
 
 #[test]
 fn extracts_compact_geometry_metadata_filters_and_via_arrays() {
@@ -223,6 +299,7 @@ fn turn_via_keeps_the_route_on_its_only_layer() {
 
 #[test]
 fn parallel_chunks_keep_geometry_and_layer_ids_in_source_order() {
+    let _lock = THREAD_LIMIT.lock().unwrap();
     let count = 55_000;
     let mut text = "SPECIALNETS 2 ;\n- VDD ( * VDD ) + USE POWER\n".to_owned();
     for index in 0..count {

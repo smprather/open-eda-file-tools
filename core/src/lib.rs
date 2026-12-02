@@ -17,6 +17,8 @@ pub mod lef;
 pub mod liberty;
 mod orient;
 pub mod pex;
+#[doc(hidden)]
+pub mod publication;
 pub mod sdc;
 pub mod threads;
 

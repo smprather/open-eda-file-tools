@@ -33,9 +33,9 @@ Usage: liberty-tools format [OPTIONS] FILE
 
 Both entry points stream the input into temporary files, reindent by line,
 and verify the two token streams incrementally before writing any output.
-The formatter detects gzip by its signature and decompresses the input for
-verification. An output path receives plain UTF-8 text even if it ends in
-`.gz`.
+The formatter detects gzip by its signature and compares tokens with the
+decompressed input. It preserves literal line endings inside quoted values.
+An output path receives plain UTF-8 text even if it ends in `.gz`.
 
 ---
 
@@ -52,8 +52,12 @@ Usage: liberty-view [OPTIONS] [LIBERTY_FILE]
 | `--open-browser / --no-open-browser` | `--open-browser` | Open a browser tab when ready. |
 | `--exit-on-close / --no-exit-on-close` | `--exit-on-close` | Exit shortly after the browser tab closes. |
 
-The viewer opens one index per process and parses cells on demand. Its HTTP
-endpoints include the following.
+The viewer opens one index per process and reuses the most recently parsed
+cell across tree and table requests. Use **Load more cells** to continue past
+the first page of a filtered or unfiltered list. Plots show native Liberty
+values with the declared unit multiplier in the axis label.
+
+Its HTTP endpoints include the following.
 
 - `GET /api/ready` warms the index and returns an empty HTTP 204 response.
 - `GET /api/meta` returns library metadata, templates, and driver waveforms.
@@ -62,7 +66,8 @@ endpoints include the following.
 - `GET /api/cells/{cell}/source` returns cell source up to one million characters,
   with the original character count.
 - `GET /api/table?cell=...&pin=...&group=...&arc_index=...&table=...` returns full table
-  values. Include `container=bus:<name>` or `container=bundle:<name>` for members.
+  values. Nonfinite samples are represented as JSON `null` and plotted as gaps.
+  Include `container=bus:<name>` or `container=bundle:<name>` for members.
 
 
 ---
@@ -101,6 +106,7 @@ def-tools instances \
 - `--lef` accepts multiple files or glob patterns after a single `--lef` flag or repeated `--lef` flags.
 - `--block-def MACRO=PATH` expands a placed macro using a child DEF. Repeat to link nested blocks. The dump includes block rows and descendant paths with top-level coordinates. See the [hierarchical DEF example](def.md#hierarchical-def-instances).
 - Coordinates (`llx, lly, urx, ury`) are in **microns** (`DBU / UNITS DISTANCE MICRONS`).
+- `COMPONENTS` counts are advisory. Named outputs replace the destination after parsing, writing, and the memory check succeed.
 - Default columns are `instance,base_cell,llx,lly,urx,ury`, plus `is_seq` when `--lib` is given and `is_clock` when `--clock-cells`, `--clock-data` or `--twf` is given.
 - `--columns` selects and renames columns (`instance=inst_name,base_cell=cell,status,orient,is_seq,is_clock,llx=llx_um`). Requesting `is_seq` without `--lib` or `is_clock` without a clock input is an error.
 - `--clock-cells`, `--clock-data` and `--twf` are alternatives. `--clock-data [BACKEND:]PATH` reads a clock/data source through a backend: `otd` (built in, [otd.md](otd.md); inferred from `.otd`/`.otd.gz`), `names` (an instance list), or a plug-in. Net/pin sources need `--lib`. `--twf PATH` is shorthand for `--clock-data twf:PATH`; vendor TWF is **not** read by this project and needs a plug-in `twf` backend.
@@ -116,6 +122,7 @@ def-tools clock-data --source [BACKEND:]PATH [--report objects|windows|instances
 
 - `objects` (default): CSV `kind,instance,name,role` for every net, pin and instance the source describes.
 - `windows`: every OTD timing window as CSV (`kind,instance,name,role,object_attrs,clock,edge,window_role,rise_early,rise_late,fall_early,fall_late,rise_slew_min,rise_slew_max,fall_slew_min,fall_slew_max,rise_res,rise_slack,fall_res,fall_slack,window_attrs`). The optional net driver pair appears in `object_attrs`.
+  The report reads OTD once. A named output is published after validation, and it must refer to a different file from the source.
 - `instances`: the resolved clock-tree instance names, one per line (needs `--def`; net/pin sources need `--lib`). Same format as `sdc-tools clock-cells`, so the two can be diffed.
 
 ### `def-tools net-shapes`, `cache create`, `clock-instances`, `configure-io`
@@ -131,6 +138,7 @@ def-tools configure-io --target /scratch/$USER -o def-tools-io-config.toml
 - `clock-instances` is the older report: it follows nets from the SDC clock roots through cells whose **macro name** contains `--clock-cell-pattern` (default `clk`). It needs `tclsh` (roots come from `sdc_tools`). For `is_clock`, prefer `sdc-tools clock-cells` or `--clock-data`, which use connectivity and Liberty, not names.
 - `net-shapes` writes one CSV row per routed shape of `--net` on `--layer`:
   `net,section,route_status,shape_type,layer,width,x1,y1,x2,y2,llx,lly,urx,ury`.
+  Net names are case-sensitive in both direct and cache-backed queries.
   Coordinates are DEF database units (integer DBU). Wire segments carry their
   center-line endpoints in `x1,y1,x2,y2` and a bbox that includes width and
   wire-extension padding; `shape_type` is the special-wire `+ SHAPE` value
@@ -178,4 +186,5 @@ pex-tools histogram --spef design.spef [--bins 20] [--mode auto|stream] [--threa
 pex-tools nets --spef design.spef [--top 20] [--mode auto|stream] [--threads N] [--output PATH]
 ```
 
-- `--mode auto` parses `*D_NET`/`*R_NET` blocks in parallel with Rayon; `--mode stream` buffers one net block at a time for a low-memory pass.
+- `--mode auto` parses `*D_NET` and `*R_NET` blocks in parallel with Rayon. `--mode stream` buffers one net block at a time. The summary reads the header and totals in one pass in either mode.
+- SPEF `min:typ:max` triplets contribute their typical value. Malformed or missing required RC values report the net and record.

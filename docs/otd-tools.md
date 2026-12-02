@@ -72,7 +72,11 @@ otd.object_attributes             # {"clk_leaf_3": {"load": "0.002"}}
 
 `def-tools clock-data --source design.otd.gz --report windows` streams every
 window as CSV, including the resistance and slack ranges. The
-`object_attrs` column carries the driver pair when supplied.
+`object_attrs` column carries the driver pair when supplied. The report parses
+the input once and retains object names for duplicate validation. Named output
+is published after the entire report is validated and written. The exporter
+rejects an output that refers to the source itself, including a symlink or hard
+link to it. Stdout streams the rows as they are written.
 
 ## Reader benchmark
 

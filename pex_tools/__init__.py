@@ -41,7 +41,7 @@ def parse(
         path: Path to ``.spef``, ``.spef.gz``, ``.dspf``, or ``.dspf.gz``.
         keep_entries: When ``True`` (default), populates ``conns``, ``caps``,
             and ``res`` on each :class:`PexNet`. When ``False``, retains only
-            per-net capacitance/resistance totals.
+            per-net metadata and capacitance totals.
         mode: ``"auto"`` (parallel Rayon over net blocks) or ``"stream"``
             (low-memory single-block buffering; requires ``keep_entries=False``).
     """
@@ -67,7 +67,7 @@ def histogram(
 
 
 def header(path: _StrPath) -> PexHeader:
-    """Parse only the SPEF/DSPF header and ``*PORTS`` without scanning nets."""
+    """Read the SPEF/DSPF header and ``*PORTS`` up to the first net header."""
     return pex_header(path)
 
 __all__ = [

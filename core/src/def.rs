@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
-use std::fs::{File, OpenOptions, create_dir_all};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ pub use crate::Orient;
 use crate::connectivity::{Adjacency, Conn, Connectivity, ConnectivityBuilder, NetConns, PORT};
 use crate::lef::{Lexer, Token, open_input};
 
+mod cache;
 mod pdn;
 pub use pdn::{
     LayerId, NetUse, PdnDesign, PdnDiagonal, PdnParseOptions, PdnViaPlacement, PdnWireShape,
@@ -311,7 +312,11 @@ fn role_map(macros: &[MacroPinRole]) -> HashMap<&str, &MacroPinRole> {
 }
 
 pub(crate) fn has_pin(pins: &[String], pin: &str) -> bool {
-    pins.iter().any(|candidate| candidate == pin)
+    pins.iter().any(|candidate| {
+        candidate == pin
+            || ((candidate.contains('\\') || pin.contains('\\'))
+                && unescaped(candidate) == unescaped(pin))
+    })
 }
 
 /// Roles by macro id (`None` for a macro without a Liberty cell), built once
@@ -650,6 +655,19 @@ fn collect_root_nets(
             ("port", root)
         }
     });
+    if has_clock_wildcard(name) {
+        if kind == "cell" {
+            let pattern = ClockPattern::new(name);
+            for id in 0..c.component_count {
+                if pattern.matches(c.instances.get(id)) {
+                    seed_cell_outputs(c, adjacency, roles, id, seeds);
+                }
+            }
+        } else {
+            expand_clock_root_pattern(c, kind, name, seeds);
+        }
+        return;
+    }
     if kind == "port" {
         let initial_len = seeds.len();
         let port_name = unescaped(name);
@@ -683,22 +701,142 @@ fn collect_root_nets(
             }
         }
     } else if kind == "cell" {
-        let Some(id) = component_id(name) else {
-            return;
-        };
-        let Some(role) = roles[c.instance_macro[id as usize] as usize] else {
-            return;
-        };
-        for (net, pin) in adjacency.of(id) {
-            if has_pin(&role.outputs, c.pins.get(pin)) {
-                seeds.push(net);
-            }
+        if let Some(id) = component_id(name) {
+            seed_cell_outputs(c, adjacency, roles, id, seeds);
         }
     }
 }
 
+fn seed_cell_outputs(
+    c: &Connectivity,
+    adjacency: &Adjacency,
+    roles: &[Option<&MacroPinRole>],
+    id: u32,
+    seeds: &mut Vec<u32>,
+) {
+    if let Some(role) = roles[c.instance_macro[id as usize] as usize] {
+        seeds.extend(
+            adjacency
+                .of(id)
+                .filter_map(|(net, pin)| has_pin(&role.outputs, c.pins.get(pin)).then_some(net)),
+        );
+    }
+}
+
 pub(crate) fn split_root_pin(path: &str) -> Option<(&str, &str)> {
-    path.rsplit_once('/').or_else(|| path.rsplit_once('.'))
+    let (mut slash, mut dot) = (None, None);
+    let mut escaped = false;
+    for (offset, ch) in path.char_indices() {
+        if escaped {
+            escaped = false;
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '/' => slash = Some(offset),
+                '.' => dot = Some(offset),
+                _ => {}
+            }
+        }
+    }
+    let index = slash.or(dot)?;
+    Some((&path[..index], &path[index + 1..]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockPatternToken {
+    Literal(char),
+    Any,
+    Star,
+}
+
+fn clock_pattern_tokens(name: &str) -> impl Iterator<Item = ClockPatternToken> + '_ {
+    let mut chars = name.chars();
+    std::iter::from_fn(move || {
+        Some(match chars.next()? {
+            '\\' => ClockPatternToken::Literal(chars.next().unwrap_or('\\')),
+            '?' => ClockPatternToken::Any,
+            '*' => ClockPatternToken::Star,
+            ch => ClockPatternToken::Literal(ch),
+        })
+    })
+}
+
+fn has_clock_wildcard(name: &str) -> bool {
+    clock_pattern_tokens(name)
+        .any(|token| matches!(token, ClockPatternToken::Any | ClockPatternToken::Star))
+}
+
+struct ClockPattern(Vec<ClockPatternToken>);
+
+impl ClockPattern {
+    fn new(name: &str) -> Self {
+        Self(clock_pattern_tokens(name).collect())
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        use ClockPatternToken::{Any, Literal, Star};
+        let name = unescaped(name);
+        let mut tail = name.as_ref();
+        let mut pattern = self.0.as_slice();
+        let mut star = None;
+        while let Some(ch) = tail.chars().next() {
+            match pattern.split_first() {
+                Some((token, rest)) if *token == Any || *token == Literal(ch) => {
+                    pattern = rest;
+                    tail = &tail[ch.len_utf8()..];
+                }
+                Some((Star, rest)) => {
+                    pattern = rest;
+                    star = Some((rest, tail));
+                }
+                _ => {
+                    let Some((rest, previous_tail)) = star else {
+                        return false;
+                    };
+                    let Some(next) = previous_tail.chars().next() else {
+                        return false;
+                    };
+                    tail = &previous_tail[next.len_utf8()..];
+                    star = Some((rest, tail));
+                    pattern = rest;
+                }
+            }
+        }
+        pattern.iter().all(|token| *token == Star)
+    }
+}
+
+fn expand_clock_root_pattern(c: &Connectivity, kind: &str, name: &str, seeds: &mut Vec<u32>) {
+    let net_ids = 0..c.nets.len() as u32;
+    match kind {
+        "net" => {
+            let pattern = ClockPattern::new(name);
+            seeds.extend(net_ids.filter(|&net| pattern.matches(c.nets.get(net))));
+        }
+        "port" => {
+            let pattern = ClockPattern::new(name);
+            seeds.extend(net_ids.filter(|&net| {
+                c.conns(net)
+                    .any(|(instance, pin)| instance == PORT && pattern.matches(c.pins.get(pin)))
+            }));
+        }
+        "pin" => {
+            let (instance, pin) = split_root_pin(name).map_or((None, name), |(instance, pin)| {
+                (Some(ClockPattern::new(instance)), pin)
+            });
+            let pin = ClockPattern::new(pin);
+            seeds.extend(net_ids.filter(|&net| {
+                c.conns(net).any(|(id, pin_id)| {
+                    id != PORT
+                        && instance
+                            .as_ref()
+                            .is_none_or(|pattern| pattern.matches(c.instances.get(id)))
+                        && pin.matches(c.pins.get(pin_id))
+                })
+            }));
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn instance_table_widths(
@@ -1150,8 +1288,13 @@ pub fn write_net_shapes_csv_impl(
 /// The skip counts as a Python dict, built with the GIL held.
 #[doc(hidden)]
 pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), String> {
-    create_dir_all(cache_dir).map_err(|e| format!("{}: {e}", cache_dir.display()))?;
-    write_manifest(cache_dir)?;
+    cache::publish(cache_dir, |generation| {
+        build_def_cache(def_path, generation)
+    })
+}
+
+fn build_def_cache(def_path: &Path, cache_dir: &Path) -> Result<(), String> {
+    let mut lexer = Lexer::new(open_input(def_path).map_err(|e| e.to_string())?);
 
     let components_path = cache_dir.join("components.bin");
     let net_data_path = cache_dir.join("nets.dat");
@@ -1178,7 +1321,6 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
     write_header(&mut net_index, NET_INDEX_MAGIC, 0)?;
     write_header(&mut connectivity, CONNECTIVITY_MAGIC, 0)?;
 
-    let mut lexer = Lexer::new(open_input(def_path).map_err(|e| e.to_string())?);
     let mut component_count = 0u64;
     let mut components_seen = false;
     let mut net_count = 0u64;
@@ -1186,6 +1328,7 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
     let mut data_offset = CACHE_HEADER_LEN;
     let mut net_map: HashMap<String, Vec<u64>> = HashMap::new();
     let mut width_rules = WidthRules::new();
+    let mut design_open = false;
 
     let mut writer = NetCacheWriter {
         data: &mut net_data,
@@ -1197,12 +1340,8 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
         connectivity_count: &mut connectivity_count,
     };
     while let Some(token) = lexer.next_token().map_err(|e| e.to_string())? {
-        if token.text == "-" {
-            // A record of a section the cache does not store.
-            lexer.skip_until_semicolon().map_err(|e| e.to_string())?;
-        } else if token.text.eq_ignore_ascii_case("COMPONENTS") {
-            let _count = lexer.next_token().map_err(|e| e.to_string())?;
-            expect_semicolon(&mut lexer).map_err(|e| e.to_string())?;
+        if token.is_keyword("COMPONENTS") {
+            read_component_count(&mut lexer).map_err(|e| e.to_string())?;
             if components_seen && *writer.net_count > 0 {
                 return Err(second_components_error(token.offset));
             }
@@ -1210,17 +1349,31 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
             stream_components_to_cache(&mut lexer, &mut components, &mut component_count)?;
         } else if token.is_keyword("NONDEFAULTRULES") {
             read_width_rules(&mut lexer, &mut width_rules).map_err(|err| err.to_string())?;
-        } else if token.is_keyword("PROPERTYDEFINITIONS") || token.is_keyword("BEGINEXT") {
+        } else if token.is_keyword("NETS") || token.is_keyword("SPECIALNETS") {
+            let section = if token.is_keyword("NETS") {
+                "NETS"
+            } else {
+                "SPECIALNETS"
+            };
+            let _count = lexer.next_token().map_err(|e| e.to_string())?;
+            expect_semicolon(&mut lexer).map_err(|e| e.to_string())?;
+            stream_nets_to_cache(&mut lexer, section, &mut writer)?;
+        } else if token.is_keyword("END") {
+            if lexer
+                .next_token()
+                .map_err(|e| e.to_string())?
+                .is_some_and(|name| name.is_keyword("DESIGN"))
+            {
+                design_open = false;
+                break;
+            }
+        } else {
+            design_open |= token.is_keyword("DESIGN");
             skip_unrequested_def_data(&mut lexer, &token).map_err(|err| err.to_string())?;
-        } else if token.text.eq_ignore_ascii_case("NETS") {
-            let _count = lexer.next_token().map_err(|e| e.to_string())?;
-            expect_semicolon(&mut lexer).map_err(|e| e.to_string())?;
-            stream_nets_to_cache(&mut lexer, "NETS", &mut writer)?;
-        } else if token.text.eq_ignore_ascii_case("SPECIALNETS") {
-            let _count = lexer.next_token().map_err(|e| e.to_string())?;
-            expect_semicolon(&mut lexer).map_err(|e| e.to_string())?;
-            stream_nets_to_cache(&mut lexer, "SPECIALNETS", &mut writer)?;
         }
+    }
+    if design_open {
+        return Err(format!("{}: missing END DESIGN", def_path.display()));
     }
 
     components.flush().map_err(|e| e.to_string())?;
@@ -1234,7 +1387,7 @@ pub fn write_def_cache_impl(def_path: &Path, cache_dir: &Path) -> Result<(), Str
     patch_header_count(&connectivity_path, connectivity_count)?;
     write_net_map_bin_from_map(cache_dir, &net_map)?;
     write_cached_width_rules(cache_dir, &width_rules)?;
-    Ok(())
+    write_manifest(cache_dir)
 }
 
 #[doc(hidden)]
@@ -1244,9 +1397,12 @@ pub fn write_net_shapes_csv_from_cache_impl(
     layer: &str,
     output: Option<&Path>,
 ) -> Result<SkippedRoutes, String> {
-    read_manifest(cache_dir)?;
-    let records = load_net_records_for_net(cache_dir, net)?;
-    let width_rules = load_cached_width_rules(cache_dir)?;
+    let (records, width_rules) = cache::read(cache_dir, |generation| {
+        Ok((
+            load_net_records_for_net(generation, net)?,
+            load_cached_width_rules(generation)?,
+        ))
+    })?;
     match output {
         Some(path) => {
             let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1309,8 +1465,7 @@ pub fn write_clock_instances_csv_from_cache_impl(
     clock_cell_patterns: &[String],
     output: Option<&Path>,
 ) -> Result<(), String> {
-    read_manifest(cache_dir)?;
-    let c = load_connectivity(cache_dir)?;
+    let c = cache::read(cache_dir, load_connectivity)?;
     let patterns: Vec<String> = if clock_cell_patterns.is_empty() {
         vec!["clk".to_string()]
     } else {
@@ -1439,7 +1594,7 @@ pub fn parse_components<'a>(
     batch: &'a [RawRecord],
     macros: &MacroMap,
 ) -> Result<Vec<Component<'a>>, String> {
-    parse_components_impl(batch, macros, None, 1)
+    parse_components_impl(batch, macros, None, 1, std::convert::identity)
 }
 
 /// [`parse_components`] with `fallback` standing in for macros missing from
@@ -1449,7 +1604,7 @@ fn parse_components_with_fallback<'a>(
     macros: &MacroMap,
     fallback: Option<&MacroDef>,
 ) -> Result<Vec<Component<'a>>, String> {
-    parse_components_impl(batch, macros, fallback, 1)
+    parse_components_impl(batch, macros, fallback, 1, std::convert::identity)
 }
 
 /// [`parse_components`] with placements multiplied by `scale`.
@@ -1458,29 +1613,30 @@ fn parse_components_scaled<'a>(
     macros: &MacroMap,
     scale: i64,
 ) -> Result<Vec<Component<'a>>, String> {
-    parse_components_impl(batch, macros, None, scale)
+    parse_components_impl(batch, macros, None, scale, std::convert::identity)
 }
 
-fn parse_components_impl<'a>(
+fn parse_components_impl<'a, T: Send>(
     batch: &'a [RawRecord],
     macros: &MacroMap,
     fallback: Option<&MacroDef>,
     scale: i64,
-) -> Result<Vec<Component<'a>>, String> {
-    let chunks: Vec<Result<Vec<Component<'a>>, String>> = crate::threads::install(|| {
-        batch
-            .par_chunks(CHUNK)
-            .map(|chunk| {
-                let mut rows = Vec::with_capacity(chunk.len());
-                for record in chunk {
-                    if let Some(row) = parse_component_record(record, macros, fallback, scale)? {
-                        rows.push(row);
-                    }
-                }
-                Ok(rows)
-            })
-            .collect()
-    });
+    convert: impl Fn(Component<'a>) -> T + Sync,
+) -> Result<Vec<T>, String> {
+    let parse_chunk = |chunk: &'a [RawRecord]| {
+        let mut rows = Vec::with_capacity(chunk.len());
+        for record in chunk {
+            if let Some(row) = parse_component_record(record, macros, fallback, scale)? {
+                rows.push(convert(row));
+            }
+        }
+        Ok(rows)
+    };
+    if crate::threads::budget() == 1 {
+        return parse_chunk(batch);
+    }
+    let chunks: Vec<Result<Vec<T>, String>> =
+        crate::threads::install(|| batch.par_chunks(CHUNK).map(parse_chunk).collect());
     let mut rows = Vec::with_capacity(batch.len());
     for chunk in chunks {
         rows.extend(chunk?);
@@ -1510,12 +1666,7 @@ pub(crate) fn process_record_batch(
     batch: &[RawRecord],
     macros: &MacroMap,
 ) -> Result<Vec<InstanceBBox>, String> {
-    crate::threads::install(|| {
-        Ok(parse_components(batch, macros)?
-            .into_iter()
-            .map(Component::to_bbox)
-            .collect())
-    })
+    parse_components_impl(batch, macros, None, 1, Component::to_bbox)
 }
 
 pub(crate) fn process_net_record_batch(
@@ -1664,7 +1815,7 @@ fn parse_net_shapes_record(
     let net = tokens
         .next()
         .ok_or_else(|| format!("expected net name near DEF byte {}", record.offset))?;
-    if !eq_token(net, target_net) {
+    if net != target_net {
         return Ok((Vec::new(), SkippedRoutes::default()));
     }
     let net_str = token_to_str(net, record.offset, "net name")?;
@@ -1675,14 +1826,16 @@ fn parse_net_shapes_record(
     let mut shapes = Vec::new();
     let mut skipped = SkippedRoutes::default();
     let mut path = RoutePath::default();
-    let mut net_rule = None;
+    let net_rule = (!width_rules.is_empty())
+        .then(|| net_width_rule(tokens.clone()))
+        .flatten();
     // A status with no layer (DEF 5.8 `+ FIXED + RECT ...`) is the status of
     // the next `+ RECT`/`+ POLYGON`/`+ VIA` only, as in the reference parser.
     let mut patch_status: Option<&'static str> = None;
 
-    while let Some(token) = tokens.next() {
-        if token == b"+" {
-            let Some(keyword) = tokens.next() else {
+    while let Some((_, token, quoted)) = tokens.next_with_start() {
+        if !quoted && token == b"+" {
+            let Some((_, keyword, false)) = tokens.next_with_start() else {
                 break;
             };
             match keyword {
@@ -1701,7 +1854,7 @@ fn parse_net_shapes_record(
                         path.start(
                             status,
                             layer,
-                            tokens.next_i64_or_rewind(),
+                            tokens.next_route_width(offset)?,
                             rule_width(width_rules, net_rule, layer),
                         );
                     } else {
@@ -1718,9 +1871,9 @@ fn parse_net_shapes_record(
                 b"STYLE" | b"MASK" => {
                     let _value = tokens.next();
                 }
-                b"NONDEFAULTRULE" => {
+                b"PROPERTY" | b"NONDEFAULTRULE" => {
                     path.end();
-                    net_rule = tokens.next();
+                    tokens.skip_clause_body();
                 }
                 b"RECT" => {
                     path.end();
@@ -1758,13 +1911,17 @@ fn parse_net_shapes_record(
                 }
                 b"SUBNET" => {
                     path.end();
+                    let _name = tokens.next();
                     if skip_subnet(&mut tokens) {
                         skipped.subnet += 1;
                     }
                 }
                 // Every other net-level keyword ends the current path, so
                 // its parenthesized values are never read as route points.
-                _ => path.end(),
+                _ => {
+                    path.end();
+                    tokens.skip_clause_body();
+                }
             }
             continue;
         }
@@ -1773,24 +1930,24 @@ fn parse_net_shapes_record(
         // ended one) nothing is route geometry: the values of `+ VPIN` or
         // `+ PROPERTY kind RECT` are skipped.
         let Some(status) = path.status else {
-            if token == b"(" {
+            if !quoted && token == b"(" {
                 tokens.skip_until_close();
             }
             continue;
         };
 
-        if token == b"NEW" {
+        if !quoted && token == b"NEW" {
             let layer = tokens.next();
             path.start(
                 status,
                 layer,
-                tokens.next_i64_or_rewind(),
+                tokens.next_route_width(offset)?,
                 rule_width(width_rules, net_rule, layer),
             );
             continue;
         }
 
-        match token {
+        match if quoted { b"" } else { token } {
             b"VIRTUAL" => {
                 tokens.expect(b"(", offset, "virtual point")?;
                 path.previous = Some(read_route_point(&mut tokens, path.previous, offset)?);
@@ -1895,6 +2052,30 @@ fn parse_net_shapes_record(
     Ok((shapes, skipped))
 }
 
+fn net_width_rule(mut tokens: ByteTokens<'_>) -> Option<&[u8]> {
+    let mut rule = None;
+    let mut depth = 0usize;
+    while let Some((_, token, quoted)) = tokens.next_with_start() {
+        if quoted {
+            continue;
+        }
+        match token {
+            b"(" => depth += 1,
+            b")" => depth = depth.saturating_sub(1),
+            b"+" if depth == 0 => {
+                if let Some((_, keyword, false)) = tokens.next_with_start() {
+                    if eq_token(keyword, b"NONDEFAULTRULE") {
+                        rule = tokens.next();
+                    }
+                    tokens.skip_clause_body();
+                }
+            }
+            _ => {}
+        }
+    }
+    rule
+}
+
 fn rule_width(widths: &WidthRules, rule: Option<&[u8]>, layer: Option<&[u8]>) -> Option<i64> {
     let rule = std::str::from_utf8(rule?).ok()?;
     let layer = std::str::from_utf8(layer?).ok()?;
@@ -1944,20 +2125,10 @@ impl<'a> RoutePath<'a> {
 /// Skip a `+ SUBNET` body up to the next net-level `+`. True when it carries
 /// wiring: a status keyword outside its parenthesized pin list.
 fn skip_subnet(tokens: &mut ByteTokens<'_>) -> bool {
-    let mut depth = 0usize;
     let mut wired = false;
-    while let Some(token) = tokens.peek() {
-        if token == b";" || (token == b"+" && depth == 0) {
-            break;
-        }
-        tokens.next();
-        match token {
-            b"(" => depth += 1,
-            b")" => depth = depth.saturating_sub(1),
-            b"ROUTED" | b"FIXED" | b"COVER" | b"NOSHIELD" if depth == 0 => wired = true,
-            _ => {}
-        }
-    }
+    tokens.scan_clause_body(|token| {
+        wired |= matches!(token, b"ROUTED" | b"FIXED" | b"COVER" | b"NOSHIELD");
+    });
     wired
 }
 
@@ -2440,25 +2611,41 @@ fn skip_unrequested_def_data<R: Read>(lexer: &mut Lexer<R>, token: &Token) -> io
             "missing DEF ENDEXT",
         ));
     }
-    if [
-        "-",
-        "VERSION",
-        "DESIGN",
-        "DIVIDERCHAR",
-        "BUSBITCHARS",
-        "TECHNOLOGY",
-        "ARRAY",
-        "FLOORPLAN",
-        "UNITS",
-        "DIEAREA",
-        "ROW",
-        "TRACKS",
-        "GCELLGRID",
-        "HISTORY",
+    if let Some(section) = [
+        "COMPONENTS",
+        "NETS",
+        "SPECIALNETS",
+        "VIAS",
+        "NONDEFAULTRULES",
+        "PINS",
+        "REGIONS",
+        "GROUPS",
+        "BLOCKAGES",
+        "SLOTS",
+        "FILLS",
+        "SCANCHAINS",
+        "IOTIMINGS",
+        "FPC",
+        "TIMINGDISABLES",
+        "PARTITIONS",
+        "PINPROPERTIES",
+        "STYLES",
+        "ASSERTIONS",
+        "CONSTRAINTS",
     ]
-    .iter()
-    .any(|keyword| token.is_keyword(keyword))
+    .into_iter()
+    .find(|section| token.is_keyword(section))
     {
+        lexer.skip_until_semicolon()?;
+        while pdn::next_record(lexer, section)?.is_some() {
+            lexer.skip_until_semicolon()?;
+        }
+        return Ok(());
+    }
+    // Every other top-level statement ends in `;`. Its arguments can be
+    // names that also spell a section keyword, such as COMPONENTMASKSHIFT
+    // COMPONENTS, so do not revisit them as top-level declarations.
+    if !token.is_keyword(";") {
         lexer.skip_until_semicolon()?;
     }
     Ok(())
@@ -2596,20 +2783,13 @@ pub(crate) fn stream_components_to_cache<R: Read, W: Write>(
     count: &mut u64,
 ) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(256);
-    while let Some(token) = lexer.next_token().map_err(|e| e.to_string())? {
-        if token.text.eq_ignore_ascii_case("END") {
-            let _section = lexer.next_token().map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-        if token.text != "-" {
-            continue;
-        }
+    while let Some(offset) = pdn::next_record(lexer, "COMPONENTS").map_err(|e| e.to_string())? {
         bytes.clear();
         bytes.push(b'-');
         lexer
             .read_until_semicolon(&mut bytes)
             .map_err(|e| e.to_string())?;
-        let (instance, macro_name) = parse_component_identity(&bytes, token.offset)?;
+        let (instance, macro_name) = parse_component_identity(&bytes, offset)?;
         write_string(out, &instance)?;
         write_string(out, &macro_name)?;
         *count += 1;
@@ -2669,14 +2849,7 @@ pub(crate) fn stream_nets_to_cache<R: Read, W1: Write, W2: Write, W3: Write>(
 ) -> Result<(), String> {
     let mut batch: Vec<NetRecord> = Vec::new();
     let mut batch_bytes = 0usize;
-    while let Some(token) = lexer.next_token().map_err(|e| e.to_string())? {
-        if token.text.eq_ignore_ascii_case("END") {
-            let _section = lexer.next_token().map_err(|e| e.to_string())?;
-            break;
-        }
-        if token.text != "-" {
-            continue;
-        }
+    while let Some(offset) = pdn::next_record(lexer, section).map_err(|e| e.to_string())? {
         let mut bytes = Vec::with_capacity(1024);
         bytes.push(b'-');
         lexer
@@ -2685,7 +2858,7 @@ pub(crate) fn stream_nets_to_cache<R: Read, W1: Write, W2: Write, W3: Write>(
         batch_bytes += bytes.len();
         batch.push(NetRecord {
             bytes,
-            offset: token.offset,
+            offset,
             section,
         });
         if batch.len() >= BATCH_SIZE || batch_bytes >= BATCH_BYTES {
@@ -2697,12 +2870,16 @@ pub(crate) fn stream_nets_to_cache<R: Read, W1: Write, W2: Write, W3: Write>(
 }
 
 pub(crate) fn seed_clock_nets(c: &Connectivity, root_type: &str, root_name: &str) -> Vec<u32> {
+    let mut seeds = Vec::new();
+    if has_clock_wildcard(root_name) {
+        expand_clock_root_pattern(c, root_type, root_name, &mut seeds);
+        return seeds;
+    }
     let pin_root = if root_type == "pin" {
         split_pin_name(root_name)
     } else {
         None
     };
-    let mut seeds = Vec::new();
     for net in 0..c.nets.len() as u32 {
         if c.nets.get(net) == root_name {
             seeds.push(net);
@@ -2804,14 +2981,6 @@ pub(crate) fn write_manifest(cache_dir: &Path) -> Result<(), String> {
     let mut out = BufWriter::new(file);
     write_header(&mut out, MANIFEST_MAGIC, 0)?;
     out.flush().map_err(|e| e.to_string())
-}
-
-pub(crate) fn read_manifest(cache_dir: &Path) -> Result<(), String> {
-    let file = File::open(cache_dir.join("manifest.bin"))
-        .map_err(|e| format!("{}: {e}", cache_dir.join("manifest.bin").display()))?;
-    let mut input = BufReader::new(file);
-    read_header(&mut input, MANIFEST_MAGIC)?;
-    Ok(())
 }
 
 pub(crate) fn write_net_map_bin_from_map(
@@ -2928,7 +3097,7 @@ pub(crate) fn load_net_record_indices(cache_dir: &Path, net: &str) -> Result<Vec
     for _ in 0..count {
         let name = read_string(&mut input)?;
         let record_count = read_u64(&mut input)?;
-        if name.eq_ignore_ascii_case(net) {
+        if name == net {
             let mut indices = Vec::with_capacity(record_count as usize);
             for _ in 0..record_count {
                 indices.push(read_u64(&mut input)?);
@@ -3232,29 +3401,54 @@ pub(crate) fn to_dbu(
 
 /// Reads the DEF header up to and including the `COMPONENTS` keyword. Returns
 /// the `UNITS DISTANCE MICRONS` value (if any) and whether `COMPONENTS` was
-/// found; the lexer is left just after that keyword. A `-` record of an
-/// earlier section (VIAS, NONDEFAULTRULES, ...) is skipped whole, and every
-/// other token is stepped over one at a time, so a section end such as
-/// `END VIAS` (which has no `;`) never swallows the statement after it.
+/// found; the lexer is left just after that keyword.
 fn read_def_header(
     lexer: &mut Lexer<Box<dyn Read + Send>>,
     mut die_bounds: Option<&mut Option<[i64; 4]>>,
 ) -> io::Result<(Option<i64>, bool)> {
     let mut dbu_per_micron = None;
     while let Some(token) = lexer.next_token()? {
-        if token.text == "-" {
-            lexer.skip_until_semicolon()?;
-        } else if token.text.eq_ignore_ascii_case("UNITS") {
+        if token.is_keyword("UNITS") {
             parse_def_units(lexer, &mut dbu_per_micron)?;
         } else if let Some(bounds) = die_bounds.as_deref_mut()
-            && token.text.eq_ignore_ascii_case("DIEAREA")
+            && token.is_keyword("DIEAREA")
         {
             *bounds = Some(floorplan::read_die_area(lexer)?.bbox);
-        } else if token.text.eq_ignore_ascii_case("COMPONENTS") {
+        } else if token.is_keyword("COMPONENTS") {
             return Ok((dbu_per_micron, true));
+        } else if token.is_keyword("END") {
+            if lexer
+                .next_token()?
+                .is_some_and(|name| name.is_keyword("DESIGN"))
+            {
+                break;
+            }
+        } else {
+            skip_unrequested_def_data(lexer, &token)?;
         }
     }
     Ok((dbu_per_micron, false))
+}
+
+fn read_component_count<R: Read>(lexer: &mut Lexer<R>) -> io::Result<usize> {
+    let count = lexer
+        .next_token()?
+        .and_then(|token| token.text.parse().ok());
+    let count = count.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid DEF COMPONENTS count")
+    })?;
+    expect_semicolon(lexer)?;
+    Ok(count)
+}
+
+#[doc(hidden)]
+pub fn instance_export_header(def: &Path) -> io::Result<(Option<i64>, Option<usize>)> {
+    let mut lexer = Lexer::new(open_input(def)?);
+    let (dbu, has_components) = read_def_header(&mut lexer, None)?;
+    let count = has_components
+        .then(|| read_component_count(&mut lexer))
+        .transpose()?;
+    Ok((dbu, count))
 }
 
 #[doc(hidden)]
@@ -3262,47 +3456,26 @@ pub struct DefScanner {
     lexer: Lexer<Box<dyn Read + Send>>,
     pub dbu_per_micron: i64,
     done: bool,
-    closed_components: bool,
 }
 
 impl DefScanner {
     pub fn from_path(path: &Path) -> io::Result<Self> {
-        Self::from_reader(open_input(path)?, None).map(|(scanner, _)| scanner)
+        Self::from_reader(open_input(path)?, None)
     }
 
     fn from_reader(
         input: Box<dyn Read + Send>,
         die_bounds: Option<&mut Option<[i64; 4]>>,
-    ) -> io::Result<(Self, Option<usize>)> {
-        let hierarchy = die_bounds.is_some();
+    ) -> io::Result<Self> {
         let mut lexer = Lexer::new(input);
         let (dbu_per_micron, found_components) = read_def_header(&mut lexer, die_bounds)?;
         if found_components {
-            let count = lexer.next_token()?;
-            let declared = if hierarchy {
-                Some(
-                    count
-                        .and_then(|token| token.text.parse().ok())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid DEF COMPONENTS count",
-                            )
-                        })?,
-                )
-            } else {
-                None
-            };
-            expect_semicolon(&mut lexer)?;
-            return Ok((
-                Self {
-                    lexer,
-                    dbu_per_micron: dbu_per_micron.unwrap_or(1000),
-                    done: false,
-                    closed_components: false,
-                },
-                declared,
-            ));
+            read_component_count(&mut lexer)?;
+            return Ok(Self {
+                lexer,
+                dbu_per_micron: dbu_per_micron.unwrap_or(1000),
+                done: false,
+            });
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3322,21 +3495,17 @@ impl DefScanner {
     }
 
     pub fn next_record(&mut self) -> io::Result<Option<RawRecord>> {
-        loop {
-            let token = match self.lexer.next_token()? {
-                Some(token) => token,
-                None => return Ok(None),
-            };
-            if token.text.eq_ignore_ascii_case("END") {
+        if self.done {
+            return Ok(None);
+        }
+        while let Some(token) = self.lexer.next_token()? {
+            if token.is_keyword("END") {
                 let section = self.lexer.next_token()?;
-                if section
-                    .as_ref()
-                    .is_some_and(|t| t.text.eq_ignore_ascii_case("COMPONENTS"))
-                {
-                    self.closed_components = true;
+                if section.is_some_and(|t| t.is_keyword("COMPONENTS")) {
+                    self.done = true;
                     return Ok(None);
                 }
-                continue;
+                break;
             }
             if token.text != "-" {
                 continue;
@@ -3347,6 +3516,11 @@ impl DefScanner {
             self.lexer.read_until_semicolon(&mut bytes)?;
             return Ok(Some(RawRecord { bytes, offset }));
         }
+        self.done = true;
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "missing END COMPONENTS",
+        ))
     }
 }
 
@@ -3402,7 +3576,7 @@ impl NetRecordScanner {
                 if name.text == ";" {
                     continue;
                 }
-                if !eq_token(name.text.as_bytes(), net) {
+                if name.text.as_bytes() != net {
                     self.lexer.skip_until_semicolon()?;
                     continue;
                 }
@@ -3431,26 +3605,23 @@ impl NetRecordScanner {
                 read_width_rules(&mut self.lexer, &mut self.width_rules)?;
                 continue;
             }
-            if self.section.is_none()
-                && (token.is_keyword("PROPERTYDEFINITIONS") || token.is_keyword("BEGINEXT"))
-            {
-                skip_unrequested_def_data(&mut self.lexer, &token)?;
-                continue;
-            }
-            if token.text.eq_ignore_ascii_case("SPECIALNETS") {
+            if token.is_keyword("SPECIALNETS") {
                 let _count = self.lexer.next_token()?;
                 expect_semicolon(&mut self.lexer)?;
                 self.section = Some("SPECIALNETS");
                 continue;
             }
-            if token.text.eq_ignore_ascii_case("NETS") {
+            if token.is_keyword("NETS") {
                 let _count = self.lexer.next_token()?;
                 expect_semicolon(&mut self.lexer)?;
                 self.section = Some("NETS");
                 continue;
             }
-            if token.text.eq_ignore_ascii_case("END") {
+            if token.is_keyword("END") {
                 let section = self.lexer.next_token()?;
+                if section.as_ref().is_some_and(|t| t.is_keyword("DESIGN")) {
+                    return Ok(None);
+                }
                 if section
                     .as_ref()
                     .is_some_and(|t| t.text.eq_ignore_ascii_case("SPECIALNETS"))
@@ -3467,6 +3638,8 @@ impl NetRecordScanner {
                     self.section = None;
                     continue;
                 }
+            } else if self.section.is_none() {
+                skip_unrequested_def_data(&mut self.lexer, &token)?;
             }
         }
     }
@@ -3525,6 +3698,7 @@ pub(crate) fn consume_until_semicolon_io<R: Read>(lexer: &mut Lexer<R>) -> io::R
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct ByteTokens<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -3615,15 +3789,72 @@ impl<'a> ByteTokens<'a> {
             .map(Some)
     }
 
-    pub fn next_i64_or_rewind(&mut self) -> Option<i64> {
+    fn next_route_width(&mut self, offset: u64) -> Result<Option<i64>, String> {
+        fn nonfinite(token: &[u8]) -> bool {
+            [b"nan".as_slice(), b"inf", b"infinity"]
+                .iter()
+                .any(|word| eq_token(token, word))
+        }
         let original = self.pos;
-        let token = self.next()?;
-        match parse_i64_bytes(token) {
-            Some(value) => Some(value),
-            None => {
-                self.pos = original;
-                None
+        let Some((start, token, quoted)) = self.next_with_start() else {
+            return Ok(None);
+        };
+        let mut width_token = token;
+        if !quoted && matches!(token, b"+" | b"-") {
+            let mut following = self.clone();
+            if let Some((next, value, false)) = following.next_with_start()
+                && next == self.pos
+                && nonfinite(value)
+            {
+                width_token = &self.bytes[start..following.pos];
             }
+        }
+        let unsigned = width_token
+            .strip_prefix(b"+")
+            .or_else(|| width_token.strip_prefix(b"-"))
+            .unwrap_or(width_token);
+        if !nonfinite(unsigned)
+            && !unsigned
+                .first()
+                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+        {
+            self.pos = original;
+            return Ok(None);
+        }
+        (!quoted)
+            .then(|| pdn::parse_width(width_token))
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "invalid route width '{}' near DEF byte {}",
+                    String::from_utf8_lossy(width_token),
+                    offset + start as u64
+                )
+            })
+    }
+
+    fn skip_clause_body(&mut self) {
+        self.scan_clause_body(|_| ());
+    }
+
+    fn scan_clause_body(&mut self, mut top_level: impl FnMut(&'a [u8])) {
+        let mut depth = 0usize;
+        let mut saved = self.pos;
+        while let Some((_, token, quoted)) = self.next_with_start() {
+            if !quoted {
+                match token {
+                    b"(" => depth += 1,
+                    b")" => depth = depth.saturating_sub(1),
+                    b"+" | b";" if depth == 0 => {
+                        self.pos = saved;
+                        return;
+                    }
+                    _ if depth == 0 => top_level(token),
+                    _ => {}
+                }
+            }
+            saved = self.pos;
         }
     }
 
@@ -3809,8 +4040,8 @@ mod tests {
         ));
         let mut tokens = ByteTokens::new(b"(+10 -20)");
         assert_eq!(tokens.next(), Some(b"(".as_slice()));
-        assert_eq!(tokens.next_i64_or_rewind(), Some(10));
-        assert_eq!(tokens.next_i64_or_rewind(), Some(-20));
+        assert_eq!(tokens.next_i64(0, "x").unwrap(), Some(10));
+        assert_eq!(tokens.next_i64(0, "y").unwrap(), Some(-20));
         assert_eq!(tokens.next(), Some(b")".as_slice()));
     }
 

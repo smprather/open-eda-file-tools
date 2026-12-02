@@ -93,20 +93,38 @@ def test_parse_memory_does_not_scale_with_design_size(tmp_path):
 def _peak_rss_parsing(out: Path, manifest: dict) -> int:
     """Peak RSS of a subprocess that parses the design.
 
-    Run out-of-process so the measurement covers the Rust extension's
-    allocations and is not polluted by the test session's own heap.
+    Use a small launcher because on Linux a direct child can inherit the
+    test runner's RSS high-water mark at exec. Measure the parser process
+    started by the launcher after it has a small address space of its own.
     """
     script = (
-        "import def_tools as lt, sys;"
-        "sys.exit(0 if sum(1 for _ in lt.instance_bboxes([sys.argv[1]], sys.argv[2])) else 1)"
+        "import def_tools as lt, resource, sys;"
+        "rows = sum(1 for _ in lt.instance_bboxes([sys.argv[1]], sys.argv[2]));"
+        "print(rows, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)"
     )
-    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    subprocess.run(
-        [sys.executable, "-c", script, str(out / manifest["lef"]), str(out / manifest["def"])],
+    launcher = "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)"
+    result = subprocess.run(
+        [
+            sys.executable, "-S", "-c", launcher,
+            sys.executable, "-c", script,
+            str(out / manifest["lef"]), str(out / manifest["def"]),
+        ],
         check=True,
+        capture_output=True,
+        text=True,
     )
-    after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return max(after, before) * 1024  # ru_maxrss is KB on Linux
+    rows, rss = map(int, result.stdout.split())
+    assert rows == manifest["counts"]["components"]
+    return rss if sys.platform == "darwin" else rss * 1024
+
+
+def test_parse_memory_ignores_earlier_children(tmp_path):
+    manifest = generate(DesignSpec(instances=10, seed=2, gzip=True), tmp_path)
+    subprocess.run([sys.executable, "-c", "data = bytearray(128 << 20)"], check=True)
+    unrelated_peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    if sys.platform != "darwin":
+        unrelated_peak *= 1024
+    assert _peak_rss_parsing(tmp_path, manifest) < unrelated_peak
 
 
 def test_def_cache_round_trip_at_scale(large_design, tmp_path):

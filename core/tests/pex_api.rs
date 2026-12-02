@@ -125,6 +125,7 @@ fn gzipped_dspf_keeps_extensions() {
         (0.75, 0.25, 0.5)
     );
     assert!(net.conns.is_empty() && net.caps.is_empty() && net.res.is_empty());
+    assert_eq!(pex::parse_streaming(&path).unwrap(), parsed);
 
     std::fs::remove_file(path).unwrap();
 }
@@ -145,6 +146,96 @@ fn reports_missing_file_and_unterminated_net() {
             err.to_string()
                 .contains("unterminated net block (missing *END)")
         );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rc_triplets_supply_the_typical_corner() {
+    let path = scratch_path("triplets.spef");
+    std::fs::write(
+        &path,
+        "*D_NET n 0.1:0.2:0.3\n*CAP\n1 n 0:0.05:0.1\n2 n q 0.1:0.15:0.2\n\
+         *RES\n1 n q 1:2:3\n2 q r +0e1\n*END\n*R_NET other 0.4\n*END\n",
+    )
+    .unwrap();
+    let parsed = pex::parse(&path, true).unwrap();
+    let net = &parsed.nets[0];
+    assert_eq!(net.total_cap, 0.2);
+    assert_eq!((net.caps[0].value, net.caps[1].value), (0.05, 0.15));
+    assert_eq!((net.res[0].value, net.res[1].value), (2.0, 0.0));
+    for mode in [SummaryMode::Parallel, SummaryMode::Stream] {
+        let rows = pex::summaries(&path, mode).unwrap();
+        let row = &rows[0];
+        assert_eq!(
+            (row.total_cap, row.ground_cap, row.coupling_cap),
+            (0.2, 0.05, 0.15)
+        );
+        assert_eq!((row.cap_count, row.res_count, row.res_total), (2, 2, 2.0));
+        let histogram = pex::histogram(&path, 2, mode).unwrap();
+        assert_eq!((histogram.min, histogram.max), (0.2, 0.4));
+        assert_eq!(histogram.counts, [1, 1]);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn malformed_required_rc_values_report_net_record_and_token() {
+    let path = scratch_path("invalid-rc.spef");
+    let cases = [
+        ("*D_NET n 1:2\n*END\n", "*D_NET", "1:2"),
+        ("*D_NET n\n*END\n", "*D_NET", "missing"),
+        ("*D_NET n 1\n*CAP\n1 n q 0:2:bad\n*END\n", "*CAP", "0:2:bad"),
+        ("*D_NET n 1\n*CAP\n1 n q bad 0\n*END\n", "*CAP", "bad"),
+        (
+            "*D_NET n 1\n*RES\n1 n q 10\n2 n q bogus\n*END\n",
+            "*RES",
+            "bogus",
+        ),
+        ("*D_NET n 1\n*RES\n1 n q NaN\n*END\n", "*RES", "NaN"),
+        ("*D_NET n 1\n*RES\n1 n q\n*END\n", "*RES", "missing"),
+    ];
+    for (input, record, token) in cases {
+        std::fs::write(&path, input).unwrap();
+        let errors = [
+            pex::parse(&path, true).unwrap_err(),
+            pex::parse_streaming(&path).unwrap_err(),
+            pex::summaries(&path, SummaryMode::Parallel).unwrap_err(),
+            pex::summaries(&path, SummaryMode::Stream).unwrap_err(),
+        ];
+        for error in errors {
+            let error = error.to_string();
+            assert!(
+                error.contains("net \"n\"") && error.contains(record) && error.contains(token),
+                "{error}"
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ports_resolve_after_header_collection() {
+    let path = scratch_path("ports.spef");
+    std::fs::write(
+        &path,
+        "*PORTS\n*2 I *C 0 1\nA[0] B\n*P *1 O\n*NAME_MAP\n*1 out\n*2 in\n\
+         *D_NET n 0\n*CONN\n*P local I\n*END\n",
+    )
+    .unwrap();
+    let header = pex::header(&path).unwrap();
+    assert_eq!(
+        header.ports,
+        ["in", "A[0]", "out"]
+            .into_iter()
+            .zip(["I", "B", "O"])
+            .map(|(name, direction)| (name.to_owned(), direction.to_owned()))
+            .collect::<Vec<_>>()
+    );
+    for mode in [SummaryMode::Parallel, SummaryMode::Stream] {
+        let (summary_header, rows) = pex::summaries_with_header(&path, mode).unwrap();
+        assert_eq!(summary_header, header);
+        assert_eq!(rows[0].name, "n");
     }
     std::fs::remove_file(path).unwrap();
 }

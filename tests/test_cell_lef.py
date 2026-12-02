@@ -472,6 +472,38 @@ END LIBRARY
     assert parse_lef(path, macros=["NOPE"]).macro_names() == []
 
 
+@pytest.mark.parametrize("selection", [None, ["CELL"]])
+def test_macro_discovery_skips_technology_and_extension_payloads(tmp_path, selection):
+    path = write_lef(tmp_path, "section-boundaries.lef", """\
+VERSION 5.8 ;
+LAYER MACRO
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1 ;
+  WIDTH 0.2 ;
+END MACRO
+BEGINEXT "producer"
+  MACRO PHANTOM
+    SIZE 2 BY 2 ;
+  END PHANTOM
+ENDEXT
+MACRO CELL
+  SIZE 2 BY 3 ;
+  PIN A
+    PORT
+      LAYER MACRO ;
+      RECT 0 0 1 1 ;
+    END
+  END A
+END CELL
+END LIBRARY
+""")
+
+    library = parse_lef(path, macros=selection)
+    assert library.macro_names() == ["CELL"]
+    assert library.macro("CELL").pin("A").ports()[0].rects()[0].layer == "MACRO"
+
+
 def test_keyerror_for_unknown_names(tmp_path):
     path = write_lef(
         tmp_path,

@@ -131,50 +131,69 @@ async function loadMeta() {
     renderLibrary(m);
     setCrumb([LIB_NAME]);
   };
-  const energy = energyLabel(m.energy_unit_joules);
-  // Drop the leading magnitude ("1ps" -> "ps", "1mA" -> "mA").
-  const bare = (u) => (u ? u.replace(/^\s*[0-9.eE+-]+\s*/, "") : u);
-  const units = [
-    bare(m.voltage_unit),
-    bare(m.current_unit),
-    bare(m.time_unit),
-    energy,
-    bare(m.leakage_power_unit),
-  ]
+  const units = ["voltage", "current", "time", "cap", "energy", "leakage_power"]
+    .map((kind) => m.units[kind])
     .filter(Boolean)
     .join(" / ");
   document.getElementById("lib-units").textContent =
     `${units} · ${m.num_cells} cells`;
 }
 
-const _ENERGY_PREFIX = {
-  "-3": "mJ", "-6": "uJ", "-9": "nJ",
-  "-12": "pJ", "-15": "fJ", "-18": "aJ", "0": "J",
-};
-function energyLabel(joules) {
-  if (!joules) return null;
-  const exp = Math.round(Math.log10(joules));
-  return _ENERGY_PREFIX[String(exp)] || `${joules} J`;
-}
-
 let filterTimer = null;
 let filterRequest = 0;
+let cellPage = null;
 let visibleCells = new Map();
 let selectedCell = null;
 
+function clearCellList() {
+  cellPage = null;
+  visibleCells.clear();
+  document.getElementById("tree").replaceChildren();
+  document.getElementById("cell-count").textContent = "";
+  document.getElementById("cells-more").hidden = true;
+}
+
 async function loadCells(filter, request = ++filterRequest) {
-  const q = filter ? `?filter=${encodeURIComponent(filter)}` : "";
-  const data = await api(`/api/cells${q}`);
   if (request !== filterRequest) return;
-  document.getElementById("cell-count").textContent =
-    `${data.cells.length} / ${data.total} cells`;
-  const next = new Map();
-  for (const name of data.cells) {
-    const existing = selectedCell?.name === name ? selectedCell : visibleCells.get(name);
-    next.set(name, existing || cellNode(name));
+  clearCellList();
+  cellPage = {filter, request, offset: 0, total: 0, pending: false};
+  await fetchCellPage(cellPage);
+}
+
+async function loadMoreCells() {
+  const page = cellPage;
+  if (page && page.offset < page.total) await fetchCellPage(page);
+}
+
+async function fetchCellPage(page) {
+  if (page.pending || page.request !== filterRequest) return;
+  const more = document.getElementById("cells-more");
+  page.pending = true;
+  more.disabled = true;
+  try {
+    const params = new URLSearchParams();
+    if (page.filter) params.set("filter", page.filter);
+    if (page.offset) params.set("offset", page.offset);
+    const data = await api(params.size ? `/api/cells?${params}` : "/api/cells");
+    if (page.request !== filterRequest) return;
+
+    const rows = [];
+    for (const name of data.cells) {
+      if (visibleCells.has(name)) continue;
+      const cell = selectedCell?.name === name ? selectedCell : cellNode(name);
+      visibleCells.set(name, cell);
+      rows.push(cell.li);
+    }
+    document.getElementById("tree").append(...rows);
+    page.total = data.total;
+    page.offset += data.cells.length;
+    document.getElementById("cell-count").textContent =
+      `${visibleCells.size} / ${page.total} cells`;
+    more.hidden = page.offset >= page.total;
+  } finally {
+    page.pending = false;
+    if (page.request === filterRequest) more.disabled = false;
   }
-  visibleCells = next;
-  document.getElementById("tree").replaceChildren(...[...next.values()].map((cell) => cell.li));
 }
 
 function beginSelection(cell) {
@@ -204,7 +223,8 @@ function cellNode(name) {
   li.className = "node cell";
   const row = document.createElement("div");
   row.className = "row";
-  row.innerHTML = `<span class="toggle">▸</span>${name}`;
+  row.innerHTML = '<span class="toggle">▸</span>';
+  row.append(name);
   const kids = document.createElement("ul");
   kids.className = "tree hidden";
   let pending = null;
@@ -790,7 +810,7 @@ function updateDriverWaveform(w, refs) {
       .map(
         (s, i) =>
           `<tr><th>${s}</th>` +
-          w.time[i].map((t) => `<td class="num">${t}</td>`).join("") +
+          w.time[i].map((t) => `<td class="num">${t ?? "·"}</td>`).join("") +
           "</tr>"
       )
       .join("");
@@ -799,6 +819,7 @@ function updateDriverWaveform(w, refs) {
     x: w.time[i],
     y: w.voltage,
     mode: "lines+markers",
+    connectgaps: false,
     name: `${L.slew}=${s}`,
   }));
   drawPlot("react", refs.plot, traces, {
@@ -881,7 +902,7 @@ function collapse2d(data) {
 }
 
 // CCS: clickable (slew x cap) grid; each cell holds a current-vs-time wave.
-// Grid label = t95 (time current decays to 95% of peak). Click -> wave plot.
+// Grid label = time of peak magnitude. Click -> wave plot.
 function renderCcsGrid(view, data) {
   setViewWide(false);
   const L = data.labels || { index_1: "slew", index_2: "cap", time: "time", current: "current" };
@@ -937,9 +958,10 @@ function renderCcsGrid(view, data) {
 // clamping, the x-autoscale squishes the real edge into a sliver that reads as
 // "nothing". Return the time at which the signal has decayed to <1% of peak.
 function activeXMax(time, current) {
-  const full = time.length ? time[time.length - 1] : 1;
+  const full = time.findLast(Number.isFinite) ?? 1;
   let peak = 0;
   for (const v of current) {
+    if (!Number.isFinite(v)) continue;
     const a = Math.abs(v);
     if (a > peak) peak = a;
   }
@@ -947,7 +969,7 @@ function activeXMax(time, current) {
   const thr = peak * 0.01;
   let last = 0;
   for (let k = 0; k < current.length; k++) {
-    if (Math.abs(current[k]) > thr) last = k;
+    if (Number.isFinite(current[k]) && Number.isFinite(time[k]) && Math.abs(current[k]) > thr) last = k;
   }
   const x = (time[last] || full) * 1.15;
   return x > 0 ? Math.min(x, full) : full;
@@ -958,7 +980,7 @@ function showCcsWave(table, slew, cap, cell, L) {
   document.getElementById("wave-section").classList.remove("hidden");
   document.getElementById("wave-title").textContent =
     `${table} · slew=${slew} · cap=${cap} · ref_time=${cell.reference_time} · t_peak=${cell.t_peak != null ? cell.t_peak.toPrecision(4) : "n/a"}`;
-  const traces = [{ x: cell.time, y: cell.current, mode: "lines+markers", line: { color: "#7bd88f" }, name: "current" }];
+  const traces = [{ x: cell.time, y: cell.current, mode: "lines+markers", connectgaps: false, line: { color: "#7bd88f" }, name: "current" }];
   const shapes = [];
   if (cell.t_peak != null) {
     shapes.push({ type: "line", x0: cell.t_peak, x1: cell.t_peak, yref: "paper", y0: 0, y1: 1, line: { color: "#e6c07b", dash: "dot", width: 1 } });
@@ -982,7 +1004,7 @@ function renderScalar(view, data) {
   const L = labels(data);
   const t = document.createElement("table");
   t.className = "scalar";
-  t.innerHTML = `<tr><th>${L.value}</th><td>${data.scalar}</td></tr>`;
+  t.innerHTML = `<tr><th>${L.value}</th><td>${data.scalar ?? "·"}</td></tr>`;
   view.appendChild(t);
 }
 
@@ -993,7 +1015,7 @@ function renderLine(view, data, ref) {
   view.appendChild(div);
   // Power is energy (fJ); always keep 0 on the y-axis so magnitudes read true.
   const isPower = /power/.test(data.table || "");
-  drawPlot("newPlot", div, [{ x: data.index_1, y: data.values, mode: "lines+markers", line: { color: "#5aa9e6" } }], {
+  drawPlot("newPlot", div, [{ x: data.index_1, y: data.values, mode: "lines+markers", connectgaps: false, line: { color: "#5aa9e6" } }], {
     ...PLOT_LAYOUT,
     height: PLOT_H,
     margin: { ...PLOT_LAYOUT.margin, t: 32 },
@@ -1036,7 +1058,7 @@ function renderMultiLine(datas, names, ylabel) {
   const isPower = datas.some((d) => /power/.test(d.table || ""));
   const L0 = labels(datas[0]);
   const traces = datas.map((d, i) => ({
-    x: d.index_1, y: d.values, mode: "lines+markers", name: names[i],
+    x: d.index_1, y: d.values, mode: "lines+markers", connectgaps: false, name: names[i],
   }));
   drawPlot("newPlot", div, traces, {
     ...PLOT_LAYOUT,
@@ -1057,7 +1079,7 @@ function renderHeatmap(view, data, ref) {
   view.appendChild(heat);
   drawPlot("newPlot", heat, [{
     z: data.values, x: data.index_2, y: data.index_1,
-    type: "heatmap", colorscale: "Viridis", hovertemplate: hover,
+    type: "heatmap", connectgaps: false, colorscale: "Viridis", hovertemplate: hover,
   }], {
     ...PLOT_LAYOUT,
     height: 300,
@@ -1134,11 +1156,15 @@ function setPlotControlActive(buttons, activeKey) {
 function renderSurfacePlot(surf, data, L, hover) {
   // z range spans the actual data (values can be negative, e.g. hold
   // constraints); anchor at 0 only when the data is one-sided.
-  const flat = data.values.flat();
-  let zlo = Math.min(...flat);
-  let zhi = Math.max(...flat);
-  if (zlo > 0) zlo = 0;
-  if (zhi < 0) zhi = 0;
+  let zlo = 0;
+  let zhi = 0;
+  for (const row of data.values) {
+    for (const value of row) {
+      if (!Number.isFinite(value)) continue;
+      zlo = Math.min(zlo, value);
+      zhi = Math.max(zhi, value);
+    }
+  }
   if (zlo === zhi) { zlo -= 1; zhi += 1; }
   // Markers at the actual table grid points overlaid on the interpolated surface.
   const px = [];
@@ -1159,9 +1185,13 @@ function renderSurfacePlot(surf, data, L, hover) {
     camera: { eye: { x: -1.2, y: -1.2, z: 0.85 } },
   };
   // All three axes start at 0 so x/y share the same origin corner; white grid.
+  function surfaceAxis(title, values) {
+    const max = Math.max(...values.filter(Number.isFinite));
+    return {title, ...GRID_WHITE, ...(Number.isFinite(max) && max !== 0 ? {range: [0, max]} : {})};
+  }
   const axisXY = {
-    xaxis: { title: L.index_2, range: [0, Math.max(...data.index_2)], ...GRID_WHITE },
-    yaxis: { title: L.index_1, range: [0, Math.max(...data.index_1)], ...GRID_WHITE },
+    xaxis: surfaceAxis(L.index_2, data.index_2),
+    yaxis: surfaceAxis(L.index_1, data.index_1),
   };
   const points = {
     x: px, y: py, type: "scatter3d", mode: "markers", showlegend: false,
@@ -1179,13 +1209,13 @@ function renderSurfacePlot(surf, data, L, hover) {
     // span (ill-conditioned near the operating point). Falls back to |dV|/|I|
     // when the rails are unknown.
     const rails = data.rails;
-    const kscale = data.r_scale_kohm || 1; // raw (V / current_unit) -> kohm
+    const kscale = data.r_scale_kohm ?? 1; // raw (voltage_unit / current_unit) -> kohm
     const dvMin = rails ? 0.1 * (rails.vdd - rails.vss) : 0;
     const R_MAX_KOHM = 10; // drop implausibly large resistances (near I->0)
     const R = data.index_1.map((vin, i) =>
       data.index_2.map((vout, j) => {
         const I = data.values[i][j];
-        if (!I) return null;
+        if (!Number.isFinite(vin) || !Number.isFinite(vout) || !Number.isFinite(I) || I === 0) return null;
         let r;
         if (!rails) {
           r = (Math.abs(vin - vout) / Math.abs(I)) * kscale;
@@ -1221,9 +1251,9 @@ function renderSurfacePlot(surf, data, L, hover) {
     const hoverR = `${L.index_1}=%{y}<br>${L.index_2}=%{x}<br>resistance=%{z:.4g} kΩ<extra></extra>`;
     const valBare = (L.value || "").replace(/\s*\([^)]*\)\s*$/, ""); // drop unit suffix
     drawPlot("newPlot", surf, [
-      { z: data.values, x: data.index_2, y: data.index_1, scene: "scene", type: "surface", colorscale: "Viridis", showscale: false, opacity: 0.8, hovertemplate: hover },
+      { z: data.values, x: data.index_2, y: data.index_1, scene: "scene", type: "surface", connectgaps: false, colorscale: "Viridis", showscale: false, opacity: 0.8, hovertemplate: hover },
       { ...points, z: pz, scene: "scene", hovertemplate: hover },
-      { z: R, x: data.index_2, y: data.index_1, scene: "scene2", type: "surface", colorscale: "Cividis", showscale: false, opacity: 0.8, cmin: rlo, cmax: rhi, hovertemplate: hoverR },
+      { z: R, x: data.index_2, y: data.index_1, scene: "scene2", type: "surface", connectgaps: false, colorscale: "Cividis", showscale: false, opacity: 0.8, cmin: rlo, cmax: rhi, hovertemplate: hoverR },
       { ...points, z: rz, scene: "scene2", hovertemplate: hoverR },
     ], {
       ...PLOT_LAYOUT,
@@ -1241,7 +1271,7 @@ function renderSurfacePlot(surf, data, L, hover) {
 
   drawPlot("newPlot", surf, [{
     z: data.values, x: data.index_2, y: data.index_1,
-    type: "surface", colorscale: "Viridis", showscale: false, opacity: 0.8, hovertemplate: hover,
+    type: "surface", connectgaps: false, colorscale: "Viridis", showscale: false, opacity: 0.8, hovertemplate: hover,
   }, {
     ...points, z: pz, hovertemplate: hover,
   }], {
@@ -1265,6 +1295,7 @@ function renderWaveFamilies(plot, data, L, groupBy) {
       name: `${L.index_2}=${fmtVal(xv)}`,
       mode: "lines+markers",
       type: "scatter",
+      connectgaps: false,
     }))
     : data.index_1.map((yv, i) => ({
       x: data.index_2,
@@ -1272,6 +1303,7 @@ function renderWaveFamilies(plot, data, L, groupBy) {
       name: `${L.index_1}=${fmtVal(yv)}`,
       mode: "lines+markers",
       type: "scatter",
+      connectgaps: false,
     }));
   const xTitle = groupBy === "index_2" ? L.index_1 : L.index_2;
   const isPower = /power/.test(data.table || "");
@@ -1306,7 +1338,8 @@ function renderGrid(view, data, ref) {
     data.index_2.forEach((x, j) => {
       const td = document.createElement("td");
       const wave = data.values[i][j];
-      const summary = Math.max(...wave.map(Math.abs)).toPrecision(3);
+      const peak = Math.max(...wave.filter(Number.isFinite).map(Math.abs));
+      const summary = Number.isFinite(peak) ? peak.toPrecision(3) : "·";
       const btn = document.createElement("button");
       btn.textContent = summary;
       btn.title = `index_1=${y}, index_2=${x}`;
@@ -1329,7 +1362,7 @@ function showWave(data, i, j) {
   document.getElementById("wave-title").textContent =
     `${data.table} wave @ ${L.index_1}=${data.index_1[i]}, ${L.index_2}=${data.index_2[j]}`;
   drawPlot("newPlot", document.getElementById("wave"), [{
-    x: data.index_3, y: data.values[i][j], mode: "lines", line: { color: "#7bd88f" },
+    x: data.index_3, y: data.values[i][j], mode: "lines", connectgaps: false, line: { color: "#7bd88f" },
   }], {
     ...PLOT_LAYOUT,
     height: PLOT_H,
@@ -1391,78 +1424,128 @@ async function cellSource(cell) {
   return data;
 }
 
-function _escRe(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-// Return the index of the `}` matching the `{` at `open`, ignoring braces inside
-// quoted strings and #/// /* */ comments.
-function _matchBrace(text, open) {
-  let depth = 0;
-  let line = false;
-  let block = false;
-  let str = false;
-  for (let i = open; i < text.length; i++) {
+// The source arrives as a JavaScript string. Keep every range in UTF-16
+// offsets so non-ASCII text has no effect on the positions passed to slice().
+function* _sourceTokens(text, includeComments = false) {
+  const space = /(?:[ \t\n\r\f\v]|\\(?:\r\n?|\n))+/y;
+  const word = /(?:\\(?:\r\n|[\s\S])|\/(?![/*])|[^\\/ \t\n\r\f\v,{}()[\];:])+/y;
+  const symbols = ",{}()[];:";
+  for (let i = 0; i < text.length;) {
+    space.lastIndex = i;
+    if (space.test(text)) {
+      i = space.lastIndex;
+      continue;
+    }
+    const start = i;
     const c = text[i];
-    const n = text[i + 1];
-    if (line) { if (c === "\n") line = false; continue; }
-    if (block) { if (c === "*" && n === "/") { block = false; i++; } continue; }
-    if (str) { if (c === "\\") i++; else if (c === '"') str = false; continue; }
-    if (c === '"') { str = true; continue; }
-    if (c === "#") { line = true; continue; }
-    if (c === "/" && n === "/") { line = true; i++; continue; }
-    if (c === "/" && n === "*") { block = true; i++; continue; }
-    if (c === "{") depth++;
-    else if (c === "}") { depth--; if (depth === 0) return i; }
+    const next = text[i + 1];
+    if (c === "#" || (c === "/" && next === "/")) {
+      const end = text.indexOf("\n", i + 1);
+      i = end < 0 ? text.length : end;
+      if (includeComments) yield {kind: "comment", start, end: i};
+    } else if (c === "/" && next === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+      if (includeComments) yield {kind: "comment", start, end: i};
+    } else if (c === '"' || c === "'") {
+      i++;
+      while (i < text.length) {
+        const char = text[i++];
+        if (char === c) break;
+        if (char === "\\" && i < text.length) i++;
+      }
+      yield {kind: "quoted", start, end: i};
+    } else if (symbols.includes(c)) {
+      yield {kind: c, start, end: ++i};
+    } else {
+      word.lastIndex = i;
+      i = word.test(text) ? word.lastIndex : i + 1;
+      yield {kind: "word", start, end: i};
+    }
   }
-  return -1;
 }
 
-// Slice the `kind (name) { ... }` group (including its header line) out of text.
-function _sliceGroup(text, kind, name) {
-  const hdr = new RegExp(
-    `(?:^|\\n)([ \\t]*)${_escRe(kind)}[ \\t]*\\([ \\t]*${_escRe(name)}[ \\t]*\\)[ \\t]*\\{`
-  );
-  const m = hdr.exec(text);
-  if (!m) return null;
-  const start = m.index + (text[m.index] === "\n" ? 1 : 0);
-  const end = _matchBrace(text, text.indexOf("{", m.index));
-  return end < 0 ? null : text.slice(start, end + 1);
+function _sourceWord(text, token) {
+  if (token?.kind === "quoted") {
+    return text.slice(token.start + 1, token.end - 1)
+      .replace(/\\(?:\r\n?|\n|([\s\S]))/g, (_all, escaped) => escaped ?? "");
+  }
+  if (token?.kind === "word") {
+    return text.slice(token.start, token.end).replace(/\\(?:\r\n?|\n)/g, "");
+  }
+  return null;
 }
 
-// Slice the `indices`-th anonymous `kind (...) { ... }` group(s) out of text, in
-// file order — used to trim to one exact timing()/internal_power() group.
-function _sliceGroupOccurrences(text, kind, indices) {
-  const re = new RegExp(`(?:^|\\n)[ \\t]*${_escRe(kind)}[ \\t]*\\([^)]*\\)[ \\t]*\\{`, "g");
-  const heads = [];
-  let m;
-  while ((m = re.exec(text))) {
-    heads.push(m.index + (text[m.index] === "\n" ? 1 : 0));
+// Groups in file order. Read headers only at statement boundaries, and count
+// nested groups independently from their siblings. Record unfinished groups
+// so a truncated source cannot silently shift the requested occurrence.
+function _parseGroups(text) {
+  const tokens = _sourceTokens(text);
+  const nextToken = () => tokens.next().value;
+  const groups = [];
+  const stack = [];
+  let atStatement = true;
+  let token = nextToken();
+  while (token) {
+    if (token.kind === "}") {
+      const group = stack.pop();
+      if (group) group.close = token.start;
+      atStatement = true;
+    } else if (token.kind === ";") {
+      atStatement = true;
+    } else if (atStatement && (token.kind === "word" || token.kind === "quoted")) {
+      const header = token;
+      token = nextToken();
+      if (token?.kind !== "(") {
+        atStatement = false;
+        continue;
+      }
+      let depth = 1;
+      const args = [];
+      while ((token = nextToken())) {
+        if (token.kind === "(") depth++;
+        if (token.kind === ")" && --depth === 0) break;
+        if (args.length < 3) args.push(token);
+      }
+      if (!token) break;
+      token = nextToken();
+      if (token?.kind !== "{") continue;
+      const base = _sourceWord(text, args[0]);
+      const index = args[1]?.kind === "[" ? _sourceWord(text, args[2]) : null;
+      const group = {
+        word: _sourceWord(text, header),
+        name: base !== null && index !== null ? `${base}[${index}]` : base,
+        start: header.start,
+        open: token.start,
+        close: -1,
+        depth: stack.length,
+        parent: stack.at(-1),
+      };
+      groups.push(group);
+      stack.push(group);
+    }
+    token = nextToken();
   }
-  const want = new Set(indices);
-  const out = [];
-  for (let k = 0; k < heads.length; k++) {
-    if (!want.has(k)) continue;
-    const end = _matchBrace(text, text.indexOf("{", heads[k]));
-    if (end >= 0) out.push(text.slice(heads[k], end + 1));
-  }
-  return out.length ? out.join("\n") : null;
+  return groups;
 }
 
-// Walk a source path (steps from the cell down) and return the deepest text we
-// can reach: each step slices a named `group (name)` or the indexed occurrences
-// of `group (...)`. Stops at the last level that resolves (best effort).
 function _walkPath(cellText, path) {
-  let cur = cellText;
+  if (!path.length) return cellText;
+  const groups = _parseGroups(cellText);
+  let parents = new Set(groups.filter((group) => group.depth === 0));
+  let resolved = cellText;
   for (const step of path) {
-    const nxt =
-      step.name != null
-        ? _sliceGroup(cur, step.group, step.name)
-        : _sliceGroupOccurrences(cur, step.group, step.indices);
-    if (nxt == null) break;
-    cur = nxt;
+    const siblings = groups.filter((group) => group.word === step.group && parents.has(group.parent));
+    const indices = new Set(step.indices);
+    const matches = step.name != null
+      ? siblings.filter((group) => group.name === step.name).slice(0, 1)
+      : siblings.filter((_group, index) => indices.has(index));
+    const count = step.name != null ? 1 : indices.size;
+    if (!count || matches.length !== count || matches.some((group) => group.close < 0)) break;
+    parents = new Set(matches);
+    resolved = matches.map((group) => cellText.slice(group.start, group.close + 1)).join("\n");
   }
-  return cur;
+  return resolved;
 }
 
 // Keep the lib text verbatim but annotate each `index_N (...)` line with a
@@ -1578,134 +1661,45 @@ function _escHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-// Minimal Liberty syntax highlighter -> HTML. Char-walk with string/comment
-// state so braces/commas inside quotes or comments aren't mis-tokenized.
 function _highlight(text) {
-  const n = text.length;
-  let out = "";
-  let i = 0;
-  const span = (cls, s) => `<span class="${cls}">${_escHtml(s)}</span>`;
-  while (i < n) {
-    const c = text[i];
-    const d = text[i + 1];
-    if (c === "#" || (c === "/" && d === "/")) {
-      let j = text.indexOf("\n", i);
-      if (j < 0) j = n;
-      out += span("tok-com", text.slice(i, j));
-      i = j;
-    } else if (c === "/" && d === "*") {
-      let j = text.indexOf("*/", i);
-      j = j < 0 ? n : j + 2;
-      out += span("tok-com", text.slice(i, j));
-      i = j;
-    } else if (c === '"') {
-      let j = i + 1;
-      while (j < n && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-      j = Math.min(j + 1, n);
-      out += span("tok-str", text.slice(i, j));
-      i = j;
-    } else if (/[A-Za-z_]/.test(c)) {
-      let j = i + 1;
-      while (j < n && /[\w[\].]/.test(text[j])) j++;
-      const word = text.slice(i, j);
-      let k = j;
-      while (k < n && (text[k] === " " || text[k] === "\t")) k++;
-      out += text[k] === "(" || text[k] === ":" ? span("tok-key", word) : _escHtml(word);
-      i = j;
-    } else if (/[0-9]/.test(c) || (c === "-" && /[0-9.]/.test(d))) {
-      let j = i + 1;
-      while (j < n && /[0-9.eE+-]/.test(text[j])) j++;
-      out += span("tok-num", text.slice(i, j));
-      i = j;
-    } else {
-      out += _escHtml(c);
-      i++;
-    }
-  }
-  return out;
-}
-
-// Strip child groups (one brace level into each top-level block) whose keyword
-// is in `nav` — they're shown elsewhere in the display. Single pass, brace-/
-// string-/comment-aware.
-function _stripNavGroups(text, nav) {
-  const n = text.length;
   const parts = [];
-  let copyFrom = 0;
-  let i = 0;
-  let depth = 0;
-  while (i < n) {
-    const c = text[i];
-    const d = text[i + 1];
-    if (c === '"') { i++; while (i < n && text[i] !== '"') i += text[i] === "\\" ? 2 : 1; i++; continue; }
-    if (c === "#") { while (i < n && text[i] !== "\n") i++; continue; }
-    if (c === "/" && d === "/") { while (i < n && text[i] !== "\n") i++; continue; }
-    if (c === "/" && d === "*") { const j = text.indexOf("*/", i); i = j < 0 ? n : j + 2; continue; }
-    if (depth === 1 && /[A-Za-z_]/.test(c)) {
-      let j = i + 1;
-      while (j < n && /\w/.test(text[j])) j++;
-      const word = text.slice(i, j);
-      let k = j;
-      while (k < n && (text[k] === " " || text[k] === "\t" || text[k] === "\n")) k++;
-      if (text[k] === "(" && nav.has(word)) {
-        let p = k + 1;
-        while (p < n && text[p] !== ")") p++;
-        let q = p + 1;
-        while (q < n && (text[q] === " " || text[q] === "\t" || text[q] === "\n")) q++;
-        if (text[q] === "{") {
-          const gEnd = _matchBrace(text, q);
-          let e = gEnd < 0 ? n : gEnd + 1;
-          while (e < n && (text[e] === ";" || text[e] === " " || text[e] === "\t")) e++;
-          let lineStart = i;
-          while (lineStart > copyFrom && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
-          parts.push(text.slice(copyFrom, lineStart));
-          if (text[e] === "\n") e++;
-          copyFrom = e;
-          i = e;
-          continue;
-        }
-      }
-      i = j;
-      continue;
+  const keywordSuffix = /[ \t]*[(:]/y;
+  let pos = 0;
+  for (const {kind, start, end} of _sourceTokens(text, true)) {
+    const raw = text.slice(start, end);
+    let cls;
+    if (kind === "comment") cls = "tok-com";
+    else if (kind === "quoted") cls = "tok-str";
+    else if (kind === "word") {
+      keywordSuffix.lastIndex = end;
+      if (/^[A-Za-z_]\w*$/.test(raw) && keywordSuffix.test(text)) cls = "tok-key";
+      else if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) cls = "tok-num";
     }
-    if (c === "{") depth++;
-    else if (c === "}") depth--;
-    i++;
+    parts.push(_escHtml(text.slice(pos, start)));
+    parts.push(cls ? `<span class="${cls}">${_escHtml(raw)}</span>` : _escHtml(raw));
+    pos = end;
   }
-  parts.push(text.slice(copyFrom));
+  parts.push(_escHtml(text.slice(pos)));
   return parts.join("");
 }
 
-// Parse every `{}` group: {open, close, depth (0 = top-level block), word
-// (header keyword)}. Brace-/string-/comment-aware.
-function _parseGroups(text) {
-  const n = text.length;
-  const groups = [];
-  const stack = [];
-  let i = 0;
-  let depth = 0;
-  while (i < n) {
-    const c = text[i];
-    const d = text[i + 1];
-    if (c === '"') { i++; while (i < n && text[i] !== '"') i += text[i] === "\\" ? 2 : 1; i++; continue; }
-    if (c === "#") { while (i < n && text[i] !== "\n") i++; continue; }
-    if (c === "/" && d === "/") { while (i < n && text[i] !== "\n") i++; continue; }
-    if (c === "/" && d === "*") { const j = text.indexOf("*/", i); i = j < 0 ? n : j + 2; continue; }
-    if (c === "{") { stack.push({ open: i, level: depth }); depth++; i++; continue; }
-    if (c === "}") {
-      const g = stack.pop();
-      depth--;
-      if (g) {
-        const head = text.slice(Math.max(0, g.open - 400), g.open);
-        const m = /([A-Za-z_]\w*)[ \t]*\([^)]*\)[ \t\n]*$/.exec(head);
-        groups.push({ open: g.open, close: i, depth: g.level, word: m ? m[1] : "" });
-      }
-      i++;
-      continue;
-    }
-    i++;
+// Drop complete child groups shown elsewhere in the viewer.
+function _stripNavGroups(text, nav) {
+  const parts = [];
+  let pos = 0;
+  for (const group of _parseGroups(text)) {
+    if (group.depth !== 1 || group.close < 0 || !nav.has(group.word)) continue;
+    let start = group.start;
+    let end = group.close + 1;
+    while (start > pos && /[ \t]/.test(text[start - 1])) start--;
+    while (end < text.length && /[; \t]/.test(text[end])) end++;
+    if (text[end] === "\r" && text[end + 1] === "\n") end++;
+    if (text[end] === "\n") end++;
+    parts.push(text.slice(pos, start));
+    pos = end;
   }
-  return groups;
+  parts.push(text.slice(pos));
+  return parts.join("");
 }
 
 function _newlines(text, a, b) {
@@ -1739,13 +1733,13 @@ function _collapseToBudget(text, budget) {
   if (_lineCount(text) <= budget) return text;
 
   // Pass 1: collapse undisplayed-data groups (outermost matches).
-  let groups = _parseGroups(text);
+  let groups = _parseGroups(text).filter((group) => group.close >= 0);
   let data = groups.filter((g) => UNDISPLAYED_DATA.has(g.word));
   data = data.filter((g) => !data.some((o) => o !== g && o.open < g.open && o.close > g.close));
   if (data.length) {
     text = _spliceCollapse(text, data);
     if (_lineCount(text) <= budget) return text;
-    groups = _parseGroups(text);
+    groups = _parseGroups(text).filter((group) => group.close >= 0);
   }
 
   // Pass 2: deepest-first. Pick the largest depth T whose collapse fits.
@@ -1771,30 +1765,19 @@ function _collapseToBudget(text, budget) {
 // on its own line. The original whitespace becomes the indent. String-/comment-
 // aware so `{`/`;` inside quotes or comments are left alone.
 function _breakLines(text) {
-  const n = text.length;
-  let out = "";
-  let i = 0;
-  const contentAfter = (k, stopBrace) => {
-    while (k < n && (text[k] === " " || text[k] === "\t")) k++;
-    return k < n && text[k] !== "\n" && (!stopBrace || text[k] !== "}");
-  };
-  while (i < n) {
-    const c = text[i];
-    const d = text[i + 1];
-    if (c === '"') {
-      out += c; i++;
-      while (i < n && text[i] !== '"') { if (text[i] === "\\") { out += text[i]; i++; } if (i < n) { out += text[i]; i++; } }
-      if (i < n) { out += text[i]; i++; }
-      continue;
-    }
-    if (c === "#" || (c === "/" && d === "/")) { while (i < n && text[i] !== "\n") { out += text[i]; i++; } continue; }
-    if (c === "/" && d === "*") { const j = text.indexOf("*/", i); const e = j < 0 ? n : j + 2; out += text.slice(i, e); i = e; continue; }
-    out += c;
-    i++;
-    if (c === "{" && contentAfter(i, false)) out += "\n";
-    else if (c === ";" && contentAfter(i, true)) out += "\n";
+  const parts = [];
+  let pos = 0;
+  for (const token of _sourceTokens(text)) {
+    if (token.kind !== "{" && token.kind !== ";") continue;
+    let after = token.end;
+    while (after < text.length && /[ \t]/.test(text[after])) after++;
+    if (after === text.length || /[\r\n]/.test(text[after])) continue;
+    if (token.kind === ";" && text[after] === "}") continue;
+    parts.push(text.slice(pos, token.end), "\n");
+    pos = token.end;
   }
-  return out;
+  parts.push(text.slice(pos));
+  return parts.join("");
 }
 
 async function showSource(cell, src, keep) {
@@ -1947,8 +1930,10 @@ document.getElementById("filter").addEventListener("input", (e) => {
   clearTimeout(filterTimer);
   const v = e.target.value;
   const request = ++filterRequest;
+  clearCellList();
   filterTimer = setTimeout(() => loadCells(v, request).catch(console.error), 200);
 });
+document.getElementById("cells-more").addEventListener("click", () => loadMoreCells().catch(console.error));
 
 loadMeta().catch((e) => (document.getElementById("lib-name").textContent = "error: " + e.message));
 loadCells("").catch((e) => console.error(e));

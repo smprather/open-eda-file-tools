@@ -99,6 +99,7 @@ pub struct Document {
     /// template name -> [variable_1, variable_2, variable_3] from
     /// `lu_table_template` / `power_lut_template` / `output_current_template`.
     pub templates: Vec<(String, [Option<String>; 3])>,
+    template_axes: Vec<[Vec<f64>; 3]>,
     /// Ordered library-group simple/complex attributes (technology, delay_model,
     /// nom_*, default_*, thresholds, …) — everything that isn't a sub-group.
     pub attributes: Vec<(String, String)>,
@@ -302,6 +303,7 @@ pub struct TimingTableData {
     pub axis_vars: [Option<String>; 3],
     pub reference_time: Option<f64>,
     pub vectors: Vec<TimingTableData>,
+    local_axes: [bool; 3],
 }
 
 #[doc(hidden)]
@@ -555,11 +557,11 @@ impl<'a> BoolParser<'a> {
     }
 
     pub fn parse_or(&mut self) -> Result<BoolExpr, String> {
-        let mut expr = self.parse_xor()?;
+        let mut expr = self.parse_and()?;
         loop {
             self.skip_ws();
             if self.consume('|') || self.consume('+') {
-                let right = self.parse_xor()?;
+                let right = self.parse_and()?;
                 expr = BoolExpr::Or(Box::new(expr), Box::new(right));
             } else {
                 return Ok(expr);
@@ -568,11 +570,11 @@ impl<'a> BoolParser<'a> {
     }
 
     pub fn parse_xor(&mut self) -> Result<BoolExpr, String> {
-        let mut expr = self.parse_and()?;
+        let mut expr = self.parse_not()?;
         loop {
             self.skip_ws();
             if self.consume('^') {
-                let right = self.parse_and()?;
+                let right = self.parse_not()?;
                 expr = BoolExpr::Xor(Box::new(expr), Box::new(right));
             } else {
                 return Ok(expr);
@@ -581,16 +583,16 @@ impl<'a> BoolParser<'a> {
     }
 
     pub fn parse_and(&mut self) -> Result<BoolExpr, String> {
-        let mut expr = self.parse_not()?;
+        let mut expr = self.parse_xor()?;
         loop {
             self.skip_ws();
             if self.consume('&') || self.consume('*') {
-                let right = self.parse_not()?;
+                let right = self.parse_xor()?;
                 expr = BoolExpr::And(Box::new(expr), Box::new(right));
             } else if self.at_primary_start() {
                 // Liberty Table 7-4: a space is AND, so `A B` == `A & B`. The
                 // suffix `'` is excluded below, so `A'B` parses as Not(A) & B.
-                let right = self.parse_not()?;
+                let right = self.parse_xor()?;
                 expr = BoolExpr::And(Box::new(expr), Box::new(right));
             } else {
                 return Ok(expr);
@@ -987,6 +989,7 @@ pub(crate) fn read_paren_args(d: &[u8], mut i: usize) -> (Vec<String>, usize) {
     i += 1; // past '('
     let mut args = Vec::new();
     let mut cur = String::new();
+    let mut has_value = false;
     while i < n {
         i = skip_trivia(d, i);
         if i >= n {
@@ -998,26 +1001,40 @@ pub(crate) fn read_paren_args(d: &[u8], mut i: usize) -> (Vec<String>, usize) {
                 break;
             }
             b',' => {
-                args.push(cur.trim().to_string());
-                cur.clear();
+                args.push(std::mem::take(&mut cur));
+                has_value = false;
                 i += 1;
             }
             b'"' | b'\'' => {
                 let end = skip_quoted(d, i);
-                cur.push_str(&String::from_utf8_lossy(
-                    &d[i + 1..end.saturating_sub(1).max(i + 1)],
-                ));
+                let inner = &d[i + 1..end.saturating_sub(1).max(i + 1)];
+                if inner.contains(&b'\\') {
+                    // Use the parser's decoding rules for escaped quotes and
+                    // line continuations while retaining the original offsets.
+                    if let Ok(mut lexer) = Lexer::new(Box::new(&d[i..end]))
+                        && let Ok(Some(Token {
+                            kind: TokenKind::Word(value),
+                            ..
+                        })) = lexer.next_token()
+                    {
+                        cur.push_str(&value);
+                    }
+                } else {
+                    cur.push_str(&String::from_utf8_lossy(inner));
+                }
+                has_value = true;
                 i = end;
             }
             _ => {
                 let end = skip_index_token(d, i);
                 append_bare_word(&mut cur, &d[i..end]);
+                has_value = true;
                 i = end;
             }
         }
     }
-    if !cur.trim().is_empty() || !args.is_empty() {
-        args.push(cur.trim().to_string());
+    if has_value {
+        args.push(cur);
     }
     (args, i)
 }
@@ -1146,12 +1163,14 @@ pub(crate) fn index_cells(d: &[u8]) -> LibraryScan {
     // Byte ranges of the top-level items that are not cells.
     let mut items: Vec<(usize, usize)> = Vec::new();
     let mut first_cell: Option<usize> = None;
+    let mut first_close: Option<usize> = None;
     while i < n {
         i = skip_trivia(d, i);
         if i >= n {
             break;
         }
         if d[i] == b'}' {
+            first_close.get_or_insert(i);
             i += 1; // library close or stray — keep scanning
             continue;
         }
@@ -1193,7 +1212,7 @@ pub(crate) fn index_cells(d: &[u8]) -> LibraryScan {
             i += 1;
         }
     }
-    let header_end = first_cell.unwrap_or(i);
+    let header_end = first_cell.or(first_close).unwrap_or(i);
     // The items before the first cell are part of the preamble already; only
     // the ones after it have to be collected separately.
     let late_items = match first_cell {
@@ -1225,7 +1244,14 @@ fn library_slice_parser(
     skip_tables: bool,
 ) -> Result<Parser<'static>, ParseError> {
     let mut buf = Vec::with_capacity(body.len() + 32);
-    buf.extend_from_slice(format!("library ({name}) {{\n").as_bytes());
+    buf.extend_from_slice(b"library (\"");
+    for byte in name.bytes() {
+        if matches!(byte, b'\\' | b'"') {
+            buf.push(b'\\');
+        }
+        buf.push(byte);
+    }
+    buf.extend_from_slice(b"\") {\n");
     buf.extend_from_slice(body);
     buf.extend_from_slice(b"\n}\n");
     Parser::new(Box::new(io::Cursor::new(buf)), None, skip_tables)
@@ -1269,7 +1295,11 @@ impl LibraryIndex {
         // and templates have to be applied to it here.
         if let Some(cell) = doc.cells.first_mut() {
             apply_units(std::slice::from_mut(cell), self.header.units);
-            resolve_axis_vars(std::slice::from_mut(cell), &self.header.templates);
+            resolve_table_templates(
+                std::slice::from_mut(cell),
+                &self.header.templates,
+                &self.header.template_axes,
+            );
         }
         doc.cells
             .into_iter()
@@ -1659,6 +1689,7 @@ pub(crate) struct LibraryUnits {
     capacitive_load_multiplier: Option<f64>,
     leakage_power: Option<String>,
     templates: Vec<(String, [Option<String>; 3])>,
+    template_axes: Vec<[Vec<f64>; 3]>,
     attributes: Vec<(String, String)>,
     operating_conditions: Vec<(String, Vec<(String, String)>)>,
     driver_waveforms: Vec<TimingTableData>,
@@ -1774,8 +1805,12 @@ impl<'a> Parser<'a> {
             units.leakage_power.as_deref(),
         );
         apply_units(&mut cells, unit_context);
-        resolve_axis_vars(&mut cells, &units.templates);
-        resolve_axis_vars_in(&mut units.driver_waveforms, &units.templates);
+        resolve_table_templates(&mut cells, &units.templates, &units.template_axes);
+        resolve_table_templates_in(
+            &mut units.driver_waveforms,
+            &units.templates,
+            &units.template_axes,
+        );
 
         Ok(Document {
             library_name,
@@ -1784,6 +1819,7 @@ impl<'a> Parser<'a> {
             time_unit: units.time,
             capacitive_load_unit: units.capacitive_load,
             templates: units.templates,
+            template_axes: units.template_axes,
             attributes: units.attributes,
             operating_conditions: units.operating_conditions,
             capacitive_load_multiplier: units.capacitive_load_multiplier,
@@ -1844,8 +1880,9 @@ impl<'a> Parser<'a> {
                         }
                         "lu_table_template" | "power_lut_template" | "output_current_template" => {
                             let tmpl_name = args.first().cloned().unwrap_or_default();
-                            let vars = self.parse_template_body()?;
+                            let (vars, axes) = self.parse_template_body()?;
                             units.templates.push((tmpl_name, vars));
+                            units.template_axes.push(axes);
                         }
                         "normalized_driver_waveform" => {
                             let tmpl = args.first().cloned();
@@ -2514,16 +2551,23 @@ impl<'a> Parser<'a> {
         Ok(attributes)
     }
 
-    /// Read `variable_1/2/3` from a lookup-table template group, skipping the
-    /// index rows. Returns the three axis variable names (any may be None).
-    pub fn parse_template_body(&mut self) -> Result<[Option<String>; 3], ParseError> {
+    /// Read the roles and default coordinates of a lookup-table template.
+    fn parse_template_body(&mut self) -> Result<([Option<String>; 3], [Vec<f64>; 3]), ParseError> {
         let mut vars: [Option<String>; 3] = [None, None, None];
+        let mut axes = [Vec::new(), Vec::new(), Vec::new()];
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
-                let _args = self.read_args(&item_name)?;
+                let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     self.skip_group_body()?;
+                } else if !self.skip_tables {
+                    match item_name.as_str() {
+                        "index_1" => axes[0] = parse_float_list(args.first()),
+                        "index_2" => axes[1] = parse_float_list(args.first()),
+                        "index_3" => axes[2] = parse_float_list(args.first()),
+                        _ => {}
+                    }
                 }
                 self.consume_symbol(b';')?;
             } else if self.consume_symbol(b':')? {
@@ -2538,7 +2582,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error_here("expected '(' or ':' in template body"));
             }
         }
-        Ok(vars)
+        Ok((vars, axes))
     }
 
     pub fn parse_timing_body(&mut self) -> Result<TimingArcData, ParseError> {
@@ -2692,9 +2736,7 @@ impl<'a> Parser<'a> {
         mut name: String,
         template: Option<String>,
     ) -> Result<TimingTableData, ParseError> {
-        let mut index_1 = Vec::new();
-        let mut index_2 = Vec::new();
-        let mut index_3 = Vec::new();
+        let mut axes = [None, None, None];
         let mut values = Vec::new();
         let mut reference_time = None;
         let mut vectors = Vec::new();
@@ -2715,9 +2757,9 @@ impl<'a> Parser<'a> {
                 } else {
                     self.consume_symbol(b';')?;
                     match item_name.as_str() {
-                        "index_1" => index_1 = parse_float_list(args.first()),
-                        "index_2" => index_2 = parse_float_list(args.first()),
-                        "index_3" => index_3 = parse_float_list(args.first()),
+                        "index_1" => axes[0] = Some(parse_float_list(args.first())),
+                        "index_2" => axes[1] = Some(parse_float_list(args.first())),
+                        "index_3" => axes[2] = Some(parse_float_list(args.first())),
                         "values" => values = parse_float_args(&args),
                         _ => {}
                     }
@@ -2735,6 +2777,8 @@ impl<'a> Parser<'a> {
                 return Err(self.error_here("expected '(' or ':' after table item name"));
             }
         }
+        let local_axes = axes.each_ref().map(Option::is_some);
+        let [index_1, index_2, index_3] = axes.map(Option::unwrap_or_default);
         Ok(TimingTableData {
             name,
             index_1,
@@ -2745,6 +2789,7 @@ impl<'a> Parser<'a> {
             axis_vars: [None, None, None],
             reference_time,
             vectors,
+            local_axes,
         })
     }
 
@@ -3751,71 +3796,95 @@ pub(crate) fn apply_units(cells: &mut [CellData], ctx: UnitContext) {
     }
 }
 
-/// Look up a table template by name and return its axis variable names.
-pub(crate) fn template_vars(
-    templates: &[(String, [Option<String>; 3])],
-    name: &Option<String>,
-) -> Option<[Option<String>; 3]> {
-    let name = name.as_ref()?;
-    templates
-        .iter()
-        .find(|(template, _)| template == name)
-        .map(|(_, vars)| vars.clone())
-}
-
-/// Resolve the axis variable names of every table in a list (recursively, so
-/// CCS `vector` sub-tables are covered too).
-pub(crate) fn resolve_axis_vars_in(
+/// Resolve roles and inherited coordinates, including CCS vector sub-tables.
+fn resolve_table_templates_in(
     tables: &mut [TimingTableData],
     templates: &[(String, [Option<String>; 3])],
+    template_axes: &[[Vec<f64>; 3]],
 ) {
-    for table in tables.iter_mut() {
-        table.axis_vars = template_vars(templates, &table.template).unwrap_or([None, None, None]);
-        resolve_axis_vars_in(&mut table.vectors, templates);
+    for table in tables {
+        if let Some(name) = &table.template
+            && let Some(position) = templates.iter().position(|(template, _)| template == name)
+        {
+            table.axis_vars = templates[position].1.clone();
+            // A wave container's coordinates belong to its individual vectors.
+            let wave_container = !table.vectors.is_empty()
+                || (table.name.starts_with("output_current_")
+                    && table.values.is_empty()
+                    && !table.local_axes.contains(&true));
+            if !wave_container {
+                let axes = [&mut table.index_1, &mut table.index_2, &mut table.index_3];
+                for (index, axis) in axes.into_iter().enumerate() {
+                    if !table.local_axes[index] {
+                        axis.clone_from(&template_axes[position][index]);
+                    }
+                }
+            }
+        }
+        resolve_table_templates_in(&mut table.vectors, templates, template_axes);
     }
 }
 
-/// Resolve the axis variable names of every table reachable from the cells.
-pub(crate) fn resolve_axis_vars(
+/// Resolve the template of every table reachable from the cells.
+fn resolve_table_templates(
     cells: &mut [CellData],
     templates: &[(String, [Option<String>; 3])],
+    template_axes: &[[Vec<f64>; 3]],
 ) {
-    pub fn resolve_arcs(arcs: &mut [TimingArcData], templates: &[(String, [Option<String>; 3])]) {
-        for arc in arcs.iter_mut() {
-            resolve_axis_vars_in(&mut arc.tables, templates);
-            for stage in arc.ccsn_stages.iter_mut() {
+    fn resolve_arcs(
+        arcs: &mut [TimingArcData],
+        templates: &[(String, [Option<String>; 3])],
+        template_axes: &[[Vec<f64>; 3]],
+    ) {
+        for arc in arcs {
+            resolve_table_templates_in(&mut arc.tables, templates, template_axes);
+            for stage in &mut arc.ccsn_stages {
                 if let Some(table) = stage.dc_current.as_mut() {
-                    table.axis_vars =
-                        template_vars(templates, &table.template).unwrap_or([None, None, None]);
-                    resolve_axis_vars_in(&mut table.vectors, templates);
+                    resolve_table_templates_in(
+                        std::slice::from_mut(table),
+                        templates,
+                        template_axes,
+                    );
                 }
-                resolve_axis_vars_in(&mut stage.output_voltage_rise, templates);
-                resolve_axis_vars_in(&mut stage.output_voltage_fall, templates);
+                resolve_table_templates_in(
+                    &mut stage.output_voltage_rise,
+                    templates,
+                    template_axes,
+                );
+                resolve_table_templates_in(
+                    &mut stage.output_voltage_fall,
+                    templates,
+                    template_axes,
+                );
             }
         }
     }
-    pub fn resolve_pins(pins: &mut [PinData], templates: &[(String, [Option<String>; 3])]) {
-        for pin in pins.iter_mut() {
-            resolve_arcs(&mut pin.timing_arcs, templates);
-            for group in pin.internal_powers.iter_mut() {
-                resolve_axis_vars_in(&mut group.tables, templates);
+    fn resolve_pins(
+        pins: &mut [PinData],
+        templates: &[(String, [Option<String>; 3])],
+        template_axes: &[[Vec<f64>; 3]],
+    ) {
+        for pin in pins {
+            resolve_arcs(&mut pin.timing_arcs, templates, template_axes);
+            for group in &mut pin.internal_powers {
+                resolve_table_templates_in(&mut group.tables, templates, template_axes);
             }
         }
     }
-    for cell in cells.iter_mut() {
-        resolve_pins(&mut cell.pins, templates);
-        for bus in cell.buses.iter_mut() {
-            resolve_arcs(&mut bus.timing_arcs, templates);
-            resolve_pins(&mut bus.pins, templates);
+    for cell in cells {
+        resolve_pins(&mut cell.pins, templates, template_axes);
+        for bus in &mut cell.buses {
+            resolve_arcs(&mut bus.timing_arcs, templates, template_axes);
+            resolve_pins(&mut bus.pins, templates, template_axes);
         }
-        for bundle in cell.bundles.iter_mut() {
-            resolve_arcs(&mut bundle.timing_arcs, templates);
-            resolve_pins(&mut bundle.pins, templates);
+        for bundle in &mut cell.bundles {
+            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes);
+            resolve_pins(&mut bundle.pins, templates, template_axes);
         }
-        for dynamic in cell.dynamic_currents.iter_mut() {
-            for group in dynamic.switching_groups.iter_mut() {
-                for current in group.pg_currents.iter_mut() {
-                    resolve_axis_vars_in(&mut current.vectors, templates);
+        for dynamic in &mut cell.dynamic_currents {
+            for group in &mut dynamic.switching_groups {
+                for current in &mut group.pg_currents {
+                    resolve_table_templates_in(&mut current.vectors, templates, template_axes);
                 }
             }
         }

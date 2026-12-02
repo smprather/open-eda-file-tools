@@ -662,6 +662,90 @@ def test_clock_data_command_reports(design, tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
+def test_windows_export_rejects_source_aliases(tmp_path: Path, alias: str) -> None:
+    from def_tools.otd import write_otd_windows_csv
+
+    source = tmp_path / "source.otd"
+    contents = b"otd 1\nn clk c\nend 1 0 0\n"
+    source.write_bytes(contents)
+    target = tmp_path / "windows.csv"
+    if alias == "same":
+        target = source
+    elif alias == "hardlink":
+        target.hardlink_to(source)
+    else:
+        target.symlink_to(source)
+    with pytest.raises(OSError, match="same file"):
+        write_otd_windows_csv(source, target)
+    assert source.read_bytes() == target.read_bytes() == contents
+    result = CliRunner().invoke(cli.main, [
+        "clock-data", "--source", str(source), "--report", "windows", "--output", str(target)
+    ])
+    assert result.exit_code != 0 and "same file" in result.output
+    assert source.read_bytes() == contents
+
+
+def test_windows_export_preserves_destination_on_late_failure(tmp_path: Path) -> None:
+    from def_tools.otd import write_otd_windows_csv
+
+    source = tmp_path / "source.otd"
+    source.write_text("otd 1\nn clk c\nn data d\nend 3 0 0\n")
+    target = tmp_path / "windows.csv"
+    target.write_bytes(b"published\n")
+    with pytest.raises(ValueError, match="does not match"):
+        write_otd_windows_csv(source, target)
+    assert target.read_bytes() == b"published\n"
+    assert set(tmp_path.iterdir()) == {source, target}
+
+
+def test_windows_export_preserves_existing_file_permissions(tmp_path: Path) -> None:
+    import os
+
+    if os.name != "posix":
+        pytest.skip("checks POSIX file permissions")
+    source, target = tmp_path / "source.otd", tmp_path / "windows.csv"
+    source.write_text("otd 1\nn clk c\nend 1 0 0\n")
+    target.touch(mode=0o600)
+    assert write_otd_windows_csv(source, target) == 1
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_windows_cli_streams_without_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd, compressed: bool
+) -> None:
+    import gzip
+
+    contents = b"otd 1\nn clk c\nend 1 0 0\n"
+    source = tmp_path / "source.data"
+    source.write_bytes(gzip.compress(contents) if compressed else contents)
+    target = tmp_path / "windows.csv"
+    args = ["clock-data", "--source", f"otd:{source}", "--report", "windows", "--threads", "1"]
+
+    def fail(_source):
+        pytest.fail("windows must not build a clock-role summary")
+
+    monkeypatch.setattr(cli, "read_clock_data", fail)
+    runner = CliRunner()
+    file_result = runner.invoke(cli.main, [*args, "--output", str(target)])
+    assert file_result.exit_code == 0, file_result.output
+    stream_result = runner.invoke(cli.main, args)
+    assert stream_result.exit_code == 0, stream_result.output
+    assert capfd.readouterr().out.encode() == target.read_bytes()
+    assert target.read_bytes().splitlines()[1].startswith(b"net,,clk,c,")
+
+
+@pytest.mark.parametrize("body", ["n clk c\nn clk d\nend 2 0 0", "end 0 0 0"])
+def test_windows_cli_validates_objects(tmp_path: Path, body: str) -> None:
+    source = tmp_path / "source.otd"
+    source.write_text(f"otd 1\n{body}\n")
+    result = CliRunner().invoke(cli.main, [
+        "clock-data", "--source", str(source), "--report", "windows"
+    ])
+    assert result.exit_code == 4
+
+
 ESCAPED_DEF = r"""VERSION 5.8 ;
 DESIGN d ;
 UNITS DISTANCE MICRONS 1000 ;

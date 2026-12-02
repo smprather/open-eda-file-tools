@@ -326,14 +326,18 @@ fn summary_mode(mode: &str) -> SummaryMode {
 #[pyfunction]
 #[pyo3(signature = (path, keep_entries=true, mode="auto"))]
 fn parse_pex(py: Python<'_>, path: PathBuf, keep_entries: bool, mode: &str) -> PyResult<PexFile> {
-    if mode == "stream" && keep_entries {
+    let mode = summary_mode(mode);
+    if mode == SummaryMode::Stream && keep_entries {
         return Err(PyRuntimeError::new_err(
-            "mode='stream' returns summaries only; use keep_entries=false",
+            "mode='stream' requires keep_entries=false",
         ));
     }
-    py.detach(|| pex::parse(&path, keep_entries))
-        .map(PexFile)
-        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+    py.detach(|| match mode {
+        SummaryMode::Parallel => pex::parse(&path, keep_entries),
+        SummaryMode::Stream => pex::parse_streaming(&path),
+    })
+    .map(PexFile)
+    .map_err(|err| PyRuntimeError::new_err(err.to_string()))
 }
 
 #[pyfunction]
@@ -342,6 +346,24 @@ fn pex_summaries(py: Python<'_>, path: PathBuf, mode: &str) -> PyResult<Vec<PexS
     let mode = summary_mode(mode);
     py.detach(|| pex::summaries(&path, mode).map(|nets| nets.into_iter().map(PexSummary).collect()))
         .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+}
+
+#[pyfunction]
+fn _pex_summaries_with_header(
+    py: Python<'_>,
+    path: PathBuf,
+    mode: &str,
+) -> PyResult<(PexHeader, Vec<PexSummary>)> {
+    let mode = summary_mode(mode);
+    py.detach(|| {
+        pex::summaries_with_header(&path, mode).map(|(header, nets)| {
+            (
+                PexHeader(header),
+                nets.into_iter().map(PexSummary).collect(),
+            )
+        })
+    })
+    .map_err(|err| PyRuntimeError::new_err(err.to_string()))
 }
 
 #[pyfunction]
@@ -371,6 +393,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PexHistogram>()?;
     m.add_function(wrap_pyfunction!(parse_pex, m)?)?;
     m.add_function(wrap_pyfunction!(pex_summaries, m)?)?;
+    m.add_function(wrap_pyfunction!(_pex_summaries_with_header, m)?)?;
     m.add_function(wrap_pyfunction!(pex_histogram, m)?)?;
     m.add_function(wrap_pyfunction!(pex_header, m)?)?;
     Ok(())

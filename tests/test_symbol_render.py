@@ -7,6 +7,33 @@ import textwrap
 import pytest
 
 
+def test_logic_symbol_xor_precedes_and():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for symbol renderer smoke test")
+    script = r"""
+      const assert = require("node:assert/strict");
+      const fs = require("node:fs");
+      const vm = require("node:vm");
+      const context = { window: {} };
+      vm.runInNewContext(fs.readFileSync("viewer/static/symbol.js", "utf8"), context);
+      const svg = expr => context.window.functionToSvg(expr, "Y");
+      (async () => {
+        const { parse } = await import("./logic2svg/src/parse.js");
+        for (const expr of ["A & B ^ C", "A B ^ C"]) {
+          assert.deepEqual(parse(expr), parse("A & (B ^ C)"));
+          assert.equal(svg(expr), svg("A & (B ^ C)"));
+          assert.notEqual(svg(expr), svg("(A & B) ^ C"));
+        }
+      })().catch(err => { console.error(err); process.exitCode = 1; });
+    """
+    result = subprocess.run(
+        [node, "-e", script], cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_logic_symbol_bubbles_stay_small():
     node = shutil.which("node")
     if node is None:

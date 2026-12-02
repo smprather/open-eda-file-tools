@@ -42,7 +42,6 @@ struct LocalInstance {
 struct Source {
     path: PathBuf,
     scanner: DefScanner,
-    declared: usize,
     die: Option<Bounds>,
 }
 
@@ -123,17 +122,14 @@ pub fn read_def_hierarchy(
     for Source {
         path,
         mut scanner,
-        declared,
         die,
     } in sources
     {
         let scale = common_dbu / scanner.dbu_per_micron;
         let mut instances = Vec::new();
-        let mut seen = 0;
         for_each_batch(
             || scanner.next_batch(BATCH_SIZE),
             |records, overlapped| {
-                seen += records.len();
                 let rows = crate::threads::install_for(overlapped, || {
                     parse_components_scaled(&records, &macros, scale)
                 })?;
@@ -147,16 +143,6 @@ pub fn read_def_hierarchy(
             },
         )
         .map_err(|err| format!("{}: {err}", path.display()))?;
-        if !scanner.closed_components || seen != declared {
-            if !scanner.closed_components {
-                return Err(format!("{}: missing END COMPONENTS", path.display()).into());
-            }
-            return Err(format!(
-                "{}: COMPONENTS declares {declared} records but contains {seen}",
-                path.display()
-            )
-            .into());
-        }
         definitions.push(Definition {
             path,
             die,
@@ -192,7 +178,7 @@ fn open_source(
         }
     };
     let mut die = None;
-    let (scanner, declared) = DefScanner::from_reader(reader, Some(&mut die)).map_err(context)?;
+    let scanner = DefScanner::from_reader(reader, Some(&mut die)).map_err(context)?;
     if scanner.dbu_per_micron <= 0 {
         return Err(context(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -204,7 +190,6 @@ fn open_source(
     sources.push(Source {
         path: path.to_path_buf(),
         scanner,
-        declared: declared.unwrap(),
         die,
     });
     Ok(index)

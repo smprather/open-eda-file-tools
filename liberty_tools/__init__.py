@@ -14,6 +14,7 @@ from .comparison import (
     Comparison,
     MalformedTable,
     UnitMismatch,
+    WaveformMismatch,
     compare,
 )
 
@@ -1188,7 +1189,7 @@ class TimingTable:
 
     @property
     def template(self) -> str | None:
-        """Lookup-table template name from the group header (axis variables)."""
+        """Template that supplies axis variables and omitted axes."""
         return self._native.template
 
     def axis_roles(self) -> list[str | None]:
@@ -1400,6 +1401,7 @@ __all__ = [
     "TimingArc",
     "TimingTable",
     "UnitMismatch",
+    "WaveformMismatch",
     "compare",
     "parse_file",
 ]

@@ -23,7 +23,8 @@ $slave eval {
     proc get_pins {args} { collect pin {*}$args }
     proc get_nets {args} { collect net {*}$args }
     proc get_cells {args} { collect cell {*}$args }
-    proc get_clocks {args} { collect clock {*}$args }
+    # Mark clock objects so a bare name such as clock:main stays a literal.
+    proc get_clocks {args} { collect \u001fclock {*}$args }
     proc create_clock {args} { ::record create_clock {*}$args; return {} }
     proc create_generated_clock {args} { ::record create_generated_clock {*}$args; return {} }
 }
@@ -35,20 +36,26 @@ set failed [catch {
 } result]
 
 # The protocol uses ASCII counts and length-prefixed UTF-8 strings. Forward
-# raw words and any symbolic endpoint lists separately so Rust can consume
-# Tcl collections without interpreting Tcl quoting or splitting endpoint names.
+# raw words and symbolic object lists separately so Rust can consume Tcl
+# collections without interpreting Tcl quoting or splitting object names.
 fconfigure stdout -translation binary
 proc field {text} {
     set bytes [encoding convertto utf-8 $text]
     puts [string length $bytes]
     puts -nonewline $bytes
 }
-proc endpoints {word} {
+proc objects {word} {
     if {[string first : $word] < 0 || [catch {llength $word}]} { return {} }
-    foreach endpoint $word {
-        if {![regexp {^(port|pin|net|cell):} $endpoint]} { return {} }
+    set result {}
+    foreach object $word {
+        if {![regexp {^(port|pin|net|cell|\u001fclock):} $object]} { return {} }
+        lappend result [display_word $object]
     }
-    return $word
+    return $result
+}
+proc display_word {word} {
+    # Keep the public raw-record spelling used by earlier evaluators.
+    return [string map [list \u001fclock: clock:] $word]
 }
 
 if {$failed} {
@@ -61,8 +68,8 @@ puts [llength $records]
 foreach row $records {
     puts [llength $row]
     foreach word $row {
-        field $word
-        set members [endpoints $word]
+        field [display_word $word]
+        set members [objects $word]
         puts [llength $members]
         foreach member $members { field $member }
     }

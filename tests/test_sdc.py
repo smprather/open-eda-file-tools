@@ -84,6 +84,26 @@ def test_generated_clock_derives_its_period(tmp_path: Path) -> None:
     )
 
 
+def test_generated_clock_symbolic_master_and_duty_cycle(tmp_path: Path) -> None:
+    path = write_sdc(
+        tmp_path,
+        "create_clock -name first -period 10 [get_ports clk]\n"
+        "create_clock -name second -period 20 [get_ports clk]\n"
+        "create_generated_clock -source [get_ports clk] "
+        "-master_clock [get_clocks second] -divide_by 2 [get_pins div/Q]\n"
+        "create_generated_clock -master_clock second -multiply_by 2 "
+        "-duty_cycle 50 [get_pins mul/Q]\n",
+    )
+
+    divided, multiplied = clocks(path)[2:]
+
+    assert (divided.generated_from, divided.period) == ("second", 40.0)
+    assert (multiplied.name, multiplied.generated_from, multiplied.period) == (
+        "mul/Q", "second", 10.0,
+    )
+    assert multiplied.sources == ("pin:mul/Q",)
+
+
 def test_unknown_commands_do_not_abort_the_run(tmp_path: Path) -> None:
     path = write_sdc(
         tmp_path,
@@ -191,6 +211,69 @@ def test_clock_cells_trace_forward_to_sequential_endpoints(tmp_path: Path) -> No
 
     assert [clock.name for clock in result.clocks] == ["clk"]
     assert result.cells == ("u1", "u2")
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("get_ports cl*", ("u1", "u2")),
+    ("get_nets cl?", ("u1", "u2")),
+    ("get_pins u?/A", ("u1", "u2")),
+    ("get_pins u?.A", ("u1", "u2")),
+    ("get_pins *", ("u1", "u2")),
+    ("get_cells u?", ("u2",)),
+    ("get_nets u*", ()),
+    ("get_ports n*", ()),
+])
+def test_clock_cells_expands_only_the_requested_object_kind(tmp_path: Path, query, expected):
+    from sdc_tools import clock_cells
+
+    design = tmp_path / "trace.def"
+    design.write_text(TRACE_DEF, encoding="utf-8")
+    liberty = tmp_path / "trace.lib"
+    liberty.write_text(TRACE_LIB, encoding="utf-8")
+    sdc = write_sdc(tmp_path, f"create_clock -period 10 [{query}]\n")
+    command, pattern = query.split()
+    assert clocks(sdc)[0].sources == (f"{command.removeprefix('get_').removesuffix('s')}:{pattern}",)
+    assert clock_cells(design, [liberty], sdc).cells == expected
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("get_ports cl*", ("core\\/u1", "u2", "u4")),
+    ("get_ports {clk[0]}", ("core\\/u1", "u2")),
+    ("get_ports {clk[*]}", ("core\\/u1", "u2", "u4")),
+    ("get_ports {clk[2]}", ()),
+    ("get_ports {{literal\\*}}", ("u4",)),
+    ("get_ports {absent*}", ()),
+    ("get_ports fallback", ("u4",)),
+    ("get_pins {{core\\/u1/A\\/EN}}", ("core\\/u1", "u2")),
+    ("get_pins {{core\\/u?/A\\/E?}}", ("core\\/u1", "u2")),
+])
+def test_clock_root_patterns_respect_escapes_and_bus_indices(tmp_path: Path, query, expected):
+    from sdc_tools import clock_cells
+
+    design = tmp_path / "trace.def"
+    design.write_text(r"""
+VERSION 5.8 ;
+DESIGN trace ;
+COMPONENTS 5 ;
+  - core\/u1 BUFX + PLACED ( 0 0 ) N ;
+  - u2 GATEX + PLACED ( 0 0 ) N ;
+  - u3 DFFX + PLACED ( 0 0 ) N ;
+  - u4 BUFX + PLACED ( 0 0 ) N ;
+  - u5 DFFX + PLACED ( 0 0 ) N ;
+END COMPONENTS
+NETS 5 ;
+  - core_clk ( PIN clk\[0\] ) ( core\/u1 A\/EN ) ;
+  - n1 ( core\/u1 X ) ( u2 A ) ;
+  - n2 ( u2 X ) ( u3 CK ) ;
+  - fallback ( PIN clk\[1\] ) ( PIN literal\* ) ( u4 A\/EN ) ;
+  - absent* ( u4 X ) ( u5 CK ) ;
+END NETS
+END DESIGN
+""", encoding="utf-8")
+    liberty = tmp_path / "trace.lib"
+    liberty.write_text(TRACE_LIB.replace('pin (A)', 'pin ("A/EN")', 1), encoding="utf-8")
+    sdc = write_sdc(tmp_path, f"create_clock -period 10 [{query}]\n")
+    assert clock_cells(design, [liberty], sdc).cells == expected
 
 
 def test_clock_cells_cli_writes_lines(tmp_path: Path) -> None:

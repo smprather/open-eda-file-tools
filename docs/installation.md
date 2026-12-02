@@ -48,6 +48,10 @@ rebuilds; Liberty parsing is about 5% slower). Wheel builds (`uv build --wheel`,
 `uv tool install .`, `pip install .`) set `profile = "dist"` in
 `[tool.maturin]` and build with fat LTO, which is slower to link.
 
+The source archive includes the Cargo lockfile, offline source configuration,
+and complete vendored Rust dependencies. CI builds a wheel from an extracted
+archive with an empty Cargo home and Cargo network access disabled.
+
 ## Verify
 
 ```bash

@@ -78,6 +78,61 @@ def test_index_agrees_with_a_full_parse_on_late_items(tmp_path: Path):
     ).axis_roles()
 
 
+@pytest.mark.parametrize("local_axis", ["", 'index_2 ("30, 40");'])
+def test_late_template_axes_inherit_independently(tmp_path: Path, local_axis: str):
+    path = tmp_path / "inherited.lib"
+    path.write_text(
+        LATE_ITEMS.replace('index_1 ("1, 2");', "")
+        .replace('index_2 ("3, 4");', local_axis)
+        .replace('values ("0.1, 0.2", "0.3, 0.4");', 'values ("10, 20", "30, 40");')
+        .replace("variable_1 :", 'index_1 ("1, 2"); index_2 ("3, 4"); variable_1 :'),
+        encoding="utf-8",
+    )
+
+    for library in (
+        lt.LibraryIndex.open(path),
+        lt.parse_file(path),
+        lt.parse_file(path, cells=["u1"]),
+    ):
+        table = library.cell("u1").pin("z").timing_arcs()[0].table("cell_rise")
+        assert table.index_1 == [1, 2]
+        assert table.index_2 == ([30, 40] if local_axis else [3, 4])
+        assert table.lookup(index_1=2, index_2=40 if local_axis else 4) == 40
+
+
+def test_index_decodes_quoted_names_like_the_parser(tmp_path: Path):
+    path = tmp_path / "quoted.lib"
+    path.write_bytes(
+        b'library ("process slow \\"corner\\"") {\n'
+        b'  cell ("IN\\\r\nV") { area : 1; }\n'
+        b'  cell ("INV") { area : 2; }\n'
+        b'  cell (\'escaped \\\'quote\') { area : 3; }\n'
+        b'  cell ("  padded  ") { area : 4; }\n'
+        b'  cell ("BUF\\\n2") { area : 5; }\n'
+        b'}\n'
+    )
+
+    full = lt.parse_file(path)
+    index = lt.LibraryIndex.open(path)
+    assert index.library_name == full.library_name == 'process slow "corner"'
+    assert index.cell_names() == ["INV", "escaped 'quote", "  padded  ", "BUF2"]
+    assert index.cell("INV").area == 2
+    assert index.cell_source("INV") == 'cell ("INV") { area : 2; }'
+    assert index.cell_source("BUF2") == 'cell ("BUF\\\n2") { area : 5; }'
+    for name in index.cell_names():
+        assert index.cell(name).name == full.cell(name).name == name
+        assert index.cell_source(name).startswith("cell (")
+
+
+def test_index_opens_quoted_library_without_cells(tmp_path: Path):
+    path = tmp_path / "empty.lib"
+    path.write_text('library ("process slow corner") { time_unit : "1ns"; }', encoding="utf-8")
+    index = lt.LibraryIndex.open(path)
+    assert index.library_name == "process slow corner"
+    assert index.cell_names() == []
+    assert index.time_unit == "1ns"
+
+
 def test_index_templates_keep_declaration_order(tmp_path: Path):
     names = ["zeta", "mid", "alpha", "tpl_9", "beta", "omega", "gamma"]
     body = "".join(

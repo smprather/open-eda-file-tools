@@ -780,7 +780,13 @@ fn to_py_err<E: ToString>(err: E) -> PyErr {
     PyRuntimeError::new_err(err.to_string())
 }
 
+#[pyfunction]
+fn _def_instance_header(py: Python<'_>, path: PathBuf) -> PyResult<(Option<i64>, Option<usize>)> {
+    Ok(py.detach(|| core_def::instance_export_header(&path))?)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_def_instance_header, m)?)?;
     m.add_class::<InstanceBBox>()?;
     m.add_class::<InstanceBBoxIter>()?;
     m.add_class::<DefHierarchy>()?;

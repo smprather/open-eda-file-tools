@@ -384,17 +384,16 @@ fn scan(
                     floorplan.dbu_per_micron,
                 )?;
                 let mut batch = Vec::with_capacity(BATCH_SIZE);
-                while let Some(offset) = next_record(&mut lexer, "COMPONENTS")? {
-                    let mut bytes = Vec::with_capacity(96);
-                    bytes.push(b'-');
-                    lexer.read_until_semicolon(&mut bytes)?;
-                    batch.push(RawRecord { bytes, offset });
-                    if batch.len() == BATCH_SIZE {
-                        instances.extend(process_record_batch(&batch, &macros)?);
-                        batch.clear();
+                loop {
+                    let closed = fill_component_batch(&mut lexer, &mut batch);
+                    // If framing failed, parse the records that preceded it
+                    // before reporting the scanner error.
+                    instances.extend(process_record_batch(&batch, &macros)?);
+                    if closed? {
+                        break;
                     }
+                    batch.clear();
                 }
-                instances.extend(process_record_batch(&batch, &macros)?);
             } else {
                 while next_record(&mut lexer, "COMPONENTS")?.is_some() {
                     lexer.skip_until_semicolon()?;
@@ -470,6 +469,24 @@ fn scan(
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Frame one batch, leaving any complete records available on failure.
+/// True means `END COMPONENTS` has been consumed.
+fn fill_component_batch<R: Read>(
+    lexer: &mut Lexer<R>,
+    batch: &mut Vec<RawRecord>,
+) -> io::Result<bool> {
+    while batch.len() < BATCH_SIZE {
+        let Some(offset) = next_record(lexer, "COMPONENTS")? else {
+            return Ok(true);
+        };
+        let mut bytes = Vec::with_capacity(96);
+        bytes.push(b'-');
+        lexer.read_until_semicolon(&mut bytes)?;
+        batch.push(RawRecord { bytes, offset });
+    }
+    Ok(false)
 }
 
 fn section_count<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<usize> {
@@ -571,7 +588,7 @@ fn read_layer_width(tokens: &mut ByteTokens<'_>) -> io::Result<i64> {
             return tokens
                 .next_with_start()
                 .filter(|&(_, _, quoted)| !quoted)
-                .and_then(|(_, value, _)| parse_rule_width(value))
+                .and_then(|(_, value, _)| parse_width(value))
                 .ok_or_else(|| invalid("invalid WIDTH in DEF layer rule"));
         }
         if token == b"+" {
@@ -591,11 +608,11 @@ fn read_layer_width(tokens: &mut ByteTokens<'_>) -> io::Result<i64> {
     Err(invalid("missing WIDTH in DEF layer rule"))
 }
 
-fn parse_rule_width(token: &[u8]) -> Option<i64> {
+pub(super) fn parse_width(token: &[u8]) -> Option<i64> {
     if let Some(width) = super::parse_i64_bytes(token) {
         return (width >= 0).then_some(width);
     }
-    // The reference reader accepts decimal WIDTHs in DEF layer rules.
+    // The reference reader rounds decimal widths to the nearest DBU.
     let width = std::str::from_utf8(token).ok()?.parse::<f64>().ok()?;
     let rounded = width.round();
     (width >= 0.0 && rounded < i64::MAX as f64).then_some(rounded as i64)

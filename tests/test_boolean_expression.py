@@ -5,6 +5,7 @@ accessors that surface parsed Liberty boolean fields.
 sum-of-minterms over the support, so equality means logical equivalence.
 """
 
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,15 @@ def test_eval():
     assert B("A ^ B").eval(A=True, B=False) is True
     assert B("A").eval({}) is False  # missing var defaults false
     assert B("A | B").eval({"A": False, "B": True, "Z": True}) is True  # extra ignored
+
+
+@pytest.mark.parametrize(("a", "b", "c"), product((False, True), repeat=3))
+def test_xor_binds_before_explicit_and_implicit_and(a, b, c):
+    values = {"A": a, "B": b, "C": c}
+    expected = a and (b ^ c)
+    assert B("A & B ^ C").eval(values) == expected
+    assert B("A B ^ C").eval(values) == expected
+    assert B("A & B ^ C").eval(values) == B("A & (B ^ C)").eval(values)
 
 
 def test_implies():

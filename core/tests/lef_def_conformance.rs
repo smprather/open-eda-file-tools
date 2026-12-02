@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use open_eda_file_tools_core::def;
+use open_eda_file_tools_core::{def, lef};
 
 fn fixture(text: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -18,6 +18,39 @@ fn fixture(text: &str) -> PathBuf {
     ));
     std::fs::write(&path, text).unwrap();
     path
+}
+
+#[test]
+fn lef_readers_find_macros_at_top_level_statement_boundaries() {
+    let path = fixture(
+        r#"
+VERSION 5.8 ;
+LAYER MACRO
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.2 ;
+  PITCH 1 ;
+END MACRO
+BEGINEXT "producer"
+  MACRO PHANTOM
+    SIZE 2 BY 2 ;
+  END PHANTOM
+ENDEXT
+MACRO CELL
+  SIZE 2 BY 3 ;
+END CELL
+END LIBRARY
+"#,
+    );
+    let paths = std::slice::from_ref(&path);
+    let full = lef::parse_cell_lef(paths).unwrap();
+    let metadata = lef::parse_cell_lef_metadata(paths, false).unwrap();
+    for library in [full, metadata] {
+        assert_eq!(library.macros().len(), 1);
+        let cell = library.macro_by_name("CELL").unwrap();
+        assert_eq!((cell.width, cell.height), (2.0, 3.0));
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

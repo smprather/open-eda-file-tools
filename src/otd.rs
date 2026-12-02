@@ -24,17 +24,18 @@
 //! refers to another, so the reader cuts the input into blocks at group
 //! boundaries and parses the blocks in parallel.
 
-use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::lef::open_input;
+use open_eda_file_tools_core::publication::StagingDir;
 
 pub const OTD_VERSION: &str = "1";
 /// Target size of one parallel parse block.
@@ -914,7 +915,8 @@ struct CsvBlock {
     prefix: String,
     pending: bool,
     rows: u64,
-    windows: u64,
+    nets: Vec<Box<str>>,
+    instances: Vec<Box<str>>,
 }
 
 impl CsvBlock {
@@ -946,17 +948,20 @@ impl CsvBlock {
 
 impl Sink for CsvBlock {
     fn net(&mut self, name: &str, role: &str, attrs: &Attrs<'_>) {
+        self.nets.push(name.into());
         self.start("net", "", name, role, attrs);
     }
 
-    fn pin(&mut self, instance: &str, _first: bool, pin: &str, role: &str, attrs: &Attrs<'_>) {
+    fn pin(&mut self, instance: &str, first: bool, pin: &str, role: &str, attrs: &Attrs<'_>) {
+        if first {
+            self.instances.push(instance.into());
+        }
         self.start("pin", instance, pin, role, attrs);
     }
 
     fn window(&mut self, window: &Window<'_>) {
         use std::fmt::Write as _;
         self.pending = false;
-        self.windows += 1;
         self.text.push_str(&self.prefix);
         self.text.push(',');
         if let Some(clock) = window.clock {
@@ -987,7 +992,11 @@ impl Sink for CsvBlock {
     }
 }
 
-fn write_windows_csv<W: Write>(path: &Path, mut out: W) -> Result<u64, OtdError> {
+fn write_windows_csv<W: Write>(
+    path: &Path,
+    mut out: W,
+    require_objects: bool,
+) -> Result<u64, OtdError> {
     let io_err = |err: io::Error| OtdError::Io(err.to_string());
     let mut head = String::from("kind,instance,name,role,object_attrs,clock,edge,window_role");
     for column in WINDOW_COLUMNS.iter().chain(&RANGE_ATTRS) {
@@ -997,11 +1006,37 @@ fn write_windows_csv<W: Write>(path: &Path, mut out: W) -> Result<u64, OtdError>
     head.push_str(",window_attrs\n");
     out.write_all(head.as_bytes()).map_err(io_err)?;
     let mut rows = 0u64;
+    let mut nets = HashSet::<Box<str>>::new();
+    let mut instances = HashSet::<Box<str>>::new();
     parse_otd(path, |mut block: CsvBlock| {
+        for name in block.nets.drain(..) {
+            if nets.contains(name.as_ref()) {
+                return Err(OtdError::Malformed(format!(
+                    "{}: net `{name}` is declared more than once",
+                    path.display()
+                )));
+            }
+            nets.insert(name);
+        }
+        for name in block.instances.drain(..) {
+            if instances.contains(name.as_ref()) {
+                return Err(OtdError::Malformed(format!(
+                    "{}: instance `{name}` has more than one `i` group",
+                    path.display()
+                )));
+            }
+            instances.insert(name);
+        }
         block.flush_pending();
         rows += block.rows;
         out.write_all(block.text.as_bytes()).map_err(io_err)
     })?;
+    if require_objects && rows == 0 {
+        return Err(OtdError::Malformed(format!(
+            "{}: the source describes no net, pin or instance, so nothing can be classified",
+            path.display()
+        )));
+    }
     out.flush().map_err(io_err)?;
     Ok(rows)
 }
@@ -1016,13 +1051,77 @@ fn read_otd(py: Python<'_>, path: PathBuf) -> PyResult<OtdSummary> {
 #[pyfunction]
 #[pyo3(signature = (path, output = None))]
 fn write_otd_windows_csv(py: Python<'_>, path: PathBuf, output: Option<PathBuf>) -> PyResult<u64> {
-    py.detach(|| match &output {
-        Some(target) => {
-            let file = File::create(target)
-                .map_err(|err| OtdError::Io(format!("{}: {err}", target.display())))?;
-            write_windows_csv(&path, BufWriter::new(file))
+    export_windows(py, &path, output.as_deref(), false)
+}
+
+#[pyfunction]
+fn _write_otd_windows_report(
+    py: Python<'_>,
+    path: PathBuf,
+    output: Option<PathBuf>,
+) -> PyResult<u64> {
+    export_windows(py, &path, output.as_deref(), true)
+}
+
+fn export_windows(
+    py: Python<'_>,
+    path: &Path,
+    output: Option<&Path>,
+    require_objects: bool,
+) -> PyResult<u64> {
+    let Some(target) = output else {
+        return py
+            .detach(|| {
+                write_windows_csv(path, BufWriter::new(io::stdout().lock()), require_objects)
+            })
+            .map_err(OtdError::into_py);
+    };
+    // Python's filesystem identity check handles symlinks and hard links on
+    // both Unix and Windows before a destination is created.
+    let same_file = if path == target {
+        true
+    } else {
+        match py
+            .import("os.path")?
+            .call_method1("samefile", (path, target))
+        {
+            Ok(value) => value.extract()?,
+            Err(err) if err.is_instance_of::<PyFileNotFoundError>(py) => false,
+            Err(err) => return Err(err),
         }
-        None => write_windows_csv(&path, BufWriter::new(io::stdout().lock())),
+    };
+    if same_file {
+        return Err(PyOSError::new_err(format!(
+            "{}: OTD source and CSV output refer to the same file",
+            target.display()
+        )));
+    }
+    py.detach(|| {
+        let io_err = |err| OtdError::Io(format!("{}: {err}", target.display()));
+        let parent = target
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let staged = StagingDir::new(parent, ".otd-export-").map_err(io_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o700))
+                .map_err(io_err)?;
+        }
+        let csv = staged.path().join("windows.csv");
+        let file = File::create(&csv).map_err(io_err)?;
+        let rows = write_windows_csv(path, BufWriter::new(file), require_objects)?;
+        match fs::metadata(target) {
+            Ok(metadata) if metadata.is_file() => {
+                fs::set_permissions(&csv, metadata.permissions()).map_err(io_err)?;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_err(err)),
+        }
+        fs::rename(csv, target).map_err(io_err)?;
+        Ok(rows)
     })
     .map_err(OtdError::into_py)
 }
@@ -1031,6 +1130,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OtdSummary>()?;
     m.add_function(wrap_pyfunction!(read_otd, m)?)?;
     m.add_function(wrap_pyfunction!(write_otd_windows_csv, m)?)?;
+    m.add_function(wrap_pyfunction!(_write_otd_windows_report, m)?)?;
     Ok(())
 }
 
@@ -1146,7 +1246,7 @@ end 3 3 5
     fn csv_dump_has_a_row_per_window_and_per_windowless_object() {
         let path = write_temp("dump.otd", SAMPLE);
         let mut out = Vec::new();
-        let rows = write_windows_csv(&path, &mut out).unwrap();
+        let rows = write_windows_csv(&path, &mut out, false).unwrap();
         std::fs::remove_file(&path).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();

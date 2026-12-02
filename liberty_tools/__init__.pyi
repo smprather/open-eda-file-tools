@@ -16,6 +16,7 @@ from .comparison import (
     Comparison as Comparison,
     MalformedTable as MalformedTable,
     UnitMismatch as UnitMismatch,
+    WaveformMismatch as WaveformMismatch,
     compare as compare,
 )
 

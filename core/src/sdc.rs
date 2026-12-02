@@ -134,10 +134,15 @@ fn split_options<'a>(words: &'a [Word], value_options: &[&str]) -> Result<Option
         } else if text == "-invert" {
             options.invert = true;
         } else if !text.starts_with('-') {
-            if word.endpoints.is_empty() {
+            if word.objects.is_empty() {
                 options.sources.push(word.text.clone());
             } else {
-                options.sources.extend(word.endpoints.iter().cloned());
+                options.sources.extend(
+                    word.objects
+                        .iter()
+                        .filter(|object| !object.starts_with("clock:"))
+                        .cloned(),
+                );
             }
         }
     }
@@ -193,21 +198,34 @@ fn primary_clock(words: &[Word]) -> Result<Clock, String> {
     })
 }
 
-fn master_clock<'a>(options: &Options<'_>, clocks: &'a [Clock]) -> Option<&'a Clock> {
-    if let Some(name) = options
-        .text("-master_clock")
-        .filter(|name| !name.is_empty())
-        && let Some(clock) = clocks.iter().find(|clock| clock.name == name)
+fn explicit_master<'a>(options: &'a Options<'_>) -> Result<Option<&'a str>, String> {
+    let Some(word) = options.values.get("-master_clock") else {
+        return Ok(None);
+    };
+    if let [object] = word.objects.as_slice()
+        && let Some(name) = object.strip_prefix("clock:")
     {
-        return Some(clock);
+        return Ok(Some(name));
     }
+    if word
+        .objects
+        .iter()
+        .any(|object| object.starts_with("clock:"))
+    {
+        return Err("-master_clock requires one clock".into());
+    }
+    Ok((!word.text.is_empty()).then_some(word.text.as_str()))
+}
+
+fn infer_master<'a>(options: &Options<'_>, clocks: &'a [Clock]) -> Option<&'a Clock> {
     if let Some(source) = options.values.get("-source") {
         let mut matches = clocks.iter().filter(|clock| {
             clock.sources.iter().any(|endpoint| {
-                if source.endpoints.is_empty() {
-                    source.text.split_whitespace().any(|part| part == endpoint)
+                if source.objects.is_empty() {
+                    source.text == *endpoint
+                        || source.text.split_whitespace().any(|part| part == endpoint)
                 } else {
-                    source.endpoints.contains(endpoint)
+                    source.objects.contains(endpoint)
                 }
             })
         });
@@ -232,12 +250,17 @@ fn generated_clock(words: &[Word], clocks: &[Clock]) -> Result<Clock, String> {
             "-master_clock",
             "-divide_by",
             "-multiply_by",
+            "-duty_cycle",
             "-edges",
             "-edge_shift",
             "-comment",
         ],
     )?;
-    let master = master_clock(&options, clocks);
+    let master_name = explicit_master(&options)?;
+    let master = match master_name {
+        Some(name) => clocks.iter().find(|clock| clock.name == name),
+        None => infer_master(&options, clocks),
+    };
     let divide_by = ratio(&options, "-divide_by")?;
     let multiply_by = ratio(&options, "-multiply_by")?;
     let period = master.and_then(|clock| clock.period).and_then(|period| {
@@ -251,7 +274,7 @@ fn generated_clock(words: &[Word], clocks: &[Clock]) -> Result<Clock, String> {
     });
     let generated_from = master
         .map(|clock| clock.name.as_str())
-        .or_else(|| options.text("-master_clock"))
+        .or(master_name)
         .map(str::to_owned);
     let edges = numbers("-edges", options.text("-edges").unwrap_or_default())?;
     Ok(Clock {

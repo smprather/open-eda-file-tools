@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 import pex_tools
+from pex_tools import cli
 from pex_tools.cli import main
 
 SPEF = """\
@@ -153,6 +155,75 @@ def test_streaming_matches_parallel(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_ports_and_stream_parse_match_all_header_fields(
+    tmp_path: Path, compressed: bool
+) -> None:
+    content = SPEF.replace(
+        "*P *1 I\n\n*D_NET",
+        "*1 I *C 0 1\nA[0] I\n*P tagged O\n*POWER_NETS I\nignored I\n\n*D_NET",
+        1,
+    ) + "\n*D_PNET ignored 0\n*CAP\n1 x ignored\n*END\n"
+    path = tmp_path / "design.spef"
+    path.write_bytes(gzip.compress(content.encode()) if compressed else content.encode())
+    expected = [("clk", "I"), ("A[0]", "I"), ("tagged", "O")]
+    assert pex_tools.header(path).ports == expected
+
+    parallel = pex_tools.parse(path, keep_entries=False)
+    streamed = pex_tools.parse(path, keep_entries=False, mode="stream")
+    assert parallel.header.ports == streamed.header.ports == expected
+    assert parallel.header.design == streamed.header.design == "tiny"
+    assert parallel.header.c_unit == streamed.header.c_unit == "1 PF"
+
+    def net_rows(result: pex_tools.PexFile) -> list[tuple[object, ...]]:
+        return [
+            (net.name, net.total_cap, net.ground_cap, net.coupling_cap,
+             net.ext, net.caps, net.conns, net.res)
+            for net in result.nets
+        ]
+
+    assert net_rows(parallel) == net_rows(streamed) == [
+        ("clk", 0.5, 0.1, 0.4, None, [], [], []),
+        ("clk2", 0.2, 0.2, 0.0, None, [], [], []),
+    ]
+    with pytest.raises(RuntimeError, match="keep_entries=false"):
+        pex_tools.parse(path, mode="stream")
+
+
+def test_triplet_values_and_late_invalid_resistance(tmp_path: Path) -> None:
+    content = SPEF.replace("*D_NET *1 0.5", "*D_NET *1 0.1:0.2:0.3").replace(
+        "1 *1 *2 3.5", "1 *1 *2 1:2:3"
+    )
+    path = write(tmp_path, content, "triplets.spef")
+    assert pex_tools.parse(path).nets[0].res[0].value == 2
+    for mode in ("auto", "stream"):
+        rows = pex_tools.summaries(path, mode=mode)
+        assert (rows[0].total_cap, rows[0].res_total) == (0.2, 2)
+    path.write_text(content + "\n*D_NET late 0\n*RES\n1 a b 10\n2 a b 1:2:bad\n*END\n")
+    assert pex_tools.header(path).design == "tiny"
+    for mode in ("auto", "stream"):
+        with pytest.raises(RuntimeError, match=r'net "late".*\*RES.*1:2:bad'):
+            pex_tools.parse(path, keep_entries=False, mode=mode)
+
+
+def test_cli_stream_summary_reads_header_and_nets_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write(tmp_path, SPEF, "summary.spef")
+    args = ["summary", "--spef", str(path)]
+    runner = CliRunner()
+    auto = runner.invoke(main, args)
+    assert auto.exit_code == 0, auto.exception
+
+    def fail_separate_header(*args: object, **kwargs: object) -> None:
+        pytest.fail("summary opened the header separately")
+
+    monkeypatch.setattr(cli, "header", fail_separate_header, raising=False)
+    streamed = runner.invoke(main, [*args, "--mode", "stream"])
+    assert streamed.exit_code == 0, streamed.exception
+    assert streamed.output == auto.output
+
+
 def test_histogram_counts_every_net(tmp_path: Path) -> None:
     path = write(tmp_path, SPEF, "tiny.spef")
 
@@ -184,6 +255,10 @@ def test_cli_summary_histogram_and_nets(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not OPENLANE_SPEF.exists(), reason="local OpenLane SPEF missing")
 def test_openlane_gcd_spef() -> None:
+    ports = [(f"{bus}[{i}]", direction) for bus, direction in
+             (("A", "I"), ("B", "I"), ("OUT", "O")) for i in range(8)]
+    ports.extend([("clk", "I"), ("done", "O"), ("rst", "I"), ("start", "I")])
+    assert pex_tools.header(OPENLANE_SPEF).ports == ports
     nets = pex_tools.summaries(OPENLANE_SPEF)
 
     assert len(nets) == 359

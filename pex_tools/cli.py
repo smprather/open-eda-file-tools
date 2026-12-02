@@ -6,9 +6,9 @@ from pathlib import Path
 
 import rich_click as click
 
-from liberty_tools._native import set_threads
+from liberty_tools._native import _pex_summaries_with_header, set_threads
 
-from . import header, histogram, summaries
+from . import histogram, summaries
 from .version import get_version
 
 MODE = click.Choice(["auto", "stream"], case_sensitive=False)
@@ -37,8 +37,7 @@ def main() -> None:
 def summary(spef_path: Path, mode: str, threads: int | None) -> None:
     """Print the header and aggregate parasitics."""
     set_threads(threads)
-    info = header(spef_path)
-    nets = summaries(spef_path, mode=mode)
+    info, nets = _pex_summaries_with_header(spef_path, mode)
     total = sum(net.total_cap for net in nets)
     ground = sum(net.ground_cap for net in nets)
     coupling = sum(net.coupling_cap for net in nets)

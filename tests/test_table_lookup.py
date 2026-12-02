@@ -53,6 +53,48 @@ def _table(doc: lt.LibertyDocument, name: str) -> lt.TimingTable:
     return arc.table(name)
 
 
+def test_template_defaults_apply_to_vectors_and_leave_scalars_axisless(tmp_path: Path):
+    path = tmp_path / "inherited_vector.lib"
+    path.write_text("""
+      library(l) {
+        cell(u) {
+          pin(Y) {
+            timing() {
+              cell_rise(scalar) { values("7"); }
+              output_current_rise(defaults) {
+                vector(defaults) { index_2("40"); values("10, 20"); }
+              }
+            }
+          }
+        }
+        output_current_template(defaults) {
+          variable_1 : input_net_transition;
+          variable_2 : total_output_net_capacitance;
+          variable_3 : time;
+          index_1("1"); index_2("3"); index_3("10, 20");
+        }
+        output_current_template(unrelated) {
+          variable_1 : time; index_1("9, 10");
+        }
+      }
+    """, encoding="utf-8")
+
+    for library in (lt.parse_file(path), lt.LibraryIndex.open(path)):
+        (arc,) = library.cell("u").pin("Y").timing_arcs()
+        scalar = arc.table("cell_rise")
+        assert scalar.axis_roles() == []
+        assert scalar.values == [7]
+
+        container = arc.table("output_current_rise")
+        assert container.index_1 == container.index_2 == container.index_3 == []
+        (vector,) = container.vectors()
+        assert vector.lookup(index_1=1, index_2=40, index_3=20) == 20
+        assert vector.index_2 == [40]
+
+    (arc,) = lt.parse_file(path, skip_tables=True).cell("u").pin("Y").timing_arcs()
+    assert arc.tables() == []
+
+
 def test_flat_values_are_row_major_with_index_1_slowest(doc):
     table = _table(doc, "cell_rise")
 

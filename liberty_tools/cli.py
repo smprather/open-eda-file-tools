@@ -36,13 +36,12 @@ def _copy_lines(source: TextIO, copy: TextIO) -> Iterator[str]:
 
 
 def _stage_format(path: Path, before: Path, after: Path, indent: str) -> bool:
-    # Text mode matches the CLI's UTF-8 and universal-newline input rules.
     with (
-        open_text(path) as (source, compressed),
-        before.open("w", encoding="utf-8", newline="\n") as normalized,
+        open_text(path, newline="") as (source, compressed),
+        before.open("w", encoding="utf-8", newline="\n") as reference,
         after.open("w", encoding="utf-8", newline="\n") as formatted,
     ):
-        formatted.writelines(_reindent_lines(_copy_lines(source, normalized), indent))
+        formatted.writelines(_reindent_lines(_copy_lines(source, reference), indent))
     _verify_tokens(_native._compare_token_files(before, after))
     return compressed
 
@@ -123,14 +122,15 @@ def format_command(
             output = file
 
         if output is None:
-            with after.open(encoding="utf-8", newline="\n") as formatted:
-                while lines := formatted.readlines(65536):
-                    click.echo("".join(lines), nl=False)
+            with after.open("rb") as formatted:
+                stdout = click.get_binary_stream("stdout")
+                shutil.copyfileobj(formatted, stdout, length=65536)
+                stdout.flush()
             return
 
         with (
-            after.open(encoding="utf-8", newline="\n") as formatted,
-            output.open("w", encoding="utf-8") as destination,
+            after.open("rb") as formatted,
+            output.open("wb") as destination,
         ):
             shutil.copyfileobj(formatted, destination, length=65536)
         if in_place:

@@ -242,10 +242,22 @@ def test_hierarchy_rejects_cycles_duplicate_mappings_and_truncated_input(
     broken.write_text(
         "DIEAREA ( 0 0 ) ( 10000 20000 ) ;\nCOMPONENTS 1 ;\nEND COMPONENTS\n"
     )
-    with pytest.raises(
-        RuntimeError, match="COMPONENTS declares 1 records but contains 0"
-    ):
-        read_def_hierarchy([lef], root, [("tile", broken)])
+    assert len(list(read_def_hierarchy([lef], root, [("tile", broken)]).instances())) == 3
     broken.write_text("COMPONENTS 0 ;\nEND COMPONENTS\n")
     with pytest.raises(RuntimeError, match="tile.*no DIEAREA.*broken.def"):
         read_def_hierarchy([lef], root, [("tile", broken)])
+
+
+def test_hierarchy_budget_failure_and_stdout(tmp_path: Path, monkeypatch, capfd) -> None:
+    from def_tools import instances
+
+    lef, design, block = inputs(tmp_path)
+    blocks = [("tile", block)]
+    target = tmp_path / "published.csv"
+    target.write_bytes(b"previous hierarchy\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(instances, "peak_rss_bytes", lambda: 2 * 1024**3)
+        assert instances.run_instances([lef], design, output=target, block_defs=blocks) == 1
+    assert target.read_bytes() == b"previous hierarchy\n"
+    assert instances.run_instances([lef], design, block_defs=blocks) == 0
+    assert "west/logic/leaf,INV" in capfd.readouterr().out

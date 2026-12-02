@@ -11,7 +11,7 @@ const PRELUDE: &str = concat!("namespace eval :: {\n", include_str!("evaluate.tc
 
 pub(super) struct Word {
     pub(super) text: String,
-    pub(super) endpoints: Vec<String>,
+    pub(super) objects: Vec<String>,
 }
 
 pub(super) struct Evaluation {
@@ -137,11 +137,11 @@ fn read_record(input: &mut &[u8]) -> Option<Vec<Word>> {
     let mut record = Vec::new();
     for _ in 0..read_count(input)? {
         let text = read_field(input)?;
-        let mut endpoints = Vec::new();
+        let mut objects = Vec::new();
         for _ in 0..read_count(input)? {
-            endpoints.push(read_field(input)?);
+            objects.push(read_field(input)?);
         }
-        record.push(Word { text, endpoints });
+        record.push(Word { text, objects });
     }
     Some(record)
 }

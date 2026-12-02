@@ -685,7 +685,10 @@ impl<'a> RouteParser<'a> {
     fn start_path(&mut self, tokens: &mut ByteTokens<'a>, status: RouteStatus) -> io::Result<()> {
         self.flush(false)?;
         let layer = word(tokens, self.offset, "route layer")?;
-        let width = tokens.next_i64_or_rewind().unwrap_or(0);
+        let width = tokens
+            .next_route_width(self.offset)
+            .map_err(invalid)?
+            .unwrap_or(0);
         let width = i32::try_from(width)
             .ok()
             .filter(|&width| width >= 0)
@@ -1058,25 +1061,7 @@ impl<'a> RouteParser<'a> {
 }
 
 fn skip_clause(tokens: &mut ByteTokens<'_>) {
-    let mut depth = 0usize;
-    loop {
-        let saved = tokens.pos;
-        let Some((_, token, quoted)) = tokens.next_with_start() else {
-            break;
-        };
-        if quoted {
-            continue;
-        }
-        match token {
-            b"(" => depth += 1,
-            b")" => depth = depth.saturating_sub(1),
-            b"+" if depth == 0 => {
-                tokens.pos = saved;
-                break;
-            }
-            _ => {}
-        }
-    }
+    tokens.skip_clause_body();
 }
 
 fn required_point(

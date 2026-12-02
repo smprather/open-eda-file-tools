@@ -253,6 +253,7 @@ diff.only_in_b -> list[lt.ArcKey]
 diff.unit_mismatches -> list[lt.UnitMismatch]
 diff.axis_role_mismatches -> list[lt.AxisRoleMismatch]
 diff.malformed_tables -> list[lt.MalformedTable]
+diff.waveform_mismatches -> list[lt.WaveformMismatch]
 diff.summary() -> dict[str, object]
 diff.to_polars() -> polars.DataFrame
 ```
@@ -263,13 +264,20 @@ diff.to_polars() -> polars.DataFrame
    `index_1 = input_net_transition`, another stores `index_1 =
    total_output_net_capacitance`. Query by role (`table.lookup(load=...,
    transition=...)`) instead of assuming a fixed axis order.
+   An omitted `index_N` inherits coordinates for that axis from its named
+   template in full, filtered, and indexed reads.
 2. **Flat table values are row-major**: `index_1` varies slowest, `index_3`
    fastest. Use `table.lookup()` (by coordinate value) or `table.value_at()`
    (by 0-based grid index).
 3. **`when` filter is Boolean implication**: `when="A"` matches `"A & B"` and
    `"A & !B"`, but not `"A | B"` or arcs without a `when` attribute.
+   Operator precedence is inversion, XOR, AND, then OR.
 4. **`internal_power` is switching energy in joules**: multiply table values by
    `doc.energy_unit_joules()`.
+5. Comparison includes scalar values and aligns CCS waveforms by operating
+   point. `waveform_mismatches` includes unmatched or ambiguous points and
+   unequal reference times. Formatting preserves literal line endings inside
+   quoted values.
 
 ---
 
@@ -317,6 +325,13 @@ rect.y1_microns -> float
 ---
 
 ## 5. `def_tools` — Exact Python API
+
+Instance readers use `END COMPONENTS` to finish the section. The declared count
+is advisory. The instance CLI and OTD windows exporter stage named outputs and
+publish only complete results. OTD windows read the source once and reject output
+aliases. Net geometry lookup uses exact case-sensitive spelling and rounds
+explicit fractional widths to the nearest DBU. DEF caches select one complete
+generation per query and can read the legacy flat v1 layout.
 
 ```python
 import def_tools
@@ -475,6 +490,10 @@ def_tools.get_threads() -> int                              # the limit, else th
 
 Requires system `tclsh` >= 8.6 on `PATH` (or `TCLSH=/path/to/tclsh`). Evaluates
 SDC in a Tcl safe interpreter (`interp create -safe`) with stubbed SDC commands.
+`-master_clock` accepts a bare clock name or a one-clock `[get_clocks ...]`
+collection and takes precedence over inference from `-source`. A DEF trace
+expands `*` and `?` within the requested object kind. `clocks()` keeps the
+symbolic name or pattern and does not need a DEF.
 
 ```python
 import sdc_tools
@@ -513,9 +532,14 @@ result.cells -> tuple[str, ...]             # sorted clock-tree instance names
 ## 7. `pex_tools` — Exact Python API
 
 Reads SPEF and DSPF (`.spef`, `.spef.gz`, `.dspf`, `.dspf.gz`).
-`mode="auto"` parses net blocks in parallel with Rayon; `mode="stream"` buffers
-one net block at a time for a ~5× lower memory footprint. `pex_tools.set_threads(n)`
-/ `get_threads()` are the same process-wide CPU limit as `def_tools.set_threads`.
+`mode="auto"` parses net blocks in parallel with Rayon. `mode="stream"` retains
+one raw net block at a time, the header and name map, and only the requested
+per-net results. `header()` stops at the first net header. `parse()` with
+`keep_entries=False` returns equivalent metadata and totals in both modes.
+A SPEF `min:typ:max` value contributes the typical value after all three
+corners are validated. Malformed required values raise errors naming the net
+and record. `pex_tools.set_threads(n)` and `get_threads()` use the same
+process-wide CPU limit as `def_tools.set_threads`.
 
 ```python
 import pex_tools
@@ -669,6 +693,8 @@ for net in summaries {
     // net.name, .total_cap, .ground_cap, .coupling_cap, .res_count, .res_total
 }
 let parsed = pex::parse(pex_path, true)?;   // header and full connection/RC entries
+let compact = pex::parse_streaming(pex_path)?; // header and per-net totals
+let (header, summaries) = pex::summaries_with_header(pex_path, pex::SummaryMode::Stream)?;
 let hist = pex::histogram(pex_path, 20, pex::SummaryMode::Stream)?;
 
 // CPU limit for every parallel reader (same as def_tools.set_threads):

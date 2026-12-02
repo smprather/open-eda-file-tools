@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from liberty_format import format_text
+from liberty_tools import _native, parse_file
 from liberty_tools.cli import main as liberty_main
 from viewer.__main__ import main as view_main
 
@@ -65,6 +66,34 @@ def test_format_cli_normalizes_newlines_and_writes_plain_utf8(tmp_path, compress
     assert output.read_bytes() == (
         "library (t) {\n  cell (A) {\n    /* μ */ area : 1;\n  }\n}\n".encode()
     )
+
+
+@pytest.mark.parametrize(("compressed", "destination"), [
+    (False, "stdout"), (True, "output"), (False, "in-place"),
+])
+def test_format_cli_keeps_quoted_crlf_bytes(tmp_path, compressed, destination):
+    runner = CliRunner()
+    path = tmp_path / ("source.gz" if compressed else "source.lib")
+    output = tmp_path / "output.lib"
+    source = b'library (l) {\r\ncomment : "first\r\n  second";\r\n}\r\n'
+    path.write_bytes(gzip.compress(source) if compressed else source)
+    note = parse_file(path).get("comment")
+    args = ["format", str(path)]
+    if destination == "output":
+        args.extend(["-o", str(output)])
+    elif destination == "in-place":
+        args.append("--in-place")
+        output = path
+
+    assert runner.invoke(liberty_main, ["format", "--check", str(path)]).exit_code == 1
+    result = runner.invoke(liberty_main, args)
+    assert result.exit_code == 0, result.output
+    formatted = result.stdout_bytes if destination == "stdout" else output.read_bytes()
+    assert b'"first\r\n  second"' in formatted
+    assert _native.tokenize_str(formatted.decode()) == _native.tokenize_str(source.decode())
+    output.write_bytes(formatted)
+    assert parse_file(output).get("comment") == note == "first\r\n  second"
+    assert runner.invoke(liberty_main, ["format", "--check", str(output)]).exit_code == 0
 
 
 def test_format_cli_follows_symlink_and_preserves_mode(tmp_path):

@@ -49,6 +49,10 @@ has its own filter. All of this geometry stays in LEF microns.
 
 ## Key Invariants
 
+Macro declarations are recognized at top level in both full and filtered
+reads. Technology group names and extension payloads may contain the same
+words as LEF declarations.
+
 - **Coordinates are always in LEF microns.**
 - **Unsupported port geometry (`POLYGON`, `PATH`, `VIA`) sets `port.has_unsupported_geometry = True`** while still returning all `RECT` shapes in the port.
 - **Rectangles are normalized** so `x0 <= x1` and `y0 <= y1`, preserving negative and out-of-boundary coordinates (power rails routinely extend past the macro boundary).

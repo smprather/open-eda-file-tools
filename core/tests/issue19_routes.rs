@@ -40,6 +40,39 @@ END SPECIALNETS
 "#;
 
 #[test]
+fn explicit_wire_widths_round_and_respect_the_row_range() {
+    let fixture = Fixture::new(
+        "SPECIALNETS 1 ;\n- a + ROUTED M1 12.5 ( 0 0 ) ( 20 0 ) \
+         NEW M1 0 ( 0 30 ) ( 20 30 ) NEW M1 19.5 ( 0 60 ) ( 20 60 ) ;\nEND SPECIALNETS\n",
+    );
+    let pdn = fixture.scan(&PdnParseOptions::default());
+    assert_eq!(
+        pdn.wires.iter().map(|wire| wire.width).collect::<Vec<_>>(),
+        [13, 0, 20]
+    );
+    for width in [
+        "-1",
+        "NaN",
+        "+inf",
+        "-inf",
+        "2147483647.5",
+        "9223372036854775808",
+    ] {
+        let fixture = Fixture::new(&format!(
+            "SPECIALNETS 1 ;\n- a + ROUTED M1 {width} ( 0 0 ) ( 20 0 ) ;\nEND SPECIALNETS\n"
+        ));
+        let err = def::read_special_nets_pdn(&fixture.0, None, &PdnParseOptions::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("width") && err.contains("DEF byte"),
+            "{width}: {err}"
+        );
+    }
+}
+
+#[test]
 fn merges_duplicate_records_and_fills_only_missing_metadata() {
     let pdn = Fixture::new(DUPLICATES).scan(&PdnParseOptions::default());
     assert_eq!(pdn.nets.len(), 3);

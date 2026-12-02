@@ -15,8 +15,8 @@ from __future__ import annotations
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from itertools import pairwise, product
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
+from itertools import islice, pairwise, product
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Literal, Sequence
 
 if TYPE_CHECKING:
     from . import BooleanExpression, LibertyDocument, TimingArc, TimingTable
@@ -28,6 +28,7 @@ __all__ = [
     "Comparison",
     "MalformedTable",
     "UnitMismatch",
+    "WaveformMismatch",
     "compare",
 ]
 
@@ -270,6 +271,23 @@ class MalformedTable:
     actual_values: int
 
 
+@dataclass(frozen=True)
+class WaveformMismatch:
+    """A CCS vector pairing or reference-time difference.
+
+    Vector positions are zero-based in each source table. Reference times
+    use the libraries' time unit and are supplied for reference-time changes.
+    """
+
+    arc: ArcKey
+    table: str
+    reason: Literal["unmatched", "ambiguous", "invalid_operating_point", "reference_time"]
+    vector_a: int | None
+    vector_b: int | None
+    reference_time_a: float | None = None
+    reference_time_b: float | None = None
+
+
 @dataclass
 class Comparison:
     """The result of :func:`compare`."""
@@ -306,6 +324,8 @@ class Comparison:
     #: group is the one that is compared, and the repetition is reported
     #: here instead of being swallowed.
     duplicate_cells: list[str] = field(default_factory=list)
+    #: Unmatched, ambiguous, or malformed CCS vectors and reference-time differences.
+    waveform_mismatches: list[WaveformMismatch] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -348,6 +368,7 @@ class Comparison:
             "malformed_tables": self.malformed_tables,
             "duplicate_arcs": self.duplicate_arcs,
             "duplicate_cells": self.duplicate_cells,
+            "waveform_mismatches": self.waveform_mismatches,
         }
 
     @property
@@ -482,6 +503,11 @@ def compare(
     them in a different order. When the roles are unknown the axes are matched
     by position.
 
+    Scalar tables contribute one sample each. CCS vectors match by their
+    non-time axis roles and coordinates, and `waveform_mismatches` records
+    unmatched or ambiguous vectors, invalid operating points, and changed
+    reference times.
+
     When the roles are known on both sides but do not correspond — the load
     axis of one library against the transition axis of the other — there is
     nothing to align the grids on, and matching the axes by position would
@@ -578,44 +604,23 @@ def compare(
                 continue
             table_a = arc_a.table(table_name)
             table_b = arc_b.table(table_name)
+            vectors_a = table_a.vectors()
+            vectors_b = table_b.vectors()
+            if vectors_a or vectors_b:
+                _compare_waveforms(
+                    result, key_a, table_name, vectors_a, vectors_b,
+                    interpolate=interpolate, grid=grid, tolerance=tolerance, units=units,
+                )
+                continue
             axes_a = _axes(table_a)
             axes_b = _axes(table_b)
-            if axes_a and axes_b and len(axes_a) != len(axes_b):
+            if len(axes_a) != len(axes_b):
                 # The two tables have a different number of axes: there is no
                 # grid to intersect, and interpolating one onto the other
                 # would invent values. Report the mismatch instead.
                 result.shape_mismatches.append(
                     (key_a, table_name, len(axes_a), len(axes_b))
                 )
-                continue
-            if not axes_a and not axes_b:
-                # A CCS wave container (`output_current_*`): the data lives in
-                # the nested `vector` tables, not in a grid of its own.
-                vectors_a = table_a.vectors()
-                vectors_b = table_b.vectors()
-                if len(vectors_a) != len(vectors_b):
-                    result.only_in_a_tables.append(
-                        (key_a, f"{table_name} ({len(vectors_a)} waves)")
-                    )
-                    result.only_in_b_tables.append(
-                        (key_b, f"{table_name} ({len(vectors_b)} waves)")
-                    )
-                for index in range(min(len(vectors_a), len(vectors_b))):
-                    result.entries.extend(
-                        _compare_table(
-                            key_a,
-                            f"{table_name}[{index}]",
-                            vectors_a[index],
-                            vectors_b[index],
-                            interpolate=interpolate,
-                            grid=grid,
-                            tolerance=tolerance,
-                            unit_context=units,
-                            unit_mismatches=result.unit_mismatches,
-                            axis_role_mismatches=result.axis_role_mismatches,
-                            malformed_tables=result.malformed_tables,
-                        )
-                    )
                 continue
             result.entries.extend(
                 _compare_table(
@@ -749,6 +754,20 @@ def _affected_dimensions(
             if dimension is not None:
                 dimensions.add(dimension)
     return dimensions
+
+
+def _record_unit_mismatches(
+    key: ArcKey, table: str, dimensions: set[str], units: _UnitContext,
+    mismatches: list[UnitMismatch] | None,
+) -> bool:
+    differing = sorted(dimensions & units.mismatched)
+    if mismatches is not None:
+        for dimension in differing:
+            mismatches.append(UnitMismatch(
+                cell=key.cell, pin=key.pin, table=table, dimension=dimension,
+                unit_a=units.units_a.get(dimension), unit_b=units.units_b.get(dimension),
+            ))
+    return bool(differing)
 
 
 def _duplicate_cell_names(*documents: LibertyDocument) -> list[str]:
@@ -925,6 +944,139 @@ def _condition_expr(when: str | None) -> BooleanExpression | None:
         return None
 
 
+@dataclass(frozen=True)
+class _OperatingPoint:
+    roles: tuple[str | None, ...]
+    coordinates: tuple[float, ...]
+    axes: tuple[int, ...]
+
+    def matches(self, other: _OperatingPoint, tolerance: float) -> bool:
+        if len(self.roles) != len(other.roles):
+            return False
+        order = _axis_order(self.roles, other.roles, len(self.roles), len(other.roles))
+        if order is None:
+            return False
+        return all(
+            (self.roles[i] is None or other.roles[j] is None or _same_axis(self.roles[i], other.roles[j]))
+            and _coordinates_match(self.coordinates[i], other.coordinates[j], tolerance)
+            for i, j in enumerate(order)
+        )
+
+
+def _operating_point(table: TimingTable) -> _OperatingPoint | None:
+    fields = [
+        (table.axis_role(index), axis)
+        for index, axis in enumerate((table.index_1, table.index_2, table.index_3), start=1)
+        if axis
+    ]
+    time_axes = [index for index, (role, _) in enumerate(fields) if _same_axis(role, "time")]
+    if not time_axes and len(fields) == 3 and fields[2][0] is None:
+        # Untyped CCS vectors use the standard slew/load/time axis order.
+        time_axes = [2]
+    if len(time_axes) != 1:
+        return None
+    axes = tuple(index for index in range(len(fields)) if index != time_axes[0])
+    if any(len(fields[index][1]) != 1 or not math.isfinite(fields[index][1][0]) for index in axes):
+        return None
+    return _OperatingPoint(
+        tuple(fields[index][0] for index in axes),
+        tuple(fields[index][1][0] for index in axes),
+        axes,
+    )
+
+
+def _waveform_candidates(
+    points: Sequence[_OperatingPoint | None],
+    others: Sequence[_OperatingPoint | None],
+    tolerance: float,
+) -> list[list[int]]:
+    # Two matches are enough to establish ambiguity.
+    return [
+        list(islice(
+            (index for index, other in enumerate(others)
+             if other is not None and point.matches(other, tolerance)),
+            2,
+        )) if point is not None else []
+        for point in points
+    ]
+
+
+def _waveform_pairings(
+    points: Sequence[_OperatingPoint | None],
+    duplicates: Sequence[list[int]],
+    matches: Sequence[list[int]],
+    others: Sequence[list[int]],
+    other_duplicates: Sequence[list[int]],
+) -> Iterator[tuple[int | None, Literal["unmatched", "ambiguous", "invalid_operating_point"] | None]]:
+    for index, point in enumerate(points):
+        candidates = matches[index]
+        if point is None:
+            yield None, "invalid_operating_point"
+        elif len(duplicates[index]) > 1 or len(candidates) > 1:
+            yield None, "ambiguous"
+        elif not candidates:
+            yield None, "unmatched"
+        else:
+            (candidate,) = candidates
+            if len(others[candidate]) == 1 and len(other_duplicates[candidate]) == 1:
+                yield candidate, None
+            else:
+                yield None, "ambiguous"
+
+
+def _compare_waveforms(
+    result: Comparison,
+    key: ArcKey,
+    table: str,
+    vectors_a: Sequence[TimingTable],
+    vectors_b: Sequence[TimingTable],
+    *,
+    interpolate: bool,
+    grid: dict[str, Sequence[float]] | None,
+    tolerance: float,
+    units: _UnitContext,
+) -> None:
+    vectors = (*vectors_a, *vectors_b)
+    dimensions = _affected_dimensions(table, vectors) | {"time"}
+    if any(vector.index_3 and vector.axis_role(2) is None for vector in vectors):
+        dimensions.add("capacitive_load")
+    if _record_unit_mismatches(key, table, dimensions, units, result.unit_mismatches):
+        return
+
+    points_a = [_operating_point(vector) for vector in vectors_a]
+    points_b = [_operating_point(vector) for vector in vectors_b]
+    matches_a = _waveform_candidates(points_a, points_b, tolerance)
+    matches_b = _waveform_candidates(points_b, points_a, tolerance)
+    duplicates_a = _waveform_candidates(points_a, points_a, tolerance)
+    duplicates_b = _waveform_candidates(points_b, points_b, tolerance)
+    for index_a, (index_b, reason) in enumerate(
+        _waveform_pairings(points_a, duplicates_a, matches_a, matches_b, duplicates_b)
+    ):
+        if reason is not None:
+            result.waveform_mismatches.append(WaveformMismatch(key, table, reason, index_a, None))
+            continue
+        assert index_b is not None
+        vector_a, vector_b = vectors_a[index_a], vectors_b[index_b]
+        reference_a, reference_b = vector_a.reference_time, vector_b.reference_time
+        if reference_a != reference_b:
+            result.waveform_mismatches.append(WaveformMismatch(
+                key, table, "reference_time", index_a, index_b, reference_a, reference_b,
+            ))
+        point_a = points_a[index_a]
+        assert point_a is not None
+        result.entries.extend(_compare_table(
+            key, f"{table}[{index_a}]", vector_a, vector_b,
+            interpolate=interpolate, grid=grid, tolerance=tolerance,
+            axis_role_mismatches=result.axis_role_mismatches,
+            malformed_tables=result.malformed_tables, operating_axes=point_a.axes,
+        ))
+    for index_b, (_, reason) in enumerate(
+        _waveform_pairings(points_b, duplicates_b, matches_b, matches_a, duplicates_a)
+    ):
+        if reason is not None:
+            result.waveform_mismatches.append(WaveformMismatch(key, table, reason, None, index_b))
+
+
 def _compare_table(
     key: ArcKey,
     table_name: str,
@@ -938,6 +1090,7 @@ def _compare_table(
     unit_mismatches: list[UnitMismatch] | None = None,
     axis_role_mismatches: list[AxisRoleMismatch] | None = None,
     malformed_tables: list[MalformedTable] | None = None,
+    operating_axes: tuple[int, ...] = (),
 ) -> list[CompareEntry]:
     """Compare one pair of tables.
 
@@ -951,25 +1104,11 @@ def _compare_table(
     cannot be lined up with the points they belong to, so none of them is
     used and the table is reported instead.
     """
-    if unit_context is not None:
-        differing = sorted(
-            _affected_dimensions(table_name, (table_a, table_b))
-            & unit_context.mismatched
-        )
-        if differing:
-            if unit_mismatches is not None:
-                for dimension in differing:
-                    unit_mismatches.append(
-                        UnitMismatch(
-                            cell=key.cell,
-                            pin=key.pin,
-                            table=table_name,
-                            dimension=dimension,
-                            unit_a=unit_context.units_a.get(dimension),
-                            unit_b=unit_context.units_b.get(dimension),
-                        )
-                    )
-            return []
+    if unit_context is not None and _record_unit_mismatches(
+        key, table_name, _affected_dimensions(table_name, (table_a, table_b)),
+        unit_context, unit_mismatches,
+    ):
+        return []
     roles_a = table_a.axis_roles()
     roles_b = table_b.axis_roles()
     axes_a = _axes(table_a)
@@ -1024,6 +1163,11 @@ def _compare_table(
 
     entries: list[CompareEntry] = []
     if interpolate:
+        # Pairing has already matched these singleton coordinates within the
+        # requested tolerance. Interpolation happens along the time axis.
+        for axis in operating_axes:
+            if len(axes_b_ordered[axis]) == 1:
+                axes_b_ordered[axis] = axes_a[axis]
         points = _requested_points(table_a, grid)
         for point in points:
             entries.append(
@@ -1207,9 +1351,43 @@ def _same_axis(role_a: str | None, role_b: str | None) -> bool:
 def _match_value(values: Sequence[float], target: float, tolerance: float) -> int | None:
     """Index of the value matching ``target`` within the tolerance."""
     for index, value in enumerate(values):
-        if abs(value - target) <= tolerance * max(abs(value), abs(target), 1.0):
+        if _coordinates_match(value, target, tolerance):
             return index
     return None
+
+
+def _coordinates_match(a: float, b: float, tolerance: float) -> bool:
+    return abs(a - b) <= tolerance * max(abs(a), abs(b), 1.0)
+
+
+def _axis_matches(
+    targets: Sequence[float], candidates: Sequence[float], tolerance: float,
+) -> list[int | None]:
+    """Find the first qualifying position for each coordinate."""
+    if not 0 <= tolerance <= 0.5 or any(
+        not all(map(math.isfinite, axis)) or any(a > b for a, b in pairwise(axis))
+        for axis in (targets, candidates)
+    ):
+        return [_match_value(candidates, target, tolerance) for target in targets]
+
+    # A candidate below the current target and outside the relative tolerance
+    # cannot match a later target. Retain a matching candidate for the next
+    # target because overlapping matches use the first qualifying position.
+    matches: list[int | None] = []
+    index = 0
+    for target in targets:
+        while index < len(candidates):
+            candidate = candidates[index]
+            if _coordinates_match(candidate, target, tolerance):
+                matches.append(index)
+                break
+            if candidate >= target:
+                matches.append(None)
+                break
+            index += 1
+        else:
+            matches.append(None)
+    return matches
 
 
 def _unique_equal_axes(
@@ -1240,7 +1418,7 @@ def _grid_points(
     if len(axes_a) != len(axes_b):
         return
     matches = [
-        [_match_value(axis_b, value_a, tolerance) for value_a in axis_a]
+        _axis_matches(axis_a, axis_b, tolerance)
         for axis_a, axis_b in zip(axes_a, axes_b)
     ]
     for indices in product(*(range(len(axis)) for axis in axes_a)):
@@ -1380,10 +1558,8 @@ def _interpolate(
 ) -> float | None:
     """Interpolate the table at a point, or None when it is outside the grid.
 
-    The interpolation needs every corner of the box the point falls into:
-    a corner that has no value — or a value that is not a number — leaves
-    the result unknown, and an unknown result is reported as missing rather
-    than guessed at.
+    Interpolation requires finite samples at the contributing corners.
+    An exact axis coordinate uses only the samples at that coordinate.
     """
     if not axes:
         if not values:
@@ -1432,9 +1608,11 @@ def _bracket(axis: Sequence[float], coordinate: float) -> tuple[int, int, float]
         low = axis[index]
         high = axis[index + 1]
         if coordinate >= low and coordinate <= high:
-            span = high - low
-            ratio = 0.0 if span == 0.0 else (coordinate - low) / span
-            return (index, index + 1, ratio)
+            if coordinate == low:
+                return (index, index, 0.0)
+            if coordinate == high:
+                return (index + 1, index + 1, 0.0)
+            return (index, index + 1, (coordinate - low) / (high - low))
     return None
 
 

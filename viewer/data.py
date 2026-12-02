@@ -13,6 +13,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
+from threading import Lock
 from typing import Any, overload
 
 import liberty_tools as lt
@@ -129,6 +130,15 @@ def _path_src(steps: list[dict[str, Any]], label: str) -> dict[str, Any]:
     return {"kind": "path", "path": steps, "label": label}
 
 
+def _owner_steps(group: str, name: str, container: str) -> list[dict[str, Any]]:
+    steps = []
+    if container:
+        parent_group, parent_name = container.split(":", 1)
+        steps.append(_step(parent_group, name=parent_name))
+    steps.append(_step(group, name=name))
+    return steps
+
+
 def _propagate_src(node: dict[str, Any], parent_src: dict[str, Any]) -> None:
     """Stamp every node with a source path: nodes that don't define their own
     inherit the nearest ancestor that does."""
@@ -151,14 +161,34 @@ def _meta_attrs(meta: dict[str, Any]) -> list[list[str]]:
     return out
 
 
-def _bare_unit(raw: str | None) -> str | None:
-    """`"1ps"` -> `"ps"`, `"1mA"` -> `"mA"`; strip a leading numeric magnitude."""
+_UNIT = re.compile(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(\S+)")
+
+
+def _unit_label(raw: str | None) -> str | None:
     if not raw:
         return None
-    i = 0
-    while i < len(raw) and (raw[i].isdigit() or raw[i] in ".eE+-"):
-        i += 1
-    return raw[i:].strip() or None
+    raw = raw.strip()
+    match = _UNIT.fullmatch(raw)
+    if not match:
+        return raw
+    multiplier, unit = match.groups()
+    return unit if float(multiplier) == 1 else f"{multiplier} {unit}"
+
+
+def _energy_label(joules: float | None) -> str | None:
+    if joules is None or not math.isfinite(joules) or joules <= 0:
+        return None
+    exponent = 3 * math.floor(math.log10(joules) / 3 + 1e-12)
+    exponent = max(min(_SI_PREFIX), min(max(_SI_PREFIX), exponent))
+    return _unit_label(f"{joules / 10.0**exponent:.12g} {_SI_PREFIX[exponent]}J")
+
+
+def _json_number(value: float | None) -> float | None:
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _json_values(values: list[float]) -> list[float | None]:
+    return [_json_number(value) for value in values]
 
 
 def _ndim(index_1: list[float], index_2: list[float], index_3: list[float]) -> int:
@@ -174,10 +204,9 @@ def _ndim(index_1: list[float], index_2: list[float], index_3: list[float]) -> i
 def _t_peak(time: list[float], values: list[float]) -> float | None:
     """Time at which ``abs(value)`` is largest — the scalar shown in each CCS
     grid cell."""
-    if not values:
-        return None
-    ipk = max(range(len(values)), key=lambda k: abs(values[k]))
-    return time[ipk] if ipk < len(time) else None
+    finite = (k for k, value in enumerate(values) if math.isfinite(value))
+    ipk = max(finite, key=lambda k: abs(values[k]), default=None)
+    return _json_number(time[ipk]) if ipk is not None and ipk < len(time) else None
 
 
 def _reshape(values: list[float], n1: int, n2: int, n3: int, ndim: int) -> Any:
@@ -185,32 +214,30 @@ def _reshape(values: list[float], n1: int, n2: int, n3: int, ndim: int) -> Any:
 
     Layout is row-major over (index_1 x index_2 x index_3); see CLAUDE.md.
     """
+    samples = _json_values(values)
     if ndim <= 1:
-        return list(values)
+        return samples
     if ndim == 2:
-        return [values[i * n2 : (i + 1) * n2] for i in range(n1)]
+        return [samples[i * n2 : (i + 1) * n2] for i in range(n1)]
     plane = n2 * n3
     return [
-        [values[i * plane + j * n3 : i * plane + (j + 1) * n3] for j in range(n2)]
+        [samples[i * plane + j * n3 : i * plane + (j + 1) * n3] for j in range(n2)]
         for i in range(n1)
     ]
 
 
-_SI_UNIT = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6}
+_SI_UNIT = {"a": 1e-18, "f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6}
 
 
 def _si_scale(unit: str | None) -> float | None:
     """'1mA' -> 1e-3, '1V' -> 1.0. None/unparseable -> None."""
     if not unit:
         return None
-    s = unit.strip()
-    j = 0
-    while j < len(s) and (s[j].isdigit() or s[j] in ".eE+-"):
-        j += 1
-    mag = float(s[:j]) if j else 1.0
-    rest = s[j:]
-    prefix = _SI_UNIT.get(rest[0], 1.0) if len(rest) >= 2 else 1.0
-    return mag * prefix
+    unit = unit.strip()
+    match = _UNIT.fullmatch(unit)
+    number, suffix = match.groups() if match else ("1", unit)
+    prefix = _SI_UNIT.get(suffix[0], 1.0) if len(suffix) >= 2 else 1.0
+    return _json_number(float(number) * prefix)
 
 
 def _split_common_label(names: list[str]) -> tuple[str, list[str]]:
@@ -248,6 +275,10 @@ class LibertyData:
     unit_by_kind: dict[str, str | None] = field(default_factory=dict)
     _vmap: dict[str, float] | None = None
     _cell_names: list[str] = field(init=False)
+    _cell_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _cached_cell: tuple[str, lt.Cell] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         self._cell_names = self.doc.cell_names()
@@ -259,16 +290,15 @@ class LibertyData:
         # endpoints ask for them. This keeps open time ~seconds on multi-GB libs
         # instead of a full parse into RAM.
         doc = lt.LibraryIndex.open(path)
-        energy = doc.energy_unit_joules()
-        energy_unit = None
-        if energy:
-            energy_unit = _SI_PREFIX.get(round(math.log10(energy)), "") + "J"
+        attrs = dict(doc.attributes())
+        cap = attrs.get("capacitive_load_unit", "").replace(",", " ")
         unit_by_kind = {
-            "time": _bare_unit(doc.time_unit),
-            "cap": doc.capacitive_load_unit,
-            "current": _bare_unit(doc.current_unit),
-            "voltage": _bare_unit(doc.voltage_unit),
-            "energy": energy_unit,
+            "time": _unit_label(doc.time_unit),
+            "cap": _unit_label(cap) if cap else doc.capacitive_load_unit,
+            "current": _unit_label(doc.current_unit),
+            "voltage": _unit_label(doc.voltage_unit),
+            "energy": _energy_label(doc.energy_unit_joules()),
+            "leakage_power": _unit_label(attrs.get("leakage_power_unit")),
         }
         return cls(path=path, doc=doc, templates=doc.templates(), unit_by_kind=unit_by_kind)
 
@@ -296,7 +326,8 @@ class LibertyData:
             "voltage_unit": self.doc.voltage_unit,
             "current_unit": self.doc.current_unit,
             "time_unit": self.doc.time_unit,
-            "energy_unit_joules": self.doc.energy_unit_joules(),
+            "energy_unit_joules": _json_number(self.doc.energy_unit_joules()),
+            "units": self.unit_by_kind,
             "leakage_power_unit": next(
                 (v for k, v in self.doc.attributes() if k == "leakage_power_unit"), None
             ),
@@ -322,8 +353,8 @@ class LibertyData:
             out.append(
                 {
                     "name": w.name or f"waveform {i + 1}",
-                    "slew": slew,
-                    "voltage": volt,
+                    "slew": _json_values(slew),
+                    "voltage": _json_values(volt),
                     "time": _reshape(list(w.values), len(slew), len(volt), 0, 2),
                     "labels": {
                         "slew": f"slew{tu}",
@@ -357,13 +388,21 @@ class LibertyData:
         }
 
     # -- per-cell tree (metadata only, no values) ------------------------------
+    def _cell(self, name: str) -> lt.Cell:
+        # FastAPI runs synchronous endpoints concurrently. Each request keeps
+        # its own reference to the parsed cell if another request evicts it.
+        with self._cell_lock:
+            if self._cached_cell is None or self._cached_cell[0] != name:
+                self._cached_cell = (name, self.doc.cell(name))
+            return self._cached_cell[1]
+
     def cell_tree(self, cell_name: str) -> dict[str, Any]:
-        cell = self.doc.cell(cell_name)
+        cell = self._cell(cell_name)
         node: dict[str, Any] = {
             "id": f"cell:{cell_name}",
             "label": cell_name,
             "type": "cell",
-            "meta": {"area": cell.area},
+            "meta": {"area": _json_number(cell.area)},
             "attributes": _fmt_attr_rows(cell.attributes()),
             "pg_pins": self._pg_pin_table(cell),
             "seq": self._seq_spec(cell),
@@ -522,7 +561,7 @@ class LibertyData:
             if key not in rows:
                 rows[key] = {}
                 order.append(key)
-            rows[key][(lp.related_pg_pin or "value") if has_pg else "value"] = lp.value
+            rows[key][(lp.related_pg_pin or "value") if has_pg else "value"] = _json_number(lp.value)
         return {
             "id": f"cell:{cell_name}|leakage",
             "label": "leakage_power",
@@ -609,7 +648,7 @@ class LibertyData:
             "type": "pin",
             "meta": {"direction": pin.direction, "function": _fmt_bool(pin.function)},
             "attributes": _fmt_attr_rows(pin.attributes()),
-            "src": _path_src([_step("pin", name=pin.name)], f"{pin.name} · pin"),
+            "src": _path_src(_owner_steps("pin", pin.name, container), f"{pin.name} · pin"),
             "children": children,
         }
 
@@ -641,7 +680,7 @@ class LibertyData:
         self, pin: lt.Pin, container: str, idx: int, grp: lt.InternalPower
     ) -> dict[str, Any]:
         """One `internal_power` group as a `pg=<rail>` node holding its tables."""
-        prefix = [_step("pin", name=pin.name), _step("internal_power", indices=[idx])]
+        prefix = [*_owner_steps("pin", pin.name, container), _step("internal_power", indices=[idx])]
         pg = grp.related_pg_pin or f"pg{idx}"
         return {
             "id": f"{container}|pin:{pin.name}|power:{idx}",
@@ -703,7 +742,7 @@ class LibertyData:
             "meta": meta,
             "attributes": _meta_attrs(meta),
             "src": _path_src(
-                [_step("pin", name=pin.name), _step("internal_power", indices=[i for i, _ in members])],
+                [*_owner_steps("pin", pin.name, container), _step("internal_power", indices=[i for i, _ in members])],
                 f"{pin.name} · internal_power",
             ),
             "children": when_children,
@@ -717,10 +756,10 @@ class LibertyData:
     ) -> dict[str, Any]:
         first = members[0][1]
         related_pin, when = first.related_pin, first.when
-        pin_step = _step("pin", name=pin.name)
+        pin_steps = _owner_steps("pin", pin.name, container)
 
         def tables_for(idx: int, grp: lt.InternalPower) -> list[dict[str, Any]]:
-            prefix = [pin_step, _step("internal_power", indices=[idx])]
+            prefix = [*pin_steps, _step("internal_power", indices=[idx])]
             return self._power_table_leaves(pin, container, idx, grp, prefix)
 
         # Lone group: flat node with the pg pin in the label (unchanged layout).
@@ -743,7 +782,7 @@ class LibertyData:
                 "meta": meta,
                 "attributes": _meta_attrs(meta),
                 "src": _path_src(
-                    [pin_step, _step("internal_power", indices=[idx])],
+                    [*pin_steps, _step("internal_power", indices=[idx])],
                     f"{pin.name} · internal_power",
                 ),
                 "children": self._wrap_when(grp.when, pid, tables_for(idx, grp)),
@@ -763,7 +802,7 @@ class LibertyData:
             "meta": meta,
             "attributes": _meta_attrs(meta),
             "src": _path_src(
-                [pin_step, _step("internal_power", indices=[i for i, _ in members])],
+                [*pin_steps, _step("internal_power", indices=[i for i, _ in members])],
                 f"{pin.name} · internal_power",
             ),
             "children": self._wrap_when(when, gid, pg_nodes),
@@ -802,10 +841,10 @@ class LibertyData:
         label = "timing " + " ".join(parts)
         # For bus/bundle direct arcs, the "pin" used by /api/table is the owner name.
         base = container if scope == "pin" else f"{scope}:{owner}"
-        owner_step = _step(scope, name=owner)
+        owner_steps = _owner_steps(scope, owner, container)
 
         def tables_for(idx: int, arc: lt.TimingArc) -> list[dict[str, Any]]:
-            prefix = [owner_step, _step("timing", indices=[idx])]
+            prefix = [*owner_steps, _step("timing", indices=[idx])]
             out = [self._table_leaf(base, owner, "timing", idx, t, prefix) for t in arc.tables()]
             stage_counts: dict[str, int] = {}
             for stage_idx, stage in enumerate(arc.ccsn_stages()):
@@ -834,8 +873,8 @@ class LibertyData:
                     "is_needed": stage.is_needed,
                     "is_pass_gate": stage.is_pass_gate,
                     "stage_type": stage.stage_type,
-                    "miller_cap_rise": stage.miller_cap_rise,
-                    "miller_cap_fall": stage.miller_cap_fall,
+                    "miller_cap_rise": _json_number(stage.miller_cap_rise),
+                    "miller_cap_fall": _json_number(stage.miller_cap_fall),
                     "when": stage.when,
                 }
                 out.append(
@@ -866,7 +905,7 @@ class LibertyData:
                         "timing_sense": first.timing_sense,
                     }
                 ),
-                "src": _path_src([owner_step, _step("timing", indices=[idx])], f"{owner} · timing"),
+                "src": _path_src([*owner_steps, _step("timing", indices=[idx])], f"{owner} · timing"),
                 "children": tables_for(idx, arc),
             }
 
@@ -889,7 +928,7 @@ class LibertyData:
                         }
                     ),
                     "src": _path_src(
-                        [owner_step, _step("timing", indices=[idx])], f"{owner} · timing"
+                        [*owner_steps, _step("timing", indices=[idx])], f"{owner} · timing"
                     ),
                     "children": tables_for(idx, arc),
                 }
@@ -907,7 +946,7 @@ class LibertyData:
                 }
             ),
             "src": _path_src(
-                [owner_step, _step("timing", indices=[i for i, _ in members])],
+                [*owner_steps, _step("timing", indices=[i for i, _ in members])],
                 f"{owner} · timing",
             ),
             "children": when_children,
@@ -951,7 +990,7 @@ class LibertyData:
         table: str,
         container: str = "",
     ) -> dict[str, Any]:
-        cell_obj = self.doc.cell(cell)
+        cell_obj = self._cell(cell)
         if container == "ccsp":
             # group encodes "<dynamic_current idx>:<switching_group idx>",
             # arc_index = pg_current idx, table/pin = pg pin name.
@@ -994,11 +1033,11 @@ class LibertyData:
             "table": table,
             "kind": "table",
             "ndim": ndim,
-            "index_1": i1,
-            "index_2": i2,
-            "index_3": i3,
+            "index_1": _json_values(i1),
+            "index_2": _json_values(i2),
+            "index_3": _json_values(i3),
             "values": _reshape(values, n1, n2, n3, ndim),
-            "scalar": values[0] if ndim == 0 and values else None,
+            "scalar": _json_number(values[0]) if ndim == 0 and values else None,
             "labels": self._axis_labels(tbl.template, table),
         }
 
@@ -1011,7 +1050,9 @@ class LibertyData:
                     parts = [p.strip() for p in val.split(",")]
                     if len(parts) == 2:
                         try:
-                            m[parts[0]] = float(parts[1])
+                            value = _json_number(float(parts[1]))
+                            if value is not None:
+                                m[parts[0]] = value
                         except ValueError:
                             pass
             self._vmap = m
@@ -1049,13 +1090,13 @@ class LibertyData:
         keep = (lambda v: True) if lo is None else (lambda v: lo <= v <= hi)
         ri = [a for a, v in enumerate(i1) if keep(v)]
         cj = [b for b, v in enumerate(i2) if keep(v)]
-        grid = [[vals[a * n2 + b] for b in cj] for a in ri]
+        grid = [[_json_number(vals[a * n2 + b]) for b in cj] for a in ri]
         return {
             "table": "dc_current",
             "kind": "table",
             "ndim": 2,
-            "index_1": [i1[a] for a in ri],
-            "index_2": [i2[b] for b in cj],
+            "index_1": [_json_number(i1[a]) for a in ri],
+            "index_2": [_json_number(i2[b]) for b in cj],
             "index_3": [],
             "values": grid,
             "scalar": None,
@@ -1063,9 +1104,11 @@ class LibertyData:
             # Supply rails (volts) for the viewer's rail-relative resistance and
             # the delta-v cutoff; null when the cell's rails can't be resolved.
             "rails": None if lo is None else {"vss": lo, "vdd": hi},
-            # raw resistance (volts / current_unit) -> kilo-ohms
-            "r_scale_kohm": ((_si_scale(self.doc.voltage_unit) or 1.0)
-                             / (_si_scale(self.doc.current_unit) or 1.0)) / 1e3,
+            # Raw resistance (voltage_unit / current_unit) -> kilo-ohms.
+            "r_scale_kohm": _json_number(
+                ((_si_scale(self.doc.voltage_unit) or 1.0)
+                 / (_si_scale(self.doc.current_unit) or 1.0)) / 1e3
+            ),
         }
 
     def _ccs_payload(
@@ -1074,28 +1117,31 @@ class LibertyData:
         """CCS group -> slew x cap grid of value-vs-time waves.
 
         Each `vector` is one point in (input slew, output cap) space holding a
-        full value(time) wave. The grid cell summary is the 95%-decay time.
+        full value(time) wave. The summary is the time of peak magnitude.
         """
-        slews = sorted({v.index_1[0] for v in vectors if v.index_1})
-        caps = sorted({v.index_2[0] for v in vectors if v.index_2})
+        points = []
+        for v in vectors:
+            slew, cap = v.index_1, v.index_2
+            if slew and cap and math.isfinite(slew[0]) and math.isfinite(cap[0]):
+                points.append((slew[0], cap[0], v))
+        slews = sorted({s for s, _, _ in points})
+        caps = sorted({c for _, c, _ in points})
         si = {s: i for i, s in enumerate(slews)}
         ci = {c: j for j, c in enumerate(caps)}
         grid: list[list[Any]] = [[None] * len(caps) for _ in slews]
-        for v in vectors:
-            if not (v.index_1 and v.index_2):
-                continue
+        for slew, cap, v in points:
             time, current = v.index_3, v.values
-            grid[si[v.index_1[0]]][ci[v.index_2[0]]] = {
-                "time": time,
-                "current": current,
-                "reference_time": v.reference_time,
+            grid[si[slew]][ci[cap]] = {
+                "time": _json_values(time),
+                "current": _json_values(current),
+                "reference_time": _json_number(v.reference_time),
                 "t_peak": _t_peak(time, current),
             }
         template = vectors[0].template if vectors else None
         vars_ = self.templates.get(template or "", [None, None, None])
         labels = {
-            "index_1": self._with_unit(_ALIAS.get(vars_[0], vars_[0]), _VAR_KIND.get(vars_[0] or "")) if vars_[0] else "slew",
-            "index_2": self._with_unit(_ALIAS.get(vars_[1], vars_[1]), _VAR_KIND.get(vars_[1] or "")) if len(vars_) > 1 and vars_[1] else "load",
+            "index_1": self._with_unit(_ALIAS.get(vars_[0], vars_[0]), _VAR_KIND.get(vars_[0] or "")) if vars_[0] else self._with_unit("slew", "time"),
+            "index_2": self._with_unit(_ALIAS.get(vars_[1], vars_[1]), _VAR_KIND.get(vars_[1] or "")) if len(vars_) > 1 and vars_[1] else self._with_unit("load", "cap"),
             "time": self._with_unit(vars_[2] if len(vars_) > 2 and vars_[2] else "time", "time"),
             "current": self._with_unit(value_label, value_label),
         }

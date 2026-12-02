@@ -7,19 +7,21 @@ import glob
 import os
 import re
 import resource
+import stat
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from liberty_tools._native import (
+    _def_instance_header,
     read_def_hierarchy,
     set_threads,
     write_instance_bbox_csv,
     write_instance_parquet,
     write_instance_table,
 )
-from liberty_tools._text_input import open_text
 
 from .clock_data import (
     ClockDataError,
@@ -201,21 +203,7 @@ def effective_batch_size(max_bytes: int, requested: int) -> int:
 
 def read_header(path: Path) -> tuple[int, int]:
     """Return ``(dbu_per_micron, components)`` from a plain or gzipped DEF."""
-    dbu: int | None = None
-    components: int | None = None
-    with open_text(path, errors="replace") as (handle, _):
-        for line in handle:
-            tokens = line.split()
-            if not tokens:
-                continue
-            head = tokens[0]
-            if head == "UNITS":
-                if len(tokens) >= 4 and tokens[1] == "DISTANCE" and tokens[2] == "MICRONS":
-                    dbu = int(tokens[3])
-            elif head == "COMPONENTS" and len(tokens) >= 2 and tokens[1].isdigit():
-                components = int(tokens[1])
-            if dbu is not None and components is not None:
-                break
+    dbu, components = _def_instance_header(path)
     if dbu is None or components is None:
         raise ValueError(f"{path}: missing UNITS DISTANCE MICRONS or COMPONENTS header")
     return dbu, components
@@ -346,7 +334,6 @@ def run_instances(
     if fmt == "parquet" and output is None:
         output = Path("instances.parquet")
 
-    output_existed = output.exists() if output is not None else False
     if rss_bytes() > memory_ceiling(max_memory):
         print(
             f"error: process already uses {rss_bytes() / 1024**2:.0f} MiB, above the "
@@ -359,24 +346,28 @@ def run_instances(
     started = time.perf_counter()
     parquet_info: tuple[int, int] | None = None
     lef_list = [Path(p) for p in lefs]
+    staged: Path | None = None
+    staging = None
     try:
-        expected = None
+        if output is not None:
+            staging = tempfile.TemporaryDirectory(prefix=".instances-", dir=output.parent)
+            staged = Path(staging.name) / "output"
         if block_defs:
             hierarchy = read_def_hierarchy(lef_list, def_path, block_defs)
             dbu_per_micron = hierarchy.dbu_per_micron
             eff_batch = effective_batch_size(max_memory, batch_size)
             written, row_groups = hierarchy._write_instances(
-                fmt, output, eff_batch, columns, sequential, clock
+                fmt, staged, eff_batch, columns, sequential, clock
             )
             if row_groups is not None:
                 parquet_info = (eff_batch, row_groups)
         else:
-            dbu_per_micron, expected = read_header(def_path)
+            dbu_per_micron, _ = read_header(def_path)
             if fmt == "table":
                 written = write_instance_table(
                     lef_list,
                     def_path,
-                    output,
+                    staged,
                     columns=columns,
                     sequential=sequential,
                     clock=clock,
@@ -385,50 +376,48 @@ def run_instances(
                 written = write_instance_bbox_csv(
                     lef_list,
                     def_path,
-                    output,
+                    staged,
                     columns=columns,
                     sequential=sequential,
                     clock=clock,
                 )
             else:
-                assert output is not None
+                assert staged is not None
                 eff_batch = effective_batch_size(max_memory, batch_size)
                 written, row_groups = write_instance_parquet(
                     lef_list,
                     def_path,
-                    output,
+                    staged,
                     eff_batch,
                     columns=columns,
                     sequential=sequential,
                     clock=clock,
                 )
                 parquet_info = (eff_batch, row_groups)
+        peak_bytes = peak_rss_bytes()
+        if peak_bytes > memory_ceiling(max_memory):
+            print(
+                f"error: peak RSS reached {peak_bytes / 1024**2:.0f} MiB, above the "
+                f"{max_memory / 1024**2:.0f} MiB --max-memory limit "
+                f"(+{int(_MEMORY_TOLERANCE * 100)}% tolerance)",
+                file=sys.stderr,
+            )
+            return 1
+        if output is not None and staged is not None:
+            try:
+                mode = output.stat().st_mode
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISREG(mode):
+                    staged.chmod(stat.S_IMODE(mode))
+            staged.replace(output)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        if output is not None and not output_existed:
-            output.unlink(missing_ok=True)
         return 1
-
-    elapsed = time.perf_counter() - started
-    peak_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if expected is not None and written > expected:
-        print(
-            f"error: parsed {written} instances but the DEF header says {expected}",
-            file=sys.stderr,
-        )
-        if output is not None:
-            output.unlink(missing_ok=True)
-        return 1
-    if peak_rss_bytes() > memory_ceiling(max_memory):
-        print(
-            f"error: peak RSS reached {peak_rss_bytes() / 1024**2:.0f} MiB, above the "
-            f"{max_memory / 1024**2:.0f} MiB --max-memory limit "
-            f"(+{int(_MEMORY_TOLERANCE * 100)}% tolerance)",
-            file=sys.stderr,
-        )
-        if output is not None:
-            output.unlink(missing_ok=True)
-        return 1
+    finally:
+        if staging is not None:
+            staging.cleanup()
 
     if output is not None:
         report_instances(
@@ -437,9 +426,9 @@ def run_instances(
             output,
             written,
             dbu_per_micron,
-            elapsed,
+            time.perf_counter() - started,
             max_memory,
-            peak_kib,
+            peak_bytes // 1024,
             parquet_info,
         )
     return 0

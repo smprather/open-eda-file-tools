@@ -11,7 +11,11 @@ default is all logical CPUs.
 | `--mode` | Memory | Speed | Best for |
 | --- | --- | --- | --- |
 | `auto` (default) | Whole file + per-net results | Fastest (parallel Rayon across net blocks) | Files that fit comfortably in RAM (e.g. 95 MB `vga_lcd` in 0.39 s, 216 MiB RSS) |
-| `stream` | Single net block buffered at a time | ~2× slower, ~5× lower peak RSS | Multi-GB SPEF files or memory-constrained hosts (95 MB `vga_lcd` in 0.87 s, 44 MiB RSS) |
+| `stream` | Header, name map, per-net results, and one buffered electrical net block | ~2× slower, ~5× lower peak RSS | Multi-GB SPEF files or memory-constrained hosts (95 MB `vga_lcd` in 0.87 s, 44 MiB RSS) |
+
+`header()` stops at the first net header. `pex-tools summary` reads the header
+and aggregate inputs in one pass in either mode. With `keep_entries=False`,
+`parse(mode="stream")` returns the same header and per-net data as `auto`.
 
 ## CLI
 
@@ -35,6 +39,7 @@ info = pex_tools.header("design.spef")
 nets = pex_tools.summaries("design.spef", mode="auto")
 hist = pex_tools.histogram("design.spef", bins=20, mode="auto")
 parsed = pex_tools.parse("design.spef")
+streamed = pex_tools.parse("design.spef.gz", keep_entries=False, mode="stream")
 
 for net in parsed.nets:
     for cap in net.caps:
@@ -49,6 +54,9 @@ returns each electrical net’s declared total capacitance, ground and
 coupling capacitance, and resistor count and sum in the file’s units.
 `parse` also exposes individual connections, capacitors, and resistors
 when `keep_entries` is enabled.
+`parse_streaming` returns the same data as `parse(path, false)` with one net
+block buffered at a time. `summaries_with_header` reads the header and
+per-net totals from a single open.
 
 ```rust
 use std::path::Path;
@@ -68,7 +76,8 @@ for parallel summaries, full parsing, and histograms.
 ## Supported Syntax & Extensions
 
 - Header: `*SPEF` / `*DSPF`, design, vendor, program, version, divider/delimiter, and `T_UNIT` / `C_UNIT` / `R_UNIT` / `L_UNIT`.
-- `*NAME_MAP` and `*PORTS`.
+- `*NAME_MAP` and `*PORTS` with bare or name-mapped identifiers. Tagged `*P` records in `*PORTS` are also accepted.
 - `*D_NET` and `*R_NET` blocks with `*CONN`, `*CAP` (ground and coupling), `*RES`, `*INDUC`, `*END`.
+- Declared net capacitance, capacitor values, and resistor values accept a finite scalar or a complete, finite `min:typ:max` triplet. Triplets use the typical value in entries, totals, and histograms. Malformed or missing values return a parse error with net and record context.
 - DSPF connection attributes (`*C x y`, `*L`, `*S`, `*D cell`), exposing coordinates as `conn.x` and `conn.y`.
 - Inline SPICE `$` extension comments preserved verbatim on `cap.ext`, `res.ext`, and `net.ext` (for example `layer=M2 x=1 y=2`).

@@ -56,6 +56,12 @@ defines the mapped block's footprint and anchors its placement. Leaf cells
 use their LEF sizes. Unplaced components have no bounding box and are skipped.
 Cyclic block mappings and incomplete `COMPONENTS` sections are errors.
 
+The flat and hierarchical readers accept stale `COMPONENTS` counts and
+require the section's end marker. The `instances` CLI publishes a named CSV,
+table or Parquet file after the writer and peak-RSS check succeed. A failure
+leaves the previous file in place. With no output path, CSV and table rows
+stream to stdout.
+
 In Python, use `def_tools.read_def_hierarchy(lefs, def_path, block_defs)` and
 iterate `hierarchy.instances()`. In Rust, use `def::read_def_hierarchy` and
 `DefHierarchy::instances`. Both APIs return integer bounding boxes at the
@@ -201,8 +207,8 @@ uv run def-tools cache create --def design.def.gz -o design.ldefcache
 uv run def-tools net-shapes --cache-dir design.ldefcache --net VDD --layer met1 -o vdd_met1.csv
 ```
 
-`net-shapes` reads every routed net an OpenROAD or Innovus DEF writes, not
-just vendor-simple ones. Coordinates are integer DBU. `*` repeats the
+`net-shapes` selects the exact, case-sensitive net name. Matching duplicate
+records contribute rows in source order. Coordinates are integer DBU. `*` repeats the
 previous point's coordinate; three-value points carry a wire extension that
 widens the bbox past the segment endpoint; `VIRTUAL` points update the
 previous point without producing a shape; `MASK`, `TAPER`, `TAPERRULE` and
@@ -212,7 +218,10 @@ previous point without producing a shape; `MASK`, `TAPER`, `TAPERRULE` and
 `route_status` comes from a bare status right before it (DEF 5.8
 `+ FIXED + RECT ...`) and is `ROUTED` otherwise. When a regular-net width is
 available from a DEF nondefault or taper rule, terminals default to half that
-width. Fractional rule widths round to the nearest DBU. A regular wire with
+width. A net-level rule applies whether its clause precedes or follows the
+routing. Fractional rule widths and explicit path widths round to the nearest
+DBU, with half units rounding up. Negative, nonfinite or out-of-range widths
+are errors. A regular wire with
 only a technology LEF width uses zero here.
 Special-net terminals are flush by default, with half-width extensions at
 orthogonal bends. Explicit point extensions take precedence.
@@ -230,6 +239,14 @@ the CLI prints one warning line to stderr; `write_net_shapes_csv` /
 `write_net_shapes_csv_from_cache` return the counts as a dict, and the
 `def_tools.net_shapes` iterator exposes them via `.skipped`. Cache queries
 return identical rows and counts to direct scans.
+
+Each cache refresh builds a generation under `generation-*` and switches the
+`current` selector after its data files are complete. Queries open the selected
+generation under a shared lock during loading. Retired generations are removed
+after active readers finish. Failed and interrupted builds leave the selected
+generation intact. An absent selector identifies the legacy flat v1 layout,
+including an optional `width_rules.bin`. Refreshing it leaves the flat files
+available to legacy readers. The cache directory can be queried read-only.
 
 ## Rust physical layout API
 
@@ -285,6 +302,11 @@ split and parsed in parallel.
 `--threads N` (or `def_tools.set_threads(N)`) limits a run to N CPUs; the
 default is all logical CPUs. The scan thread counts inside the limit, and with
 N = 1 nothing overlaps. Output is identical for every N.
+
+The combined Rust reader constructs owned instance boxes in its existing worker
+chunks and returns boxes in DEF order. The standalone bbox iterator uses the
+same conversion. See [combined DEF benchmark](def-performance.md) for timings,
+peak RSS, and the scanner-overlap comparison.
 
 Measured on a Ryzen 9 5900X (12 cores / 24 threads), files in page cache:
 

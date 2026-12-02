@@ -1,5 +1,7 @@
 """Cross-library comparison (issue #4)."""
 
+import math
+import re
 from pathlib import Path
 
 import pytest
@@ -1409,3 +1411,155 @@ def test_targeted_comparison_reports_duplicate_unselected_cells(tmp_path):
     assert result.entries == []
     assert result.duplicate_cells == ["u1"]
     assert result.summary()["has_differences"] is True
+
+
+def test_when_comparison_uses_liberty_xor_precedence(tmp_path):
+    def document(name, condition):
+        source = OURS.replace('related_pin : "a";', f'related_pin : "a"; when : "{condition}";')
+        return lt.parse_file(_write(tmp_path, name, source))
+
+    implicit = document("implicit.lib", "A & B ^ C")
+    equivalent = document("equivalent.lib", "A & (B ^ C)")
+    different = document("different.lib", "(A & B) ^ C")
+    assert len(lt.compare(implicit, equivalent).matched) == 4
+    result = lt.compare(implicit, different)
+    assert result.matched == []
+    assert len(result.only_in_a) == len(result.only_in_b) == 1
+
+
+@pytest.mark.parametrize("interpolate", [False, True])
+def test_axisless_scalar_is_compared_as_data(tmp_path, interpolate):
+    source = re.sub(
+        r"cell_rise \(delay_template\) \{[^}]+}",
+        'cell_rise (scalar) { values ("1"); }',
+        OURS,
+    )
+    a = lt.parse_file(_write(tmp_path, "a.lib", source))
+    b = lt.parse_file(_write(tmp_path, "b.lib", source.replace('("1")', '("1000")')))
+    result = lt.compare(a, b, interpolate=interpolate)
+    (point,) = result.matched
+    assert point.delta is not None
+    assert (point.value_a, point.value_b, abs(point.delta)) == (1, 1000, 999)
+    assert result.has_differences
+    assert not lt.compare(a, a, interpolate=interpolate).has_differences
+
+    malformed = lt.parse_file(_write(
+        tmp_path, "malformed.lib", source.replace('values ("1")', 'values ("1, 2")'),
+    ))
+    (diagnostic,) = lt.compare(a, malformed, interpolate=interpolate).malformed_tables
+    assert (diagnostic.expected_values, diagnostic.actual_values) == (1, 2)
+
+    other_unit = lt.parse_file(_write(tmp_path, "ps.lib", source.replace("1ns", "1ps")))
+    assert lt.compare(a, other_unit, interpolate=interpolate).unit_mismatches[0].dimension == "time"
+
+
+def test_interpolation_reads_only_the_neighbors_of_an_exact_axis_coordinate():
+    from liberty_tools.comparison import _interpolate
+
+    assert _interpolate([[1, 2]], [float("nan"), 3], [2]) == 3
+    assert _interpolate([[1, 2]], [float("nan"), 4], [2]) == 4
+    assert _interpolate([[1, 2]], [3, float("nan")], [1]) == 3
+    assert _interpolate([[1, 2]], [float("nan"), 3], [1.5]) is None
+    assert _interpolate([[1, 2], [10, 20]], [float("nan"), float("nan"), 3, 5], [2, 15]) == 4
+
+
+def test_comparison_interpolates_a_finite_endpoint_next_to_a_missing_sample(tmp_path):
+    source = re.sub(
+        r"cell_rise \(delay_template\) \{[^}]+}",
+        'cell_rise (delay_template) { index_1 ("1, 2"); values ("nan, 3"); }',
+        OURS,
+    )
+    a = lt.parse_file(_write(tmp_path, "a.lib", source))
+    b = lt.parse_file(_write(tmp_path, "b.lib", source.replace("nan, 3", "nan, 4")))
+    result = lt.compare(a, b, interpolate=True, grid={"index_1": [1, 1.5, 2]})
+    assert [(p.index_1, p.value_a, p.value_b, p.delta) for p in result.entries] == [
+        (1, None, None, None), (1.5, None, None, None), (2, 3, 4, -1),
+    ]
+
+
+def test_ccs_waves_pair_by_operating_point_and_report_reference_time(tmp_path):
+    def wave(slew, cap, reference, samples):
+        return f"""
+          vector (ccst_template) {{
+            index_1 ("{slew}"); index_2 ("{cap}"); index_3 ("1, 2");
+            reference_time : {reference}; values ("{samples}");
+          }}"""
+
+    one = wave(0.1, 1, 2, "10, 20")
+    two = wave(0.2, 2, 3, "30, 40")
+    source = CURRENT_LIBRARY.replace(
+        "variable_2 : output_voltage;",
+        "variable_2 : total_output_net_capacitance; variable_3 : time;",
+    )
+
+    def document(name, vectors, current="1mA", *, permute_axes=False):
+        content = re.sub(
+            r"output_current_rise \(ccst_template\) \{[^}]+}",
+            lambda _: "output_current_rise () {" + "".join(vectors) + "}",
+            source,
+        )
+        if permute_axes:
+            content = content.replace(
+                "variable_1 : input_net_transition;\n"
+                "    variable_2 : total_output_net_capacitance; variable_3 : time;",
+                "variable_1 : total_output_net_capacitance;\n"
+                "    variable_2 : input_net_transition; variable_3 : time;",
+            )
+        return lt.parse_file(_write(tmp_path, name, content.replace("1mA", current)))
+
+    a = document("a.lib", [one, two])
+    b = document("reordered.lib", [two, wave(0.10000000001, 1, 2, "10, 20")])
+    for interpolate in (False, True):
+        diff = lt.compare(a, b, table="output_current_rise", interpolate=interpolate)
+        assert len(diff.matched) == 4
+        assert not diff.has_differences
+
+    axis_permuted = document(
+        "axis_permuted.lib",
+        [wave(1, 0.1, 2, "10, 20"), wave(2, 0.2, 3, "30, 40")],
+        permute_axes=True,
+    )
+    assert not lt.compare(a, axis_permuted, table="output_current_rise").has_differences
+    sample = lt.compare(a, document("sample.lib", [two, wave(0.1, 1, 2, "10, 21")]))
+    assert [entry.delta for entry in sample.mismatched] == [-1]
+
+    time = lt.compare(a, document("time.lib", [two, wave(0.1, 1, 200, "10, 20")]))
+    assert time.has_differences and time.summary()["waveform_mismatches"] == 1
+    (mismatch,) = time.waveform_mismatches
+    assert (mismatch.reason, mismatch.reference_time_a, mismatch.reference_time_b) == (
+        "reference_time", 2, 200,
+    )
+    assert time.mismatched == []
+
+    moved = lt.compare(a, document("moved.lib", [two, wave(0.3, 1, 2, "10, 20")]))
+    assert [m.reason for m in moved.waveform_mismatches] == ["unmatched", "unmatched"]
+    duplicate = lt.compare(a, document("duplicate.lib", [one, one, two]))
+    assert duplicate.has_differences
+    assert {m.reason for m in duplicate.waveform_mismatches} == {"ambiguous"}
+    empty = lt.compare(a, document("empty.lib", []))
+    assert empty.has_differences
+    assert [m.reason for m in empty.waveform_mismatches] == ["unmatched", "unmatched"]
+
+    units = lt.compare(a, document("units.lib", [two, one], current="1A"))
+    assert {m.dimension for m in units.unit_mismatches} == {"current"}
+    assert all(not point.table.startswith("output_current_rise") for point in units.entries)
+
+
+@pytest.mark.parametrize("tolerance", [0.0, 0.1, 0.5, 0.99, 1.0, -0.1])
+def test_axis_matches_agree_with_first_match_scan(tolerance):
+    from liberty_tools.comparison import _axis_matches, _match_value
+
+    sorted_axis = [-10.0, -1.0, -0.1, 0.0, 0.0, 0.1, 0.3, 1.0, 1.1, 10.0]
+    boundaries = sorted_axis + [-tolerance, tolerance, -11.0, -0.51, 0.05, 0.5, 11.0]
+    targets = sorted(
+        boundaries + [
+            math.nextafter(value, direction)
+            for value in boundaries
+            for direction in (-math.inf, math.inf)
+        ]
+    )
+    for queries in (targets, targets[::-1], targets + [math.inf, math.nan]):
+        for candidates in (sorted_axis, sorted_axis[::-1], [-1.0, math.nan, 0.0, 10.0], []):
+            assert _axis_matches(queries, candidates, tolerance) == [
+                _match_value(candidates, value, tolerance) for value in queries
+            ]

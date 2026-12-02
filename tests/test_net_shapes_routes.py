@@ -254,3 +254,79 @@ def test_cache_and_direct_queries_agree_on_new_constructs(tmp_path):
         assert _native.write_net_shapes_csv(design, net, layer, direct) == \
             _native.write_net_shapes_csv_from_cache(tmp_path / "cache", net, layer, cached)
         assert direct.read_bytes() == cached.read_bytes()
+
+
+def csv_parity(design: Path, net: str, cache: Path | None = None) -> bytes:
+    direct = design.with_suffix(".direct.csv")
+    cached = design.with_suffix(".cached.csv")
+    if cache is None:
+        cache = design.parent / "cache"
+        _native.write_def_cache(design, cache)
+    assert _native.write_net_shapes_csv(design, net, "M1", direct) == (
+        _native.write_net_shapes_csv_from_cache(cache, net, "M1", cached)
+    )
+    assert direct.read_bytes() == cached.read_bytes()
+    return direct.read_bytes()
+
+
+def test_net_selection_preserves_case_and_duplicate_record_order(tmp_path: Path) -> None:
+    design = write_def(tmp_path, """
+- Rail + ROUTED M1 ( 0 0 ) ( 10 0 ) ;
+- rail + ROUTED M1 ( 0 100 ) ( 10 100 ) ;
+- Rail + ROUTED M1 ( 0 200 ) ( 10 200 ) ;
+""")
+    cache = tmp_path / "cache"
+    _native.write_def_cache(design, cache)
+    for net, expected in (("Rail", [0, 200]), ("rail", [100]), ("RAIL", [])):
+        assert [shape.y1 for shape in def_tools.net_shapes(design, net, "M1")] == expected
+        assert len(csv_parity(design, net, cache).splitlines()) == len(expected) + 1
+
+
+@pytest.mark.parametrize("rule_first", [False, True])
+def test_net_rule_and_quoted_properties_are_clause_aware(tmp_path: Path, rule_first: bool) -> None:
+    route = '+ PROPERTY label "+" text "( + NONDEFAULTRULE wrong ROUTED )" + ROUTED M1 ( 0 0 ) ( 100 0 )'
+    rule = "+ NONDEFAULTRULE wide"
+    clauses = [rule, route] if rule_first else [route, rule]
+    design = write_def(tmp_path, "- a + SUBNET sub ( u1 Y ) NONDEFAULTRULE wrong " + " ".join(clauses) + " ;")
+    design.write_text(design.read_text().replace("NETS 1", """NONDEFAULTRULES 2 ;
+- wide + LAYER M1 WIDTH 40 ;
+- wrong + LAYER M1 WIDTH 10 ;
+END NONDEFAULTRULES
+NETS 1""", 1))
+    assert rows(design, "a", "M1") == [("", 40, 0, 0, 100, 0, -20, -20, 120, 20)]
+    assert len(csv_parity(design, "a").splitlines()) == 2
+
+
+def test_decimal_route_widths_round_in_initial_and_new_paths(tmp_path: Path) -> None:
+    design = write_def(tmp_path, "", """
+- a + ROUTED M1 12.5 ( 0 0 ) ( 100 0 )
+  NEW M1 0 ( 0 30 ) ( 100 30 )
+  NEW M1 19.5 ( 0 60 ) ( 100 60 ) ;
+""")
+    assert [shape.width for shape in def_tools.net_shapes(design, "a", "M1")] == [13, 0, 20]
+    assert len(csv_parity(design, "a").splitlines()) == 4
+
+
+def test_late_rule_spans_a_long_net(tmp_path: Path) -> None:
+    points = " ".join(f"( {x} 0 )" for x in range(12_000))
+    design = write_def(tmp_path, f"- a + ROUTED M1 {points} + NONDEFAULTRULE wide ;")
+    design.write_text(design.read_text().replace(
+        "NETS 1",
+        "NONDEFAULTRULES 1 ; - wide + LAYER M1 WIDTH 40 ; END NONDEFAULTRULES\nNETS 1",
+        1,
+    ))
+    shapes = list(def_tools.net_shapes(design, "a", "M1"))
+    assert len(shapes) == 11_999
+    assert all((shape.width, shape.lly, shape.ury) == (40, -20, 20) for shape in shapes)
+    assert len(csv_parity(design, "a").splitlines()) == 12_000
+
+
+@pytest.mark.parametrize("width", ["-1", "nan", "+Inf", "-Infinity", "9223372036854775808", "1e999"])
+def test_invalid_route_width_is_contextual(tmp_path: Path, width: str) -> None:
+    design = write_def(tmp_path, "", f"- a + ROUTED M1 {width} ( 0 0 ) ( 100 0 ) ;")
+    cache = tmp_path / "cache"
+    _native.write_def_cache(design, cache)
+    with pytest.raises(RuntimeError, match=r"invalid .*width.*DEF byte"):
+        rows(design, "a", "M1")
+    with pytest.raises(RuntimeError, match=r"invalid .*width.*DEF byte"):
+        _native.write_net_shapes_csv_from_cache(cache, "a", "M1", tmp_path / "out.csv")

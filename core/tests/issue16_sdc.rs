@@ -214,6 +214,41 @@ fn resolves_generated_clocks_in_file_order() {
 }
 
 #[test]
+fn generated_clock_resolves_symbolic_masters_and_consumes_duty_cycle() {
+    if !tcl_available() {
+        return;
+    }
+    let file = Fixture::new(
+        r#"
+        create_clock -name first -period 10 [get_ports clk]
+        create_clock -name second -period 20 [get_ports clk]
+        create_clock -name {master with space} -period 30 [get_ports clk]
+        create_clock -name clock:second -period 7 [get_ports clk]
+        create_generated_clock -source [get_ports clk] -master_clock [get_clocks second] -divide_by 2 [get_pins div/Q]
+        create_generated_clock -source [get_ports clk] -master_clock second -multiply_by 2 -duty_cycle 50 [get_pins mul/Q]
+        create_generated_clock -master_clock [get_clocks {{master with space}}] -divide_by 2 [get_pins div_space/Q]
+        create_generated_clock -master_clock {master with space} -divide_by 3 [get_pins third/Q]
+        create_generated_clock -master_clock clock:second -divide_by 2 [get_pins tagged/Q]
+        create_generated_clock -master_clock [get_clocks unknown] -source [get_pins div/Q] -divide_by 2 [get_pins unknown/Q]
+        "#,
+    );
+    let found = clocks(&file.0).unwrap();
+    for (clock, (source, master, period)) in found[4..].iter().zip([
+        ("div/Q", "second", Some(40.0)),
+        ("mul/Q", "second", Some(10.0)),
+        ("div_space/Q", "master with space", Some(60.0)),
+        ("third/Q", "master with space", Some(90.0)),
+        ("tagged/Q", "clock:second", Some(14.0)),
+        ("unknown/Q", "unknown", None),
+    ]) {
+        assert_eq!(clock.name, source);
+        assert_eq!(clock.sources, [format!("pin:{source}")]);
+        assert_eq!(clock.generated_from.as_deref(), Some(master));
+        assert_eq!(clock.period, period);
+    }
+}
+
+#[test]
 fn symbolic_collections_keep_one_root_per_endpoint() {
     if !tcl_available() {
         return;
@@ -255,6 +290,11 @@ fn reports_invalid_clock_options_with_the_path() {
         ("create_clock -period", "-period"),
         ("create_clock -waveform {0 invalid}", "-waveform"),
         ("create_generated_clock -divide_by NaN", "-divide_by"),
+        ("create_generated_clock -duty_cycle", "-duty_cycle"),
+        (
+            "create_generated_clock -master_clock [get_clocks {a b}]",
+            "-master_clock requires one clock",
+        ),
     ] {
         let file = Fixture::new(script);
         let error = clocks(&file.0).unwrap_err().to_string();

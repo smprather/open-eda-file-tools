@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +86,10 @@ def write_design(
     return lef, design
 
 
+def cache_generation(cache: Path) -> Path:
+    return cache / (cache / "current").read_text().strip()
+
+
 # Output of the reference build (e98bd32) on the same DEF.
 CACHE_ROUND_TRIP_CSV = (
     "clock,root_type,root_name,instance,macro,net,is_clock_cell\n"
@@ -121,7 +129,9 @@ def outputs(tmp_path: Path, lef: Path, design: Path, tag: str) -> dict[str, Any]
         "csv": csv.read_bytes(),
         "table": table.read_bytes(),
         "parquet": parquet.read_bytes(),
-        "cache": {path.name: path.read_bytes() for path in sorted(cache.iterdir())},
+        "cache": {
+            path.name: path.read_bytes() for path in sorted(cache_generation(cache).iterdir())
+        },
         "iter": [row.as_tuple() for row in def_tools.instance_bboxes([lef], design)],
         "trace": _native.clock_tree_cells(
             design, ["port:clk"], [("INV", ["A"], ["Y"], False, [])], False
@@ -144,6 +154,26 @@ def test_outputs_do_not_depend_on_the_thread_limit(tmp_path: Path) -> None:
     assert len(unlimited["shapes"]) == 1
     assert single == unlimited
     assert three == unlimited
+
+
+@pytest.mark.parametrize("header", [
+    "DESIGN\nCOMPONENTS\n;",
+    "PROPERTYDEFINITIONS\nCOMPONENT\nCOMPONENTS STRING ;\nEND PROPERTYDEFINITIONS",
+    "DESIGN scan ; COMPONENTMASKSHIFT COMPONENTS NETS ;",
+])
+def test_header_keywords_in_other_statements_are_ignored(tmp_path: Path, header: str) -> None:
+    lef, design = write_design(tmp_path, components=3)
+    design.write_text(design.read_text().replace("DESIGN scan ;", header))
+    assert [row.instance for row in def_tools.instance_bboxes([lef], design)] == ["u0", "u1", "u2"]
+    hierarchy = def_tools.read_def_hierarchy([lef], design, [])
+    assert [row.instance for row in hierarchy.instances()] == ["u0", "u1", "u2"]
+    out, cache = tmp_path / "out.csv", tmp_path / "cache"
+    assert CliRunner().invoke(main, [
+        "instances", "--lef", str(lef), "--def", str(design), "--output", str(out)
+    ]).exit_code == 0
+    def_tools.write_def_cache(design, cache)
+    def_tools.write_net_shapes_csv_from_cache(cache, "n1", "met2", out)
+    assert len(out.read_text().splitlines()) == 2
 
 
 def test_records_named_like_section_keywords_are_skipped(tmp_path: Path) -> None:
@@ -262,6 +292,170 @@ def test_cache_round_trip_with_duplicate_and_unknown_instances(tmp_path: Path) -
     from_def = (tmp_path / "def.csv").read_text(encoding="utf-8")
     assert (tmp_path / "cache.csv").read_text(encoding="utf-8") == from_def
     assert from_def == CACHE_ROUND_TRIP_CSV
+
+
+def test_failed_cache_refresh_preserves_previous_generation(tmp_path: Path) -> None:
+    _, design = write_design(tmp_path, components=3)
+    cache = tmp_path / "cache"
+    def_tools.write_def_cache(design, cache)
+    missing = tmp_path / "missing.def"
+    bad = tmp_path / "bad.def"
+    bad.write_text(design.read_text().replace("( u1 A )", "( u1 A extra )"))
+    truncated = tmp_path / "truncated.def"
+    truncated.write_text(design.read_text().split("END NETS")[0])
+    between_sections = tmp_path / "between.def"
+    between_sections.write_text(design.read_text().split("PINS 1")[0])
+
+    def query() -> tuple[bytes, bytes]:
+        shapes, clocks = tmp_path / "shapes.csv", tmp_path / "clocks.csv"
+        def_tools.write_net_shapes_csv_from_cache(cache, "n1", "met2", shapes)
+        def_tools.write_clock_instances_csv_from_cache(
+            cache, [("clk", "port", "clk")], ["inv"], clocks
+        )
+        return shapes.read_bytes(), clocks.read_bytes()
+
+    original = query()
+    for source in (missing, bad, truncated, between_sections):
+        with pytest.raises((OSError, RuntimeError)):
+            def_tools.write_def_cache(source, cache)
+        assert query() == original
+
+    fresh = tmp_path / "fresh"
+    with pytest.raises((OSError, RuntimeError)):
+        def_tools.write_def_cache(bad, fresh)
+    with pytest.raises((OSError, RuntimeError)):
+        def_tools.write_net_shapes_csv_from_cache(fresh, "n1", "met2", None)
+
+
+@pytest.mark.parametrize("has_widths", [False, True])
+def test_legacy_cache_read_and_migration(tmp_path: Path, has_widths: bool) -> None:
+    # Binary files were generated from the adjacent DEF source with 61027ff.
+    fixture = Path(__file__).parent / "fixtures" / "def_cache_v1"
+    cache = shutil.copytree(fixture, tmp_path / "cache")
+    if not has_widths:
+        (cache / "width_rules.bin").unlink()
+    expected = {"Rail": 40 if has_widths else 0, "rail": 0}
+    out = tmp_path / "out.csv"
+    for name, width in expected.items():
+        def_tools.write_net_shapes_csv_from_cache(cache, name, "M1", out)
+        assert out.read_text().splitlines()[1].split(",")[:6] == [
+            name, "NETS", "ROUTED", "", "M1", str(width),
+        ]
+    def_tools.write_net_shapes_csv_from_cache(cache, "RAIL", "M1", out)
+    assert len(out.read_text().splitlines()) == 1
+    def_tools.write_clock_instances_csv_from_cache(cache, [("clk", "port", "clk")], ["inv"], out)
+    assert "legacy,INV,clk,true" in out.read_text()
+
+    legacy = {path.name: path.read_bytes() for path in cache.iterdir()}
+    def_tools.write_def_cache(fixture / "source.def.txt", cache)
+    assert cache_generation(cache).is_dir()
+    assert {name: (cache / name).read_bytes() for name in legacy} == legacy
+
+    generation = cache_generation(cache)
+    paths = [cache, generation, *cache.iterdir(), *generation.iterdir()]
+    modes = {path: path.stat().st_mode for path in paths}
+    try:
+        for path in modes:
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        def_tools.write_net_shapes_csv_from_cache(cache, "Rail", "M1", out)
+        assert len(out.read_text().splitlines()) == 2
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)
+
+
+def wait_for_cache_test(condition) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        if time.monotonic() >= deadline:
+            pytest.fail("cache test process did not reach its synchronization point")
+        time.sleep(0.01)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a Unix FIFO and file lock")
+def test_cache_refresh_coordinates_processes_and_recovers_after_interruption(tmp_path: Path) -> None:
+    import fcntl
+
+    _, first = write_design(tmp_path / "first", components=3)
+    _, second = write_design(tmp_path / "second", components=3)
+    second.write_text(second.read_text().replace("u0", "b0").replace("( 100 50 )", "( 100 80 )"))
+    cache = tmp_path / "cache"
+    shapes = tmp_path / "shapes.csv"
+    clocks = tmp_path / "clocks.csv"
+    roots = [("clk", "port", "clk")]
+
+    def query() -> tuple[str, str]:
+        def_tools.write_net_shapes_csv_from_cache(cache, "n1", "met2", shapes)
+        def_tools.write_clock_instances_csv_from_cache(cache, roots, ["inv"], clocks)
+        return shapes.read_text(), clocks.read_text()
+
+    def publisher(path: Path) -> subprocess.Popen:
+        return subprocess.Popen([
+            sys.executable, "-c",
+            "import def_tools, sys; def_tools.set_threads(1); def_tools.write_def_cache(*sys.argv[1:])",
+            str(path), str(cache),
+        ])
+
+    def_tools.write_def_cache(first, cache)
+    a = query()
+    def_tools.write_def_cache(second, cache)
+    b = query()
+    assert all(left != right for left, right in zip(a, b))
+    def_tools.write_def_cache(first, cache)
+    prior = cache_generation(cache)
+
+    writers = []
+    try:
+        with (cache / "publication.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            writers = [publisher(second), publisher(first)]
+            wait_for_cache_test(lambda: len(list(cache.glob("generation-*/current"))) == 2)
+            assert cache_generation(cache) == prior and prior.is_dir()
+            assert all(writer.poll() is None for writer in writers)
+        for _ in range(4):
+            shape_bytes, clock_bytes = query()
+            assert shape_bytes in (a[0], b[0])
+            assert clock_bytes in (a[1], b[1])
+        for writer in writers:
+            assert writer.wait(timeout=10) == 0
+    finally:
+        for writer in writers:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait()
+    assert query() in (a, b)
+    assert not prior.exists()
+
+    # Stop a third publisher while it is reading a valid prefix on a pipe.
+    expected = query()
+    fifo = tmp_path / "unfinished.def"
+    os.mkfifo(fifo)
+    writer = publisher(fifo)
+    fd = None
+    try:
+        def connect() -> bool:
+            nonlocal fd
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as err:
+                if err.errno == errno.ENXIO:
+                    return False
+                raise
+            return True
+
+        wait_for_cache_test(connect)
+        assert fd is not None
+        os.write(fd, first.read_bytes().split(b"END COMPONENTS")[0])
+        wait_for_cache_test(lambda: len(list(cache.glob("generation-*/components.bin"))) == 2)
+        assert query() == expected
+    finally:
+        writer.kill()
+        writer.wait()
+        if fd is not None:
+            os.close(fd)
+    assert query() == expected
+    def_tools.write_def_cache(second, cache)
+    assert query() == b
 
 
 def test_long_connection_lists_parse_in_pieces(tmp_path: Path) -> None:
@@ -385,14 +579,14 @@ def test_synthesized_in_split_connection_list(tmp_path):
     assert cells[0] == cells[1]
     _native.write_def_cache(plain, tmp_path / "plain_cache")
     _native.write_def_cache(marked, tmp_path / "marked_cache")
-    names = sorted(p.name for p in (tmp_path / "plain_cache").iterdir())
+    plain_cache = cache_generation(tmp_path / "plain_cache")
+    marked_cache = cache_generation(tmp_path / "marked_cache")
+    names = sorted(p.name for p in plain_cache.iterdir())
     assert "connectivity.bin" in names
     for name in names:
         if name in ("nets.dat", "nets.idx"):  # raw records keep the marker text
             continue
-        assert (tmp_path / "plain_cache" / name).read_bytes() == (
-            tmp_path / "marked_cache" / name
-        ).read_bytes(), name
+        assert (plain_cache / name).read_bytes() == (marked_cache / name).read_bytes(), name
 
 
 FANOUT_ROLES = [("INV", ["A"], ["Y"], False, []), ("CLKBUF", ["A"], ["Y"], False, [])]

@@ -52,6 +52,14 @@ def test_format_preserves_multiline_string_bytes():
     assert _tok(out) == _tok(MESSY)
 
 
+def test_format_preserves_literal_and_continued_crlf_in_quoted_values():
+    source = 'library (l) {\r\ncomment : "line 1\r\n  line 2\\\r\n and 3";\r\n}\r\n'
+    output = format_text(source)
+    assert '"line 1\r\n  line 2\\\r\n and 3"' in output
+    assert _tok(output) == _tok(source)
+    assert format_text(output) == output
+
+
 def test_format_parses_to_same_document(tmp_path):
     src = tmp_path / "m.lib"
     src.write_text(MESSY, encoding="utf-8")

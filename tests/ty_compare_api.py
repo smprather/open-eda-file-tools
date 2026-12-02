@@ -30,3 +30,12 @@ module_function: Callable[..., lt.Comparison] = comparison.compare
 # The exported class can be built with the keyword arguments of the runtime.
 empty: lt.Comparison = lt.Comparison(entries=[])
 also_empty: comparison.Comparison = comparison.Comparison(entries=[])
+
+mismatch: lt.WaveformMismatch = comparison.WaveformMismatch(
+    arc=lt.ArcKey("u", "Y", "A", "combinational", None),
+    table="output_current_rise",
+    reason="unmatched",
+    vector_a=0,
+    vector_b=None,
+)
+empty.waveform_mismatches.append(mismatch)

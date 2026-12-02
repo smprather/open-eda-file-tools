@@ -1,10 +1,15 @@
 """Regression tests for viewer index and tree reuse."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import json
+import math
 from pathlib import Path
 from threading import Barrier, Event
+from urllib.parse import urlencode
 
 import pytest
+from fastapi import routing
 
 from viewer import server
 from viewer.data import LibertyData
@@ -138,6 +143,182 @@ def test_bus_power_tree_collapses_only_compatible_siblings(tmp_path):
     refs = default["children"][0]["children"]
     assert [node["ref"]["table"] for node in refs] == ["rise_power", "fall_power"]
     assert data.table("c", **refs[1]["ref"])["ndim"] == 3
+
+
+VIEWER_VALUES = """library (test) {
+  voltage_unit : "1V";
+  current_unit : "10mA";
+  time_unit : "10ps";
+  capacitive_load_unit (0.1, pf);
+  lu_table_template (delay) {
+    variable_1 : total_output_net_capacitance;
+  }
+  lu_table_template (resistance) {
+    variable_1 : input_voltage;
+    variable_2 : output_voltage;
+  }
+  cell (buf) {
+    pin (Y) {
+      timing () {
+        cell_rise (delay) { index_1 ("1, 3"); values ("nan, 3"); }
+        cell_fall (delay) { index_1 ("1, 3"); values ("2, 10"); }
+        rise_transition (scalar) { values ("nan"); }
+        output_current_rise () {
+          vector (wave) {
+            reference_time : nan;
+            index_1 ("1"); index_2 ("3"); index_3 ("2, 4");
+            values ("nan, nan");
+          }
+          vector (wave) {
+            reference_time : 1;
+            index_1 ("1"); index_2 ("4"); index_3 ("2, 4");
+            values ("nan, 5");
+          }
+        }
+        ccsn_first_stage () {
+          dc_current (resistance) {
+            index_1 ("0, 1"); index_2 ("0, 1");
+            values ("nan, 2", "3, 4");
+          }
+        }
+      }
+    }
+  }
+}"""
+
+
+@pytest.fixture
+def viewer_values(tmp_path):
+    path = tmp_path / "units.lib"
+    path.write_text(VIEWER_VALUES)
+    return LibertyData.load(str(path))
+
+
+def test_viewer_units_retain_raw_sample_multipliers(viewer_values):
+    result = viewer_values.table("buf", "Y", "timing", 0, "cell_fall")
+    assert result["labels"]["index_1"] == "load (0.1 pf)"
+    assert result["index_1"] == [1, 3]
+    assert result["labels"]["value"] == "cell_fall (10 ps)"
+    assert result["values"] == [2, 10]
+    assert viewer_values.unit_by_kind["energy"] == "100 fJ"
+    assert viewer_values.meta()["energy_unit_joules"] == pytest.approx(1e-13)
+    dc = viewer_values.table("buf", "Y", "ccsn", 0, "0:dc_current")
+    assert dc["labels"]["value"] == "dc_current (10 mA)"
+    assert dc["r_scale_kohm"] == pytest.approx(0.1)
+
+
+def test_viewer_cell_tree_serializes_missing_leakage_values(tmp_path):
+    path = tmp_path / "leakage.lib"
+    path.write_text("library (lib) { cell (C) { leakage_power () { value : nan; } } }")
+    data = LibertyData.load(str(path))
+    missing = data.doc.cell("C").leakage_powers()[0].value
+    assert missing is not None and math.isnan(missing)
+    tree = json.loads(json.dumps(data.cell_tree("C"), allow_nan=False))
+    assert tree["children"][0]["leakage"]["rows"][0]["values"] == {"value": None}
+
+
+def test_viewer_serializes_missing_samples_as_json_null(monkeypatch, viewer_values):
+    monkeypatch.setattr(server, "_data", viewer_values)
+
+    # Exercise the actual ASGI route and JSON serializer in this event loop.
+    # The separate concurrency test exercises the cache from multiple threads.
+    async def call_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(routing, "run_in_threadpool", call_inline)
+
+    async def request(table, group="timing"):
+        messages = []
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        await server.app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "GET",
+                "path": "/api/table",
+                "headers": [],
+                "query_string": urlencode(
+                    {"cell": "buf", "pin": "Y", "group": group, "arc_index": 0, "table": table}
+                ).encode(),
+            },
+            receive,
+            send,
+        )
+        assert messages[0]["status"] == 200
+        return json.loads(b"".join(message.get("body", b"") for message in messages))
+
+    async def requests():
+        return [
+            await request("cell_rise"),
+            await request("rise_transition"),
+            await request("0:dc_current", "ccsn"),
+            await request("output_current_rise"),
+        ]
+
+    line, scalar, dc, ccs = asyncio.run(asyncio.wait_for(requests(), timeout=5))
+    assert line["values"] == [None, 3]
+    assert scalar["scalar"] is None and scalar["values"] == [None]
+    assert dc["values"] == [[None, 2], [3, 4]]
+    assert ccs["grid"][0][0] == {
+        "current": [None, None], "time": [2, 4], "reference_time": None, "t_peak": None
+    }
+    assert ccs["grid"][0][1]["t_peak"] == 4
+    tbl = viewer_values.doc.cell("buf").pin("Y").timing_arcs()[0].table("cell_rise")
+    assert math.isnan(tbl.values[0])
+
+
+def test_viewer_reuses_one_cell_across_tree_table_and_concurrent_requests(monkeypatch):
+    data = LibertyData.load(str(DEV))
+    calls = []
+
+    def count_calls(index):
+        cell = index.cell
+
+        def counted(name):
+            calls.append(name)
+            return cell(name)
+
+        monkeypatch.setattr(index, "cell", counted)
+
+    count_calls(data.doc)
+    assert data.cell_source("DevBuffer")["text"]
+    assert calls == []
+    ready = Barrier(4)
+
+    def tree(name):
+        ready.wait()
+        return data.cell_tree(name)["label"]
+
+    with ThreadPoolExecutor(3) as pool:
+        requests = [pool.submit(tree, "DevBuffer") for _ in range(3)]
+        ready.wait()
+        assert [request.result() for request in requests] == ["DevBuffer"] * 3
+
+    assert data.table("DevBuffer", "Y", "timing", 0, "cell_rise")["ndim"] == 2
+    assert data.table("DevBuffer", "Y", "timing", 0, "cell_fall")["ndim"] == 2
+    assert calls == ["DevBuffer"]
+    assert data.cell_tree("DevFlipFlop")["label"] == "DevFlipFlop"
+    assert data.cell_tree("DevBuffer")["label"] == "DevBuffer"
+    assert calls == ["DevBuffer", "DevFlipFlop", "DevBuffer"]
+
+    reload = LibertyData.load(str(DEV))
+    count_calls(reload.doc)
+    assert reload.cell_tree("DevBuffer")["label"] == "DevBuffer"
+    assert calls[-2:] == ["DevBuffer", "DevBuffer"]
+
+    ready = Barrier(3)
+    with ThreadPoolExecutor(2) as pool:
+        names = ["DevFlipFlop", "DevBuffer"]
+        requests = [pool.submit(tree, name) for name in names]
+        ready.wait()
+        assert [request.result() for request in requests] == names
 
 
 def test_cell_source_cap_counts_characters(tmp_path):

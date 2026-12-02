@@ -95,9 +95,15 @@ def _reindent_lines(lines: Iterable[str], indent: str) -> Iterator[str]:
     pending_empty = 0
     emitted = False
     for raw in lines:
-        raw = raw.removesuffix("\n")
+        if raw.endswith("\r\n"):
+            raw, terminator = raw[:-2], "\r\n"
+        elif raw.endswith(("\n", "\r")):
+            raw, terminator = raw[:-1], raw[-1:]
+        else:
+            terminator = ""
         scan = _scan_line(raw, in_block, in_str)
-        if in_block or in_str is not None:
+        starts_inside = in_block or in_str is not None
+        if starts_inside:
             # line begins inside a block comment or a multi-line string: every
             # byte (including leading/trailing whitespace) is significant — emit
             # it verbatim.
@@ -121,14 +127,15 @@ def _reindent_lines(lines: Iterable[str], indent: str) -> Iterator[str]:
         blank_run = blank_run + 1 if is_blank else 0
         if blank_run > 1:
             continue
-        if not line:
+        if is_blank:
             pending_empty += 1
             continue
         # Defer empty lines so the output always ends in a single newline.
         for _ in range(pending_empty):
             yield "\n"
         pending_empty = 0
-        yield line + "\n"
+        preserve_terminator = starts_inside or in_str is not None or in_block
+        yield line + (terminator if preserve_terminator else "\n")
         emitted = True
     if not emitted:
         yield "\n"
@@ -136,7 +143,7 @@ def _reindent_lines(lines: Iterable[str], indent: str) -> Iterator[str]:
 
 def reindent(text: str, indent: str = "  ") -> str:
     """Reindent ``text`` by brace depth. Pure whitespace/blank-line normalization."""
-    return "".join(_reindent_lines(StringIO(text), indent))
+    return "".join(_reindent_lines(StringIO(text, newline=""), indent))
 
 
 def _verify_tokens(comparison: tuple[bool, int, int]) -> None:
