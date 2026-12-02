@@ -1,6 +1,6 @@
 # Command Line Reference
 
-`open-eda-file-tools` installs six command-line entry points from a single
+`open-eda-file-tools` installs these command-line tools from a single
 package and version:
 
 | Command | Purpose |
@@ -9,6 +9,7 @@ package and version:
 | `liberty-view` | Serve the local browser viewer (and HTTP JSON API) for a Liberty library. |
 | `lef-tools` | Query cell LEF macro dimensions, pins, ports, and rectangles (in microns). |
 | `def-tools` | Dump placed instance bboxes (CSV/Parquet/table in microns), query routed net shapes, build binary DEF caches, and benchmark storage IO. |
+| `sta-tools` | Report timing-data roles and domains or export OTD windows. |
 | `sdc-tools` | Extract SDC clocks via a sandboxed Tcl >= 8.6 interpreter and trace clock-tree cells through DEF connectivity. |
 | `pex-tools` | Summarize SPEF/DSPF parasitics, compute capacitance histograms, and rank nets by capacitance. |
 
@@ -94,7 +95,7 @@ def-tools instances \
   --def design.def.gz \
   [--block-def MACRO=PATH ...] \
   [--lib stdcell.lib ...] \
-  [--clock-cells clock_cells.txt | --clock-data [BACKEND:]PATH | --twf PATH] \
+  [--clock-data [BACKEND:]PATH] \
   [--format csv|parquet|table] \
   [--columns SPEC] \
   [--batch-size 131072] \
@@ -107,23 +108,21 @@ def-tools instances \
 - `--block-def MACRO=PATH` expands a placed macro using a child DEF. Repeat to link nested blocks. The dump includes block rows and descendant paths with top-level coordinates. See the [hierarchical DEF example](def.md#hierarchical-def-instances).
 - Coordinates (`llx, lly, urx, ury`) are in **microns** (`DBU / UNITS DISTANCE MICRONS`).
 - `COMPONENTS` counts are advisory. Named outputs replace the destination after parsing, writing, and the memory check succeed.
-- Default columns are `instance,base_cell,llx,lly,urx,ury`, plus `is_seq` when `--lib` is given and `is_clock` when `--clock-cells`, `--clock-data` or `--twf` is given.
+- Default columns are `instance,base_cell,llx,lly,urx,ury`, plus `is_seq` when `--lib` is given and `is_clock` when `--clock-data` is given.
 - `--columns` selects and renames columns (`instance=inst_name,base_cell=cell,status,orient,is_seq,is_clock,llx=llx_um`). Requesting `is_seq` without `--lib` or `is_clock` without a clock input is an error.
-- `--clock-cells`, `--clock-data` and `--twf` are alternatives. `--clock-data [BACKEND:]PATH` reads a clock/data source through a backend: `otd` (built in, [otd.md](otd.md); inferred from `.otd`/`.otd.gz`), `names` (an instance list), or a plug-in. Net/pin sources need `--lib`. `--twf PATH` is shorthand for `--clock-data twf:PATH`; vendor TWF is **not** read by this project and needs a plug-in `twf` backend.
+- `--clock-data [BACKEND:]PATH` accepts OTD, `names:PATH` for an instance list, or `BACKEND:PATH` for a [plug-in reader](timing-data.md). Clock nets and pins need `--lib`.
 - `--threads N` caps CPU use at N; the default is all logical CPUs. It covers every step of the command, Liberty parsing and clock-data resolution included. The same option exists on every `def-tools`, `sdc-tools clock-cells` and `pex-tools` command that runs in parallel; output never depends on it.
 - Exit codes: `3` the requested backend is not installed, `4` the source is malformed, `1` any other error. An `is_clock` column is never written when its source could not be read. Unmatched or unclassifiable clock objects are warned about on stderr.
 
-### `def-tools clock-data`
+### `def-tools timing-instances`
 
 ```bash
-def-tools clock-data --source [BACKEND:]PATH [--report objects|windows|instances] \
-  [--def design.def.gz] [--lib stdcell.lib ...] [--threads N] [--output PATH]
+def-tools timing-instances --source [BACKEND:]PATH --def design.def.gz \
+  [--lib stdcell.lib ...] [--threads N] [--output PATH]
 ```
 
-- `objects` (default): CSV `kind,instance,name,role` for every net, pin and instance the source describes.
-- `windows`: every OTD timing window as CSV (`kind,instance,name,role,object_attrs,clock,edge,window_role,rise_early,rise_late,fall_early,fall_late,rise_slew_min,rise_slew_max,fall_slew_min,fall_slew_max,rise_res,rise_slack,fall_res,fall_slack,window_attrs`). The optional net driver pair appears in `object_attrs`.
-  The report reads OTD once. A named output is published after validation, and it must refer to a different file from the source.
-- `instances`: the resolved clock-tree instance names, one per line (needs `--def`; net/pin sources need `--lib`). Same format as `sdc-tools clock-cells`, so the two can be diffed.
+Prints one resolved clock-tree instance name per line. Clock nets and pins
+need `--lib`. The list uses the same format as `sdc-tools clock-cells`.
 
 ### `def-tools net-shapes`, `cache create`, `clock-instances`, `configure-io`
 
@@ -164,6 +163,16 @@ def-tools configure-io --target /scratch/$USER -o def-tools-io-config.toml
 
 ---
 
+## `sta-tools`
+
+```bash
+sta-tools --source [BACKEND:]PATH [--report roles|windows] [--threads N] [--output PATH]
+```
+
+- `roles` is the default. It writes `kind,instance,name,role,domains` for every net, pin, and instance. The domains field contains a JSON array of clock names or is blank when the source supplies none.
+- `windows` streams individual OTD timing windows. The `object_attrs` column includes the net driver pair when supplied. The exporter validates the source before publishing a named output and requires the output to be a different file.
+- Exit codes are 3 for unavailable readers or unrecognized suffixes, 4 for malformed data, and 1 for file errors.
+
 ## `sdc-tools`
 
 Requires `tclsh` >= 8.6 on `PATH` (or `TCLSH=/path/to/tclsh`).
@@ -174,7 +183,7 @@ sdc-tools clock-cells --sdc design.sdc --def design.def.gz --lib stdcell.lib [--
 ```
 
 - `clocks` lists created and generated clocks (`clock  period  waveform  sources  generated_from  divide_by  multiply_by`).
-- `clock-cells` traces forward from clock roots through DEF connectivity using Liberty pin directions, `ff`/`latch` groups, `clock : true` pins and `clock_gating_integrated_cell`, emitting the clock-tree distribution cells for `def-tools instances --clock-cells`. Integrated clock gates are traced through clock pin -> gated clock. By default only cells from which a clock pin is reachable are reported; `--no-prune` reports every cell the trace touches.
+- `clock-cells` traces forward from clock roots through DEF connectivity using Liberty pin directions, `ff`/`latch` groups, `clock : true` pins and `clock_gating_integrated_cell`, emitting the clock-tree distribution cells for `def-tools instances --clock-data names:PATH`. Integrated clock gates are traced through clock pin -> gated clock. By default only cells from which a clock pin is reachable are reported; `--no-prune` reports every cell the trace touches.
 
 ---
 

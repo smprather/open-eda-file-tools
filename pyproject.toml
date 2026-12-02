@@ -20,6 +20,7 @@ pex-tools = "pex_tools.cli:main"
 lef-tools = "lef_tools.cli:main"
 def-tools = "def_tools.cli:main"
 sdc-tools = "sdc_tools.cli:main"
+sta-tools = "timing_data.cli:main"
 
 [build-system]
 requires = ["maturin>=1.8,<2"]

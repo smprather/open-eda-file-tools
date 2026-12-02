@@ -10,7 +10,7 @@ libraries and command-line tools under the `open-eda-file-tools` umbrella:
   (`liberty-view`, `liberty-tools format`, and the `liberty-format` wrapper).
 - `lef_tools` — cell LEF parser and queries (`lef-tools`).
 - `def_tools` — DEF parser, binary cache and design queries (`def-tools`).
-- `timing_data` — shared clock/data roles, reader discovery, reports, and OTD.
+- `timing_data` — shared clock/data roles, reader discovery, reports, and OTD (`sta-tools`).
 - `sdc_tools` — SDC clock extraction (`sdc-tools`), evaluated in a real Tcl
   interpreter with stubbed SDC commands.
 - `pex_tools` — SPEF/DSPF parasitic parser (`pex-tools`), parallel net-block
@@ -66,7 +66,7 @@ corresponding documentation in the same change:
 - `docs/ai-api.md` — single-page token-dense AI Agent Reference (decision table,
   typed Python signatures for all five packages, CLI invocations, invariants,
   and multi-tool recipes).
-- `docs/cli.md` — command-line reference for all six `[project.scripts]` entry
+- `docs/cli.md` — command-line reference for all `[project.scripts]` entry
   points.
 - `docs/{liberty,lef,def,sdc,pex,otd,tools,installation}.md` — per-tool and setup guides.
 - `README.md` and `CLAUDE.md` — repository overview and architectural invariants.
@@ -263,11 +263,11 @@ def_tools/cli.py          click CLI (`def-tools <command>`)
 def_tools/instances.py    instance bbox dumper (`def-tools instances`, CSV/Parquet/table in microns)
 def_tools/sdc.py          clock roots for `clock-instances` (adapter over `sdc_tools.clocks`)
 def_tools/clock_roles.py  Liberty cell clock roles (through pins, endpoints, clock gates)
-def_tools/clock_data.py   DEF/Liberty instance resolution and legacy clock-data imports
-def_tools/otd.py          compatibility imports for OTD
+def_tools/timing_instances.py  DEF/Liberty instance resolution
 timing_data/clock_data.py reader contract, discovery, and source selection
 timing_data/otd.py        OTD (Open Timing Data) reader/writer over `src/otd.rs`
 timing_data/report.py     clock role and domain CSV report
+timing_data/cli.py        source-only reports (`sta-tools`)
 def_tools/io_config.py    storage benchmark / IO policy config
 tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
 ```
@@ -290,8 +290,7 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
 - **Instance columns are conditional on their inputs.** The canonical six
   (`instance,base_cell,llx,lly,urx,ury`) need only DEF+LEF; `is_seq` exists
   only when a Liberty library is supplied (`ff`/`latch` groups) and `is_clock`
-  only when a clock source is supplied (`--clock-cells`, `--clock-data`,
-  `--twf`). Selecting a column whose input is absent is an error, never a
+  only when a clock source is supplied with `--clock-data`. Selecting a column whose input is absent is an error, never a
   silent false column. `is_seq` parses each
   library with `skip_tables=True`, one thread per library; only structural
   fields are needed.
@@ -303,16 +302,15 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   reads top-level connectivity.
 - **Timing-data backends supply roles and domains.** A `timing_data` backend
   maps one file to a role (`c`/`d`/`u`/`z`) per net, pin or instance in
-  `ClockData`. `def_tools.clock_data` resolves those objects to instances
+  `ClockData`. `def_tools.timing_instances` resolves those objects to instances
   using DEF and Liberty. Built-ins are `otd` and `names`. Any
-  other name (`twf` included) is a plug-in via the
+  other backend name is a plug-in via the
   `open_eda_file_tools.clock_data` entry-point group, the
   `OPEN_EDA_CLOCK_DATA_BACKENDS` env var, or `register_backend`. Built-in
   names cannot be replaced.
-- **No vendor TWF reader lives in this repo.** There is no open TWF format;
-  vendor readers are plugged in from outside. `--twf PATH` is only shorthand
-  for `--clock-data twf:PATH`. The open format here is OTD (`docs/otd.md`,
-  `src/otd.rs`), designed from scratch — do not shape it after a vendor file.
+- **External readers select their own formats.** Use `BACKEND:PATH` for
+  plug-ins. OTD has its own specification and native reader
+  (`docs/otd.md`, `src/otd.rs`).
 - **OTD groups are independent, and the reader depends on it.** The body is
   `n` groups and `i` groups (`i <instance>` then its `p` lines); `w` lines
   belong to the object above them. `parse_otd` (`src/otd.rs`) cuts the input

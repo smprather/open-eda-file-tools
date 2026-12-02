@@ -72,7 +72,7 @@ otd.domain_names("clk_leaf_3")    # ("clk",)
 otd.object_attributes             # {"clk_leaf_3": {"load": "0.002"}}
 ```
 
-`def-tools clock-data --source design.otd.gz --report windows` streams every
+`sta-tools --source design.otd.gz --report windows` streams every
 window as CSV, including the resistance and slack ranges. The
 `object_attrs` column carries the driver pair when supplied. The report parses
 the input once and retains object names for duplicate validation. Named output

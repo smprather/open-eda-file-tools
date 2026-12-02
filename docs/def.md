@@ -24,7 +24,7 @@ uv run def-tools instances \
   --lef "pdk/*.lef" \
   --def design.def.gz \
   --lib stdcell.lib \
-  --clock-cells clock_cells.txt \
+  --clock-data names:clock_cells.txt \
   --format parquet \
   --output instances.parquet
 
@@ -68,7 +68,7 @@ iterate `hierarchy.instances()`. In Rust, use `def::read_def_hierarchy` and
 hierarchy's common DBU scale, the least common multiple of the input DEF
 scales. Read the scale from `hierarchy.dbu_per_micron` in Python or
 `hierarchy.dbu_per_micron()` in Rust. The CLI outputs microns. For hierarchical
-`--clock-cells` input, name descendants by their full instance paths.
+`names:` source, name descendants by their full instance paths.
 Net and pin classification uses the top DEF's connectivity.
 
 #### Four-CVA6 example
@@ -112,35 +112,25 @@ The instance dumper only emits columns supported by the inputs provided:
 | `instance,base_cell,llx,lly,urx,ury` | `--lef` + `--def` (always) | Default canonical 6 columns (coordinates in microns) |
 | `status,orient` | `--lef` + `--def` (via `--columns`) | Placement status (`PLACED`/`FIXED`/`COVER`) and orientation |
 | `is_seq` | `--lib LIBERTY` | `true` when the instance's macro has an `ff` or `latch` group in Liberty (parsed structurally with `skip_tables=True`) |
-| `is_clock` | `--clock-cells PATH`, `--clock-data [BACKEND:]PATH` or `--twf PATH` | `true` when the instance is a clock-tree cell according to that source (see below) |
+| `is_clock` | `--clock-data [BACKEND:]PATH` | `true` when the instance is a clock-tree cell according to that source (see below) |
 
 Requesting `is_seq` or `is_clock` in `--columns` without supplying its backing
 input is an error, never a silent `false` column.
 
 ### Clock sources for `is_clock`
 
-Three alternative inputs; supply one.
-
-| Option | Source | Needs |
-| --- | --- | --- |
-| `--clock-cells PATH` | Instance names, one per line or a JSON list (e.g. from `sdc-tools clock-cells`) | — |
-| `--clock-data [BACKEND:]PATH` | A clock/data classification source read by a backend | `--lib` for net/pin sources |
-| `--twf PATH` | Shorthand for `--clock-data twf:PATH` | a plug-in `twf` backend |
+Use `--clock-data [BACKEND:]PATH` to supply clock roles. For a list of instance
+names, including output from `sdc-tools clock-cells`, use
+`--clock-data names:clock_cells.txt`. Sources with clock nets or pins need a
+Liberty library.
 
 ```bash
 uv run def-tools instances --lef "pdk/*.lef" --def design.def.gz \
   --lib stdcell.lib --clock-data design.otd.gz --output instances.csv
 ```
 
-**Backends.** A backend reads one file and gives every net, pin or instance it
-describes a role: `c` clock, `d` data, `u` unconstrained, `z` constant. Built
-in: `otd` ([OTD](otd.md), this project's open timing-data format; chosen
-automatically for `.otd` / `.otd.gz`) and `names` (the `--clock-cells` list).
-There is no open TWF format, so **no vendor TWF reader ships here**; a `.twf`
-file maps to the backend name `twf`, which must be plugged in.
-
-The [timing-data API](timing-data.md) documents backend registration and
-role reports. Backend authors can import `ClockData` from `timing_data`.
+See the [timing-data API](timing-data.md) for source selection and reader
+registration.
 
 **Mapping clock roles to DEF instances**
 
@@ -168,8 +158,9 @@ Warnings (stderr, exit code 0): clock objects missing from the DEF, and
 instances on clock objects whose macro has no Liberty cell — those are left
 unmarked and counted, never guessed.
 
-`def-tools clock-data --source ... --report objects|windows|instances`
-inspects a source or prints the resolved instance list.
+Use `def-tools timing-instances --source SOURCE --def DESIGN` to print the
+resolved instance names, one per line. Supply `--lib` for sources with clock
+nets or pins.
 
 ## `def-tools net-shapes` and Binary Cache
 

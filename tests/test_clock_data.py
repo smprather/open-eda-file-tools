@@ -23,18 +23,19 @@ from click.testing import CliRunner
 
 from def_tools import cli
 from liberty_tools import _native
-from def_tools.clock_data import (
+from def_tools.clock_roles import cell_clock_roles
+from def_tools.timing_instances import resolve_clock_instances
+from timing_data import (
     ClockData,
     ClockDataBackendError,
     ClockDataError,
     ClockDataFormatError,
-    clock_instances,
     parse_source,
     read_clock_data,
     register_backend,
 )
-from def_tools.clock_roles import cell_clock_roles
-from def_tools.otd import OtdClock, OtdWindow, read_otd, write_otd, write_otd_windows_csv
+from timing_data import cli as sta_cli
+from timing_data.otd import OtdClock, OtdWindow, read_otd, write_otd, write_otd_windows_csv
 
 CLOCK_TREE = ["u_b\\[1\\]", "u_buf", "u_div", "u_gbuf", "u_icg"]
 
@@ -278,7 +279,7 @@ def test_sdc_clock_cells_cli_no_prune(design) -> None:
 def test_net_based_otd_marks_the_drivers_of_clock_nets(design) -> None:
     roles = cell_clock_roles([design["lib"]])
 
-    result = clock_instances(design["net_otd"], design["def"], roles)
+    result = resolve_clock_instances(read_clock_data(design["net_otd"]), design["def"], roles)
 
     assert list(result.cells) == CLOCK_TREE
     assert result.unmatched_nets == ()
@@ -289,7 +290,7 @@ def test_net_based_otd_marks_the_drivers_of_clock_nets(design) -> None:
 def test_pin_based_otd_gives_the_same_answer(design) -> None:
     roles = cell_clock_roles([design["lib"]])
 
-    result = clock_instances(design["pin_otd"], design["def"], roles)
+    result = resolve_clock_instances(read_clock_data(design["pin_otd"]), design["def"], roles)
 
     assert list(result.cells) == CLOCK_TREE
     assert result.unmatched_pins == ()
@@ -299,7 +300,7 @@ def test_unmatched_objects_are_reported(design, tmp_path: Path) -> None:
     source = tmp_path / "extra.otd"
     source.write_text("otd 1\nn n_buf c\nn gone c\ni ghost\np A c\ni -\np nope c\nend 2 2 0\n", encoding="utf-8")
 
-    result = clock_instances(source, design["def"], cell_clock_roles([design["lib"]]))
+    result = resolve_clock_instances(read_clock_data(source), design["def"], cell_clock_roles([design["lib"]]))
 
     assert result.cells == ("u_buf",)
     assert result.unmatched_nets == ("gone",)
@@ -312,7 +313,7 @@ def test_source_for_another_design_is_an_error(design, tmp_path: Path) -> None:
     source.write_text("otd 1\nn some_other_clk c\nend 1 0 0\n", encoding="utf-8")
 
     with pytest.raises(ClockDataError, match="does not describe this design"):
-        clock_instances(source, design["def"], cell_clock_roles([design["lib"]]))
+        resolve_clock_instances(read_clock_data(source), design["def"], cell_clock_roles([design["lib"]]))
 
 
 def test_write_otd_round_trips_through_gzip(tmp_path: Path) -> None:
@@ -389,7 +390,7 @@ def test_otd_carries_domains_slack_and_free_attributes(tmp_path: Path) -> None:
     assert parsed.domains == {"gated": (0, 1), ("u_icg", "CK"): (0,)}
     assert parsed.domain_names("gated") == ("clk", "div2")
     assert parsed.object_attributes == {"gated": {"acme_group": "core", "load": "0.0032"}}
-    assert data.domains == {"gated": ("clk", "div2"), ("u_icg", "CK"): ("clk",)}
+    assert data.domains == {("net", "gated"): ("clk", "div2"), ("pin", "u_icg", "CK"): ("clk",)}
 
 
 def test_write_otd_numbers_are_fixed_point_without_exponent(tmp_path: Path) -> None:
@@ -491,21 +492,21 @@ def test_write_otd_refuses_what_the_reader_would_reject(tmp_path: Path) -> None:
 def test_backend_is_chosen_by_prefix_or_suffix(tmp_path: Path) -> None:
     assert parse_source("otd:/x/y.txt") == ("otd", Path("/x/y.txt"))
     assert parse_source("/x/design.otd.gz") == ("otd", Path("/x/design.otd.gz"))
-    assert parse_source("/x/design.twf.gz") == ("twf", Path("/x/design.twf.gz"))
+    assert parse_source("site:/x/design.timing") == ("site", Path("/x/design.timing"))
     with pytest.raises(ClockDataBackendError, match="BACKEND:PATH"):
         parse_source("/x/design.txt")
 
 
 def test_missing_backend_and_malformed_source_are_distinct_errors(tmp_path: Path) -> None:
-    twf = tmp_path / "design.twf"
-    twf.write_text("(TIMING_WINDOWS)\n", encoding="utf-8")
+    source = tmp_path / "design.timing"
+    source.write_text("synthetic timing data\n", encoding="utf-8")
     bad = tmp_path / "bad.otd"
     bad.write_text("otd 1\nn clk q\nend 1 0 0\n", encoding="utf-8")
     empty = tmp_path / "empty.otd"
     empty.write_text("otd 1\nend 0 0 0\n", encoding="utf-8")
 
-    with pytest.raises(ClockDataBackendError, match="no `twf` clock-data backend"):
-        read_clock_data(twf)
+    with pytest.raises(ClockDataBackendError, match="no 'unit-missing' clock-data backend"):
+        read_clock_data(f"unit-missing:{source}")
     with pytest.raises(ClockDataFormatError, match="bad.otd:2"):
         read_clock_data(bad)
     with pytest.raises(ClockDataFormatError, match="describes no net"):
@@ -517,8 +518,8 @@ def test_registered_backend_supplies_the_answer(design) -> None:
         return ClockData("unit-vendor", path, nets={"n_gck": "c"}, instances={"u_post": "c"})
 
     register_backend("unit-vendor", reader)
-    result = clock_instances(
-        f"unit-vendor:{design['def']}", design["def"], cell_clock_roles([design["lib"]])
+    result = resolve_clock_instances(
+        read_clock_data(f"unit-vendor:{design['def']}"), design["def"], cell_clock_roles([design["lib"]])
     )
 
     assert result.cells == ("u_icg", "u_post")
@@ -560,34 +561,34 @@ def test_instances_cli_default_columns_gain_is_clock(design, tmp_path: Path) -> 
     assert "u_box" in result.stderr  # the unclassified instance is warned about
 
 
-def test_instances_cli_twf_without_a_backend_exits_3(design, tmp_path: Path) -> None:
-    twf = tmp_path / "design.twf.gz"
-    twf.write_bytes(b"")
+def test_instances_cli_unknown_backend_exits_3(design, tmp_path: Path) -> None:
+    source = tmp_path / "design.timing"
+    source.write_bytes(b"")
 
-    result, rows = instances_cli(design, "--twf", str(twf))
+    result, rows = instances_cli(design, "--clock-data", f"unit-missing:{source}")
 
     assert result.exit_code == 3
-    assert "no `twf` clock-data backend is installed" in result.stderr
+    assert "no 'unit-missing' clock-data backend is installed" in result.stderr
     assert rows == {}  # never an all-false is_clock column
 
 
-def test_instances_cli_twf_uses_a_plugged_in_backend(
+def test_instances_cli_uses_a_plugged_in_backend(
     design, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plugin = tmp_path / "plugin"
     plugin.mkdir()
-    (plugin / "site_twf_reader.py").write_text(
-        "from def_tools.clock_data import ClockData\n"
+    (plugin / "site_timing_reader.py").write_text(
+        "from timing_data import ClockData\n"
         "def read(path):\n"
-        "    return ClockData('twf', path, pins={('u_icg', 'GCK'): 'c', ('u_icg', 'E'): 'd'})\n",
+        "    return ClockData('site-reader', path, pins={('u_icg', 'GCK'): 'c', ('u_icg', 'E'): 'd'})\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(plugin))
-    monkeypatch.setenv("OPEN_EDA_CLOCK_DATA_BACKENDS", "twf=site_twf_reader:read")
-    twf = tmp_path / "design.twf"
-    twf.write_text("vendor content this project never parses\n", encoding="utf-8")
+    monkeypatch.setenv("OPEN_EDA_CLOCK_DATA_BACKENDS", "site-reader=site_timing_reader:read")
+    source = tmp_path / "design.timing"
+    source.write_text("vendor content this project never parses\n", encoding="utf-8")
 
-    result, rows = instances_cli(design, "--twf", str(twf))
+    result, rows = instances_cli(design, "--clock-data", f"site-reader:{source}")
 
     assert result.exit_code == 0, result.output
     assert [name for name, flag in rows.items() if flag == "true"] == ["u_icg"]
@@ -610,51 +611,33 @@ def test_instances_cli_net_source_needs_liberty(design) -> None:
     assert "--lib" in result.stderr
 
 
-def test_instances_cli_clock_inputs_are_alternatives(design, tmp_path: Path) -> None:
-    names = tmp_path / "names.txt"
-    names.write_text("u_buf\n", encoding="utf-8")
-
-    result, _rows = instances_cli(
-        design, "--clock-data", str(design["net_otd"]), "--clock-cells", str(names)
-    )
-
-    assert result.exit_code == 1
-    assert "alternatives" in result.stderr
-
-
 def test_offline_entry_point_reports_the_same_exit_codes(design, tmp_path: Path, capfd) -> None:
     from def_tools.instances import main
 
     base = ["--lef", str(design["lef"]), "--def", str(design["def"]), "--lib", str(design["lib"])]
-    twf = tmp_path / "x.twf"
-    twf.write_text("", encoding="utf-8")
+    source = tmp_path / "design.timing"
+    source.write_text("", encoding="utf-8")
 
-    assert main([*base, "--twf", str(twf)]) == 3
+    assert main([*base, "--clock-data", f"unit-missing:{source}"]) == 3
     assert main([*base, "--clock-data", str(design["pin_otd"])]) == 0
     assert "u_icg,ICG,0.0,0.0,1.0,1.0,true,true" in capfd.readouterr().out
 
 
-def test_clock_data_command_reports(design, tmp_path: Path) -> None:
+def test_timing_instances_and_windows_reports(design, tmp_path: Path) -> None:
     runner = CliRunner()
-    objects = runner.invoke(cli.main, ["clock-data", "--source", str(design["pin_otd"])])
     instances = runner.invoke(
         cli.main,
-        ["clock-data", "--source", str(design["net_otd"]), "--report", "instances"]
+        ["timing-instances", "--source", str(design["net_otd"])]
         + ["--def", str(design["def"]), "--lib", str(design["lib"])],
     )
     windows_csv = tmp_path / "windows.csv"
     windows = runner.invoke(
-        cli.main,
-        ["clock-data", "--source", str(design["net_otd"]), "--report", "windows"]
+        sta_cli.main,
+        ["--source", str(design["net_otd"]), "--report", "windows"]
         + ["--output", str(windows_csv)],
     )
 
-    assert objects.exit_code == 0, objects.output
-    assert objects.stdout.splitlines()[:3] == [
-        "kind,instance,name,role",
-        "pin,-,clk,c",
-        "pin,u_buf,A,c",
-    ]
+    assert instances.exit_code == 0, instances.output
     assert instances.stdout.splitlines() == CLOCK_TREE
     assert windows.exit_code == 0, windows.output
     assert windows_csv.read_text(encoding="utf-8").splitlines()[2] == (
@@ -664,8 +647,6 @@ def test_clock_data_command_reports(design, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
 def test_windows_export_rejects_source_aliases(tmp_path: Path, alias: str) -> None:
-    from def_tools.otd import write_otd_windows_csv
-
     source = tmp_path / "source.otd"
     contents = b"otd 1\nn clk c\nend 1 0 0\n"
     source.write_bytes(contents)
@@ -679,16 +660,14 @@ def test_windows_export_rejects_source_aliases(tmp_path: Path, alias: str) -> No
     with pytest.raises(OSError, match="same file"):
         write_otd_windows_csv(source, target)
     assert source.read_bytes() == target.read_bytes() == contents
-    result = CliRunner().invoke(cli.main, [
-        "clock-data", "--source", str(source), "--report", "windows", "--output", str(target)
+    result = CliRunner().invoke(sta_cli.main, [
+        "--source", str(source), "--report", "windows", "--output", str(target)
     ])
     assert result.exit_code != 0 and "same file" in result.output
     assert source.read_bytes() == contents
 
 
 def test_windows_export_preserves_destination_on_late_failure(tmp_path: Path) -> None:
-    from def_tools.otd import write_otd_windows_csv
-
     source = tmp_path / "source.otd"
     source.write_text("otd 1\nn clk c\nn data d\nend 3 0 0\n")
     target = tmp_path / "windows.csv"
@@ -721,16 +700,16 @@ def test_windows_cli_streams_without_summary(
     source = tmp_path / "source.data"
     source.write_bytes(gzip.compress(contents) if compressed else contents)
     target = tmp_path / "windows.csv"
-    args = ["clock-data", "--source", f"otd:{source}", "--report", "windows", "--threads", "1"]
+    args = ["--source", f"otd:{source}", "--report", "windows", "--threads", "1"]
 
     def fail(_source):
         pytest.fail("windows must not build a clock-role summary")
 
-    monkeypatch.setattr(cli, "read_clock_data", fail)
+    monkeypatch.setattr(sta_cli, "read_clock_data", fail)
     runner = CliRunner()
-    file_result = runner.invoke(cli.main, [*args, "--output", str(target)])
+    file_result = runner.invoke(sta_cli.main, [*args, "--output", str(target)])
     assert file_result.exit_code == 0, file_result.output
-    stream_result = runner.invoke(cli.main, args)
+    stream_result = runner.invoke(sta_cli.main, args)
     assert stream_result.exit_code == 0, stream_result.output
     assert capfd.readouterr().out.encode() == target.read_bytes()
     assert target.read_bytes().splitlines()[1].startswith(b"net,,clk,c,")
@@ -740,8 +719,8 @@ def test_windows_cli_streams_without_summary(
 def test_windows_cli_validates_objects(tmp_path: Path, body: str) -> None:
     source = tmp_path / "source.otd"
     source.write_text(f"otd 1\n{body}\n")
-    result = CliRunner().invoke(cli.main, [
-        "clock-data", "--source", str(source), "--report", "windows"
+    result = CliRunner().invoke(sta_cli.main, [
+        "--source", str(source), "--report", "windows"
     ])
     assert result.exit_code == 4
 

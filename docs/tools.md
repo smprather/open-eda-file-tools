@@ -1,7 +1,7 @@
 # Tools Overview
 
 `open-eda-file-tools` is a single project (`pyproject.toml`, `Cargo.toml`, and
-one UTC CalVer version) shipping five EDA file-format libraries and their
+one UTC CalVer version) shipping EDA file-format libraries and their
 command-line front ends:
 
 | Domain | Python Library | CLI Entry Points | Guide |
@@ -9,7 +9,7 @@ command-line front ends:
 | Liberty (`.lib`, `.lib.gz`) | `liberty_tools`, `liberty_format`, `viewer` | `liberty-tools format`, `liberty-format`, `liberty-view` | [`docs/liberty.md`](liberty.md), [`docs/ai-api.md`](ai-api.md), [`docs/cli.md`](cli.md) |
 | Cell LEF (`.lef`, `.lef.gz`) | `lef_tools` | `lef-tools` | [`docs/lef.md`](lef.md) |
 | DEF (`.def`, `.def.gz`) | `def_tools` | `def-tools` | [`docs/def.md`](def.md) |
-| OTD (`.otd`, `.otd.gz`) — open timing data, clock/data roles | `timing_data.otd`, `timing_data` | `def-tools` | [Timing-data API](timing-data.md) · [OTD specification](otd.md) |
+| OTD (`.otd`, `.otd.gz`) — open timing data, clock/data roles | `timing_data.otd`, `timing_data` | `sta-tools` | [Timing-data API](timing-data.md) · [OTD specification](otd.md) |
 | SDC (`.sdc`, `.sdc.gz`) | `sdc_tools` | `sdc-tools` | [`docs/sdc.md`](sdc.md) |
 | SPEF / DSPF (`.spef`, `.dspf`, `.gz`) | `pex_tools` | `pex-tools` | [`docs/pex.md`](pex.md) |
 

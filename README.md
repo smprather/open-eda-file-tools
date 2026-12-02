@@ -14,7 +14,7 @@ tool for each. One package, one version, one install.
 | Cell LEF `.lef` | `lef_tools` | `lef-tools` | [docs/lef.md](docs/lef.md) |
 | DEF `.def` | `def_tools` | `def-tools` | [docs/def.md](docs/def.md) |
 | SDC `.sdc`, `.sdc.gz` | `sdc_tools` | `sdc-tools` | [docs/sdc.md](docs/sdc.md) |
-| OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `def-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
+| OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `sta-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
 | SPEF / DSPF `.spef`, `.dspf` | `pex_tools` | `pex-tools` | [docs/pex.md](docs/pex.md) |
 
 The text-format readers accept plain or gzip-compressed input and detect
@@ -161,7 +161,7 @@ sdc-tools clock-cells --sdc design.sdc --def design.def.gz --lib cells.lib --out
 
 # instances, with is_seq from Liberty and is_clock from the trace above
 def-tools instances --lef "pdk/*.lef" --def design.def.gz \
-    --lib cells.lib --clock-cells clock_cells.txt \
+    --lib cells.lib --clock-data names:clock_cells.txt \
     --format parquet --output instances.parquet
 ```
 
@@ -170,10 +170,9 @@ an STA run has already classified nets or pins as clock or data, skip the trace
 and pass that instead: `--clock-data design.otd.gz` reads
 [OTD](docs/otd-overview.md), an open interchange format for timing data.
 An OTD net record can optionally name its driving instance and pin.
-Vendor timing-window files are not read here; a reader for one plugs in as a
-named backend (`--twf design.twf.gz` uses the backend called `twf`). The
-shared Python API can report clock roles and domains from either source
-without a DEF. [Timing-data readers and reports](docs/timing-data.md).
+External readers register as named backends. Run
+`sta-tools --source design.otd.gz` to report clock roles and domains from
+the timing file. [Timing-data readers and reports](docs/timing-data.md).
 
 ## Things worth knowing before you trust a number
 
@@ -189,7 +188,7 @@ without a DEF. [Timing-data readers and reports](docs/timing-data.md).
   Python iterators return integer database units; `def-tools instances` and the
   instance writers convert to microns.
 - **Optional columns are never faked.** `is_seq` needs `--lib` and `is_clock`
-  needs a clock source (`--clock-cells`, `--clock-data` or `--twf`); asking for
+  needs a clock source supplied with `--clock-data`. Asking for
   either without its input is an error, and a clock source that cannot be read
   is a non-zero exit, never a column of `false`.
 - **The Liberty writer only touches what you changed.** Everything else in the

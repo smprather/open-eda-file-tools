@@ -2,7 +2,7 @@
 
 Both clock identifiers use this one model: the SDC forward trace
 (``sdc_tools.clock_cells``) and the clock-data resolver
-(``def_tools.clock_data``).
+(``def_tools.timing_instances``).
 """
 
 from __future__ import annotations

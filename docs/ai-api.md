@@ -22,14 +22,14 @@ the input format or backend still use the filename to select the parser.
 | Compare two Liberty libraries | `liberty_tools.compare(a, b, ...)` | Aligns grids by axis role, never guesses | `Comparison` |
 | Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
-| Dump placed DEF instances + bboxes (CSV, Parquet, table) | `def-tools instances --lef ... --def ...` | `--format csv\|parquet\|table`, `--lib`, `--clock-cells` / `--clock-data` / `--twf`, `--columns` | Coordinates in **microns** (`DBU / UNITS DISTANCE MICRONS`) |
+| Dump placed DEF instances + bboxes (CSV, Parquet, table) | `def-tools instances --lef ... --def ...` | `--format csv\|parquet\|table`, `--lib`, `--clock-data`, `--columns` | Coordinates in **microns** (`DBU / UNITS DISTANCE MICRONS`) |
 | Dump hierarchical DEF instances | `def-tools instances --def top.def --block-def CPU=cpu.def` | Repeat `--block-def MACRO=PATH` for each definition | Placed blocks and descendants in top-level microns |
 | Stream placed DEF instance bboxes in Python | `def_tools.instance_bboxes(lefs, def_path)` | Streaming Rust iterator | `InstanceBBoxIter` (coordinates in **DEF DBU**) |
 | Query routed net shapes for one net + layer | `def-tools net-shapes --def ... --net VDD --layer met1` | `--cache-dir` for repeated queries | CSV in **DEF DBU** |
 | Extract SDC clocks (`create_clock` / `create_generated_clock`) | `sdc_tools.clocks(sdc_path)` or `sdc-tools clocks` | Evaluates in safe `tclsh` >= 8.6 with stubs | `list[Clock]` / TSV / JSON |
 | Positively identify clock-tree cells from SDC + DEF + Liberty | `sdc_tools.clock_cells(def_path, libs, sdc_path)` or `sdc-tools clock-cells` | Forward trace from clock roots; through ICGs, stops at `ff`/`latch`/memory, pruned to cells that reach a clock pin | `ClockCells` / instance list |
-| Identify clock-tree cells from STA clock/data roles (OTD or plug-in backend) + DEF + Liberty | `def_tools.clock_data.clock_instances(spec, def_path, roles)` or `def-tools instances --clock-data [BACKEND:]PATH` | Net- and pin-based; exit 3 = backend missing, 4 = malformed | `ClockInstances` / `is_clock` column |
-| Report object roles and domains from timing data | `timing_data.write_clock_roles_csv(timing_data.read_clock_data(spec), stream)` | Built-in OTD and plug-in readers | CSV with JSON domains column |
+| Identify clock-tree cells from STA clock/data roles (OTD or plug-in backend) + DEF + Liberty | `def_tools.timing_instances.resolve_clock_instances(data, def_path, roles)` or `def-tools instances --clock-data [BACKEND:]PATH` | Net- and pin-based; exit 3 = backend missing, 4 = malformed | `ClockInstances` / `is_clock` column |
+| Report object roles and domains from timing data | `timing_data.write_clock_roles_csv(timing_data.read_clock_data(spec), stream)` | CLI: `sta-tools --source [BACKEND:]PATH` | CSV with JSON domains column |
 | Read / write OTD (open timing data) | `timing_data.otd.read_otd(path)` / `write_otd(path, ...)` | Spec: `docs/otd.md`; no vendor TWF reader ships | `OtdFile` |
 | Summarize SPEF/DSPF parasitics or build capacitance histogram | `pex_tools.summaries(path)` / `pex_tools.histogram(path)` / `pex-tools` | `mode="auto"` (parallel Rayon) or `mode="stream"` (low-memory) | `list[PexSummary]` / `PexHistogram` |
 | Limit CPU use of the native readers | `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
@@ -58,7 +58,7 @@ uv run def-tools instances \
   --lef "pdk/*.lef" \
   --def design.def.gz \
   --lib stdcell.lib \
-  --clock-cells clock_cells.txt \
+  --clock-data names:clock_cells.txt \
   --format parquet \
   --output instances.parquet
 ```
@@ -97,9 +97,9 @@ rows, row_groups = def_tools.write_instance_parquet(
 # design.otd.gz: OTD (docs/otd.md), net-based or pin-based. --lib is required for net/pin sources.
 uv run def-tools instances --lef "pdk/*.lef" --def design.def.gz \
   --lib stdcell.lib --clock-data design.otd.gz --output instances.csv
-# Vendor TWF: only through a plug-in backend named `twf` (none ships here):
-OPEN_EDA_CLOCK_DATA_BACKENDS="twf=my_pkg.twf_reader:read" \
-  uv run def-tools instances ... --lib stdcell.lib --twf design.twf.gz
+# External reader selected by name
+OPEN_EDA_CLOCK_DATA_BACKENDS="site-reader=my_pkg.reader:read" \
+  uv run def-tools instances ... --lib stdcell.lib --clock-data site-reader:design.timing
 # Exit codes: 3 = backend not installed, 4 = source malformed, 1 = other error.
 ```
 
@@ -399,9 +399,7 @@ def_tools.write_instance_parquet(
 from def_tools.instances import instance_flag_inputs
 sequential, clock, warnings = instance_flag_inputs(
     def_path, libs,                 # libs parsed once (skip_tables=True) for both columns
-    clock_cells=None,               # Path: instance-name list            } alternatives;
-    clock_data=None,                # "[BACKEND:]PATH", e.g. "x.otd.gz"   } more than one
-    twf=None,                       # Path: shorthand for "twf:PATH"      } -> ValueError
+    clock_data=None,                # "[BACKEND:]PATH", e.g. "x.otd.gz" or "names:clock_cells.txt"
 ) -> tuple[list[str] | None, list[str] | None, list[str]]   # None = input not supplied
 
 # Liberty clock roles (shared by sdc_tools.clock_cells and clock-data resolution):
@@ -416,7 +414,7 @@ role.sequential -> bool             # ff or latch group (the is_seq definition; 
 
 # Clock/data classification backends and reporting (timing_data)
 from timing_data import (
-    ClockData, read_clock_data, write_clock_roles_csv,
+    ClockData, DomainKey, read_clock_data, write_clock_roles_csv,
     register_backend, backends, parse_source,
     ClockDataError, ClockDataBackendError, ClockDataFormatError,
 )
@@ -425,14 +423,13 @@ data.backend -> str; data.source -> Path
 data.nets -> Mapping[str, str]                    # net -> role ("c" | "d" | "u" | "z")
 data.pins -> Mapping[tuple[str, str], str]        # (instance, pin) -> role; instance "-" = port
 data.instances -> Mapping[str, str]               # instance -> role
-data.domains -> Mapping[str | tuple[str, str], tuple[str, ...]]   # optional: object -> clock names (not used for is_clock)
+data.domains -> Mapping[DomainKey, tuple[str, ...]]  # keys: ("net", name), ("pin", instance, pin), ("instance", name)
 data.clock_nets() / data.clock_pins() / data.clock_instances()   # objects with role "c"
-write_clock_roles_csv(data, stream, *, include_domains=True) -> None  # text stream, JSON array or empty domain field
+write_clock_roles_csv(data, stream) -> None  # text stream, JSON array or empty domain field
 
 # Join timing roles to DEF and Liberty
-from def_tools.clock_data import ClockInstances, resolve_clock_instances, clock_instances
+from def_tools.timing_instances import ClockInstances, resolve_clock_instances
 result = resolve_clock_instances(data, def_path, roles) -> ClockInstances
-result = clock_instances(spec, def_path, roles)   # read + resolve
 result.cells -> tuple[str, ...]                   # sorted DEF instance names
 result.unmatched_nets / result.unmatched_pins     # clock objects absent from the DEF
 result.unclassified -> tuple[str, ...]            # on a clock object, macro not in Liberty: NOT in cells
