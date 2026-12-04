@@ -442,6 +442,15 @@ pub fn parse_library(
     Ok(library)
 }
 
+/// Read full cell geometry and the technology stack in one pass, with optional
+/// macro selection. Used by the Python bindings.
+pub fn parse_library_with_technology(
+    paths: &[PathBuf],
+    selection: Option<&HashSet<String>>,
+) -> LefResult<LibraryData> {
+    parse_metadata_library(paths, MacroMode::Full, selection, false, true, true)
+}
+
 fn parse_lef_files<T: Send>(
     paths: &[PathBuf],
     parse: impl Fn(&Path) -> LefResult<T> + Sync,
@@ -1621,7 +1630,14 @@ pub fn parse_cell_lef_metadata(
     paths: &[PathBuf],
     include_pins: bool,
 ) -> Result<LibraryData, crate::Error> {
-    parse_metadata_library(paths, MacroMode::Metadata { include_pins }, true, false)
+    Ok(parse_metadata_library(
+        paths,
+        MacroMode::Metadata { include_pins },
+        None,
+        true,
+        true,
+        false,
+    )?)
 }
 
 /// Read LEF paths in order and collect the selected technology and cell geometry.
@@ -1638,23 +1654,27 @@ pub fn parse_lef_with_options(
     paths: &[PathBuf],
     opts: &LefParseOptions,
 ) -> Result<LibraryData, crate::Error> {
-    parse_metadata_library(
+    Ok(parse_metadata_library(
         paths,
         MacroMode::Targeted(*opts),
+        None,
+        true,
         opts.parse_layers,
         opts.parse_vias,
-    )
+    )?)
 }
 
 fn parse_metadata_library(
     paths: &[PathBuf],
     mode: MacroMode,
+    selection: Option<&HashSet<String>>,
+    parse_sites: bool,
     parse_layers: bool,
     parse_vias: bool,
-) -> Result<LibraryData, crate::Error> {
+) -> LefResult<LibraryData> {
     let mut library = LibraryData::default();
     let files = parse_lef_files(paths, |path| {
-        parse_metadata_file(path, mode, None, true, parse_layers, parse_vias)
+        parse_metadata_file(path, mode, selection, parse_sites, parse_layers, parse_vias)
     });
     for file in files {
         let file = file?;
@@ -1665,7 +1685,7 @@ fn parse_metadata_library(
             library.insert_site(site);
         }
         for layer in file.layers {
-            library.layer_stack.insert(layer)?;
+            library.layer_stack.insert(layer).map_err(LefError::Value)?;
         }
         for via in file.vias {
             let index = *library

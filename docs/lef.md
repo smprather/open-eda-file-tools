@@ -1,7 +1,8 @@
 # LEF Tools (`lef_tools` / `lef-tools`)
 
-`lef_tools` parses cell LEF (Library Exchange Format) libraries into typed
-macros, pins, ports, and rectangles through the shared Rust backend. All
+`lef_tools` parses cell and technology LEF (Library Exchange Format) files.
+The shared Rust backend provides typed macros, pins, ports, rectangles,
+technology layers, and fixed and generated vias. All
 geometry stays in **LEF microns**; a DEF's `UNITS DISTANCE MICRONS` never
 modifies it. Plain `.lef` and gzipped `.lef.gz` inputs are supported.
 
@@ -28,6 +29,50 @@ for pin in macro.pins():
         for rect in port.rects():
             print(rect.layer, rect.x0_microns, rect.y0_microns, rect.x1_microns, rect.y1_microns)
 ```
+
+### Technology layers and vias
+
+Pass technology LEFs first to preserve their layer order. `macros=` filters
+only macro bodies, so use `macros=[]` when you only need technology data.
+
+```python
+from lef_tools import parse_lef
+
+library = parse_lef("sg13cmos5l_tech.lef", macros=[])
+for layer in library.layers():
+    if layer.kind == "ROUTING":
+        print(layer.name, layer.routing_order, layer.direction,
+              layer.width_um, layer.spacing_um, layer.sheet_resistance)
+
+for name in ("Via1", "Via2", "Via3", "TopVia1"):
+    print(name, library.layer(name).cut_resistance)  # 20, 20, 20, 4 ohms per cut
+
+for via in library.vias():
+    print(via.name, via.bot_routing_layer, via.cut_layer, via.top_routing_layer, via.resistance)
+```
+
+- `layers()` returns `LefLayer` objects in stack order with zero-based
+  `stack_index`, `routing_order`, and `cut_order`. The first definition of each
+  layer supplies its metadata. `layer(name)` looks up the exact case-sensitive
+  name and raises `KeyError` if it is absent.
+- Standard `kind` and `direction` values use uppercase LEF names. Unknown kinds
+  preserve their original `TYPE` text, and a missing `TYPE` gives an empty
+  string. Optional properties use `None`. `spacing_um` comes from the first
+  unqualified `SPACING` statement. For layers that specify spacing only with
+  `SPACINGTABLE`, such as Metal1 through Metal4 in this IHP file, it is `None`.
+  Width- and run-length-dependent spacing lookup and minimum cut counts are
+  tracked in [issue #27](https://github.com/smprather/open-eda-file-tools/issues/27).
+  `sheet_resistance` is in ohms per square and `cut_resistance` is in ohms per cut.
+- `vias()` returns `LefVia` objects in first-seen order with the last definition
+  of each name. `resistance` is the via's own `RESISTANCE` in ohms. Fixed-via
+  layer roles are available when the core can resolve their layers against the
+  stack.
+- `via.layers` gives the shapes in declaration order with their masks, bounding
+  boxes, and polygon points. Generated vias have bounding rectangles and
+  expose their compact cut grid through `via.cut_array`. All via geometry is
+  in microns.
+
+See the [typed Python API](ai-api.md#4-lef_tools--exact-python-api) for all fields.
 
 ## CLI
 
