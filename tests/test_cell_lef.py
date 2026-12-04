@@ -700,3 +700,145 @@ def test_property_definitions_are_not_macros(tmp_path):
     library = parse_lef(path)
 
     assert library.macro_names() == ["BUF"]
+
+
+def test_technology_layers_keep_stack_order_with_macro_filter(tmp_path):
+    tech = write_lef(tmp_path, "tech.lef", """\
+LAYER Metal1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.2 ;
+  MINWIDTH 0.1 ;
+  PITCH 0.5 ;
+  OFFSET 0.1 0.2 ;
+  SPACING 0.4 ENDOFLINE 0.1 WITHIN 0.2 ;
+  SPACING 0.3 ;
+  RESISTANCE RPERSQ 0.135 ;
+  THICKNESS 0.4 ;
+END Metal1
+LAYER Via1
+  TYPE CUT ;
+  PROPERTY LEF58_TYPE "TYPE PASSIVATION ;" ;
+  RESISTANCE 20 ;
+END Via1
+END LIBRARY
+""")
+    cells = write_lef(tmp_path, "cells.lef", """\
+LAYER Metal1 TYPE ROUTING ; WIDTH 9 ; END Metal1
+LAYER Metal2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.6 0.7 ; END Metal2
+LAYER Vendor TYPE CustomType ; END Vendor
+MACRO KEEP SIZE 1 BY 2 ; END KEEP
+MACRO SKIP SIZE 2 BY 3 ; END SKIP
+END LIBRARY
+""")
+
+    library = parse_lef([tech, cells], macros=["KEEP"])
+    layers = library.layers()
+    assert [(item.name, item.stack_index) for item in layers] == [
+        ("Metal1", 0), ("Via1", 1), ("Metal2", 2), ("Vendor", 3),
+    ]
+    assert [item.routing_order for item in layers] == [0, None, 1, None]
+    assert [item.cut_order for item in layers] == [None, 0, None, None]
+    assert [item.kind for item in layers] == ["ROUTING", "CUT", "ROUTING", "CustomType"]
+    assert [item.direction for item in layers] == ["HORIZONTAL", None, "VERTICAL", None]
+    assert library.macro_names() == ["KEEP"]
+    assert library.macro("KEEP").width_microns == 1.0
+
+    metal = library.layer("Metal1")
+    assert (metal.width_um, metal.min_width_um) == (0.2, 0.1)
+    assert (metal.pitch_x_um, metal.pitch_y_um) == (0.5, 0.5)
+    assert (metal.offset_x_um, metal.offset_y_um) == (0.1, 0.2)
+    assert (metal.spacing_um, metal.sheet_resistance, metal.thickness_um) == (0.3, 0.135, 0.4)
+    assert metal.cut_resistance is None
+    assert metal.lef58_type is None
+
+    cut = library.layer("Via1")
+    assert cut.lef58_type == "PASSIVATION"
+    assert cut.cut_resistance == 20.0
+    assert cut.sheet_resistance is None
+    assert cut.width_um is None
+    assert (layers[2].pitch_x_um, layers[2].pitch_y_um) == (0.6, 0.7)
+    with pytest.raises(KeyError) as exc:
+        library.layer("metal1")
+    assert exc.value.args == ("metal1",)
+
+
+def test_fixed_and_generated_via_metadata(tmp_path):
+    vias = write_lef(tmp_path, "vias.lef", """\
+VIA Fixed DEFAULT
+  RESISTANCE 20 ;
+  LAYER Metal2 ;
+  POLYGON MASK 3 -1 0 0 -1 2 1 0 2 ;
+  LAYER Cut1 ;
+  RECT MASK 2 .2 .1 -.2 -.1 ;
+  LAYER Metal1 ;
+  RECT -1 -2 1 2 ;
+END Fixed
+VIA Generated
+  VIARULE RuleName ;
+  PATTERN CutPattern ;
+  CUTSIZE 2 4 ;
+  LAYERS Metal1 Cut1 Metal2 ;
+  CUTSPACING 2 2 ;
+  ENCLOSURE 1 2 3 4 ;
+  ROWCOL 2 3 ;
+  ORIGIN 10 20 ;
+END Generated
+VIA Duplicate
+  RESISTANCE 1 ;
+END Duplicate
+END LIBRARY
+""")
+    stack = write_lef(tmp_path, "stack.lef", """\
+LAYER Metal1 TYPE ROUTING ; END Metal1
+LAYER Cut1 TYPE CUT ; END Cut1
+LAYER Metal2 TYPE ROUTING ; END Metal2
+VIA Duplicate
+  RESISTANCE 4 ;
+END Duplicate
+END LIBRARY
+""")
+
+    library = parse_lef([vias, stack], macros=[])
+    fixed, generated, duplicate = library.vias()
+    assert [via.name for via in (fixed, generated, duplicate)] == ["Fixed", "Generated", "Duplicate"]
+    assert duplicate.resistance == 4.0
+    assert duplicate.bot_routing_layer is None
+    assert fixed.is_default
+    assert fixed.resistance == 20.0
+    assert fixed.rule is None
+    assert fixed.pattern is None
+    assert fixed.cut_array is None
+    assert (fixed.bot_routing_layer, fixed.cut_layer, fixed.top_routing_layer) == (
+        "Metal1", "Cut1", "Metal2",
+    )
+    assert [layer.name for layer in fixed.layers] == ["Metal2", "Cut1", "Metal1"]
+    polygon = fixed.layers[0].shapes[0]
+    assert polygon.mask == 3
+    assert polygon.bbox == (-1.0, -1.0, 2.0, 2.0)
+    assert polygon.points == [(-1.0, 0.0), (0.0, -1.0), (2.0, 1.0), (0.0, 2.0)]
+    rect = fixed.layers[1].shapes[0]
+    assert rect.mask == 2
+    assert rect.bbox == (-0.2, -0.1, 0.2, 0.1)
+    assert rect.points == []
+
+    assert not generated.is_default
+    assert generated.rule == "RuleName"
+    assert generated.pattern == "CutPattern"
+    assert generated.resistance is None
+    assert (generated.bot_routing_layer, generated.cut_layer, generated.top_routing_layer) == (
+        "Metal1", "Cut1", "Metal2",
+    )
+    assert [len(layer.shapes) for layer in generated.layers] == [1, 1, 1]
+    array = generated.cut_array
+    assert array is not None
+    assert array.cut_layer == "Cut1"
+    assert (array.rows, array.cols) == (2, 3)
+    assert (array.cut_w, array.cut_h, array.pitch_x, array.pitch_y) == (2.0, 4.0, 4.0, 6.0)
+    assert (array.first_center_x, array.first_center_y) == (6.0, 17.0)
+
+
+def test_macro_only_lef_has_empty_technology(tmp_path):
+    library = parse_lef(write_lef(tmp_path, "cells.lef", REP))
+    assert library.layers() == []
+    assert library.vias() == []

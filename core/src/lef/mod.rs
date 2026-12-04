@@ -16,7 +16,7 @@ pub use via::{ViaCutArray, ViaDef, ViaGeometry, ViaLayer, ViaRule};
 
 // Used by the Python bindings for macro filtering and Python error mapping.
 #[doc(hidden)]
-pub use cell_lef::{LefError, parse_library};
+pub use cell_lef::{LefError, parse_library, parse_library_with_technology};
 #[doc(hidden)]
 pub use lexer::open_input;
 pub(crate) use lexer::{Lexer, Token};

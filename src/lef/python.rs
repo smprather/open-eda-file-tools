@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use open_eda_file_tools_core::lef::{
-    LefError, LibraryData, MacroData, PinData, PortData, RectData, parse_library,
+    LayerData, LayerDirection, LayerKind, LefError, LibraryData, MacroData, PinData, PortData,
+    RectData, ViaDef, ViaGeometry, parse_library_with_technology,
 };
 
 fn lef_error_to_py(err: LefError) -> PyErr {
@@ -219,6 +220,190 @@ impl LefMacro {
     }
 }
 
+/// One technology layer in LEF stack order.
+#[pyclass(frozen, get_all, module = "lef_tools")]
+pub struct LefLayer {
+    name: String,
+    kind: String,
+    lef58_type: Option<String>,
+    stack_index: u16,
+    routing_order: Option<u16>,
+    cut_order: Option<u16>,
+    direction: Option<&'static str>,
+    width_um: Option<f64>,
+    min_width_um: Option<f64>,
+    pitch_x_um: Option<f64>,
+    pitch_y_um: Option<f64>,
+    offset_x_um: Option<f64>,
+    offset_y_um: Option<f64>,
+    spacing_um: Option<f64>,
+    sheet_resistance: Option<f64>,
+    cut_resistance: Option<f64>,
+    thickness_um: Option<f64>,
+}
+
+impl From<&LayerData> for LefLayer {
+    fn from(layer: &LayerData) -> Self {
+        let kind = match &layer.kind {
+            LayerKind::Routing => "ROUTING",
+            LayerKind::Cut => "CUT",
+            LayerKind::Masterslice => "MASTERSLICE",
+            LayerKind::Overlap => "OVERLAP",
+            LayerKind::Implant => "IMPLANT",
+            LayerKind::Other(value) => value,
+        };
+        let direction = layer.direction.map(|direction| match direction {
+            LayerDirection::Horizontal => "HORIZONTAL",
+            LayerDirection::Vertical => "VERTICAL",
+            LayerDirection::Diag45 => "DIAG45",
+            LayerDirection::Diag135 => "DIAG135",
+        });
+        Self {
+            name: layer.name.clone(),
+            kind: kind.to_owned(),
+            lef58_type: layer.lef58_type.clone(),
+            stack_index: layer.stack_index,
+            routing_order: layer.routing_order,
+            cut_order: layer.cut_order,
+            direction,
+            width_um: layer.width_um,
+            min_width_um: layer.min_width_um,
+            pitch_x_um: layer.pitch_x_um,
+            pitch_y_um: layer.pitch_y_um,
+            offset_x_um: layer.offset_x_um,
+            offset_y_um: layer.offset_y_um,
+            spacing_um: layer.spacing_um,
+            sheet_resistance: layer.sheet_resistance,
+            cut_resistance: layer.cut_resistance,
+            thickness_um: layer.thickness_um,
+        }
+    }
+}
+
+/// A via rectangle or polygon, in LEF microns.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "lef_tools")]
+#[derive(Clone)]
+pub struct LefViaGeometry {
+    mask: Option<u8>,
+    bbox: (f64, f64, f64, f64),
+    points: Vec<(f64, f64)>,
+}
+
+impl From<&ViaGeometry> for LefViaGeometry {
+    fn from(shape: &ViaGeometry) -> Self {
+        let [x0, y0, x1, y1] = shape.bbox;
+        Self {
+            mask: shape.mask,
+            bbox: (x0, y0, x1, y1),
+            points: shape.points.clone(),
+        }
+    }
+}
+
+/// Shapes declared on one layer of a via.
+#[pyclass(frozen, get_all, module = "lef_tools")]
+pub struct LefViaLayer {
+    name: String,
+    shapes: Vec<LefViaGeometry>,
+}
+
+/// Compact representation of a generated array of cuts, in LEF microns.
+#[pyclass(frozen, get_all, module = "lef_tools")]
+pub struct LefViaCutArray {
+    cut_layer: String,
+    rows: u32,
+    cols: u32,
+    cut_w: f64,
+    cut_h: f64,
+    pitch_x: f64,
+    pitch_y: f64,
+    first_center_x: f64,
+    first_center_y: f64,
+}
+
+/// One fixed or generated technology via.
+#[pyclass(frozen, module = "lef_tools")]
+pub struct LefVia {
+    library: Arc<LibraryData>,
+    index: usize,
+}
+
+impl LefVia {
+    fn data(&self) -> &ViaDef {
+        &self.library.vias()[self.index]
+    }
+}
+
+#[pymethods]
+impl LefVia {
+    #[getter]
+    fn name(&self) -> &str {
+        &self.data().name
+    }
+
+    #[getter]
+    fn is_default(&self) -> bool {
+        self.data().is_default
+    }
+
+    #[getter]
+    fn rule(&self) -> Option<&str> {
+        self.data().rule.as_deref()
+    }
+
+    #[getter]
+    fn resistance(&self) -> Option<f64> {
+        self.data().resistance
+    }
+
+    #[getter]
+    fn pattern(&self) -> Option<&str> {
+        self.data().pattern.as_deref()
+    }
+
+    #[getter]
+    fn layers(&self) -> Vec<LefViaLayer> {
+        self.data()
+            .layers
+            .iter()
+            .map(|layer| LefViaLayer {
+                name: layer.name.clone(),
+                shapes: layer.shapes.iter().map(LefViaGeometry::from).collect(),
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn cut_array(&self) -> Option<LefViaCutArray> {
+        self.data().cut_array.as_ref().map(|array| LefViaCutArray {
+            cut_layer: array.cut_layer.clone(),
+            rows: array.rows,
+            cols: array.cols,
+            cut_w: array.cut_w,
+            cut_h: array.cut_h,
+            pitch_x: array.pitch_x,
+            pitch_y: array.pitch_y,
+            first_center_x: array.first_center_x,
+            first_center_y: array.first_center_y,
+        })
+    }
+
+    #[getter]
+    fn bot_routing_layer(&self) -> Option<&str> {
+        self.data().bot_routing_layer.as_deref()
+    }
+
+    #[getter]
+    fn cut_layer(&self) -> Option<&str> {
+        self.data().cut_layer.as_deref()
+    }
+
+    #[getter]
+    fn top_routing_layer(&self) -> Option<&str> {
+        self.data().top_routing_layer.as_deref()
+    }
+}
+
 #[pyclass(frozen, name = "LefLibrary", module = "lef_tools")]
 pub struct LefLibrary {
     inner: Arc<LibraryData>,
@@ -258,6 +443,29 @@ impl LefLibrary {
         self.inner.duplicate_macro_names().to_vec()
     }
 
+    /// Technology layers in first-declaration stack order.
+    fn layers(&self) -> Vec<LefLayer> {
+        self.inner.layers().iter().map(LefLayer::from).collect()
+    }
+
+    /// Look up a technology layer by its case-sensitive name.
+    fn layer(&self, name: &str) -> PyResult<LefLayer> {
+        self.inner
+            .layer(name)
+            .map(LefLayer::from)
+            .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
+    }
+
+    /// Technology vias in first-seen order.
+    fn vias(&self) -> Vec<LefVia> {
+        (0..self.inner.vias().len())
+            .map(|index| LefVia {
+                library: Arc::clone(&self.inner),
+                index,
+            })
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
         format!("LefLibrary(macros={})", self.inner.macros().len())
     }
@@ -289,7 +497,7 @@ pub fn parse_lef(
     }
     let selection: Option<HashSet<String>> = macros.map(|names| names.into_iter().collect());
     let data = py
-        .detach(|| parse_library(&paths, selection.as_ref(), true))
+        .detach(|| parse_library_with_technology(&paths, selection.as_ref()))
         .map_err(lef_error_to_py)?;
     Ok(LefLibrary {
         inner: Arc::new(data),
@@ -298,6 +506,11 @@ pub fn parse_lef(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LefLibrary>()?;
+    m.add_class::<LefLayer>()?;
+    m.add_class::<LefVia>()?;
+    m.add_class::<LefViaLayer>()?;
+    m.add_class::<LefViaGeometry>()?;
+    m.add_class::<LefViaCutArray>()?;
     m.add_class::<LefMacro>()?;
     m.add_class::<LefPin>()?;
     m.add_class::<LefPort>()?;

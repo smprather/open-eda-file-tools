@@ -22,6 +22,7 @@ the input format or backend still use the filename to select the parser.
 | Compare two Liberty libraries | `liberty_tools.compare(a, b, ...)` | Aligns grids by axis role, never guesses | `Comparison` |
 | Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
+| Read the tech-LEF stack and vias | `lef_tools.parse_lef(paths, macros=[])` → `library.layers()`, `library.layer(name)`, `library.vias()` | Stack in declaration order, dimensions in microns | `LefLayer`, `LefVia` |
 | Dump placed DEF instances + bboxes (CSV, Parquet, table) | `def-tools instances --lef ... --def ...` | `--format csv\|parquet\|table`, `--lib`, `--clock-data`, `--columns` | Coordinates in **microns** (`DBU / UNITS DISTANCE MICRONS`) |
 | Dump hierarchical DEF instances | `def-tools instances --def top.def --block-def CPU=cpu.def` | Repeat `--block-def MACRO=PATH` for each definition | Placed blocks and descendants in top-level microns |
 | Stream placed DEF instance bboxes in Python | `def_tools.instance_bboxes(lefs, def_path)` | Streaming Rust iterator | `InstanceBBoxIter` (coordinates in **DEF DBU**) |
@@ -297,6 +298,9 @@ library.macro_names() -> list[str]
 library.macros() -> list[lef_tools.LefMacro]
 library.macro(name: str) -> lef_tools.LefMacro          # raises KeyError if absent
 library.duplicate_macro_names() -> list[str]            # last definition wins
+library.layers() -> list[lef_tools.LefLayer]            # first definition wins
+library.layer(name: str) -> lef_tools.LefLayer          # exact name, KeyError if absent
+library.vias() -> list[lef_tools.LefVia]                # first-seen order, last definition wins
 
 macro.name -> str
 macro.has_size -> bool                                # False when SIZE is absent
@@ -321,7 +325,45 @@ rect.x0_microns -> float                                # normalized so x0 <= x1
 rect.y0_microns -> float
 rect.x1_microns -> float
 rect.y1_microns -> float
+
+layer.name -> str
+layer.kind -> str                                      # ROUTING, CUT, MASTERSLICE, OVERLAP, IMPLANT, or raw TYPE
+layer.lef58_type -> str | None                          # uppercase subtype
+layer.stack_index -> int                                # zero-based across the stack
+layer.routing_order -> int | None                       # zero-based among ROUTING layers
+layer.cut_order -> int | None                           # zero-based among CUT layers
+layer.direction -> str | None                          # HORIZONTAL, VERTICAL, DIAG45, DIAG135
+layer.width_um, layer.min_width_um -> float | None
+layer.pitch_x_um, layer.pitch_y_um -> float | None
+layer.offset_x_um, layer.offset_y_um -> float | None
+layer.spacing_um -> float | None                        # first unqualified SPACING, None for table-only spacing
+layer.sheet_resistance -> float | None                  # ohms per square
+layer.cut_resistance -> float | None                    # ohms per cut
+layer.thickness_um -> float | None
+
+via.name -> str
+via.is_default -> bool
+via.rule, via.pattern -> str | None
+via.resistance -> float | None                          # ohms
+via.layers -> list[lef_tools.LefViaLayer]                # declaration order
+via.cut_array -> lef_tools.LefViaCutArray | None         # generated via cuts
+via.bot_routing_layer, via.cut_layer, via.top_routing_layer -> str | None
+
+via_layer.name -> str
+via_layer.shapes -> list[lef_tools.LefViaGeometry]
+shape.mask -> int | None
+shape.bbox -> tuple[float, float, float, float]          # x0, y0, x1, y1 in microns
+shape.points -> list[tuple[float, float]]               # vertices in microns, empty for rectangles
+
+cut_array.cut_layer -> str
+cut_array.rows, cut_array.cols -> int
+cut_array.cut_w, cut_array.cut_h -> float               # microns
+cut_array.pitch_x, cut_array.pitch_y -> float           # center-to-center microns
+cut_array.first_center_x, cut_array.first_center_y -> float  # lower-left cut center in microns
 ```
+
+Pass technology LEFs first to preserve their layer order. `macros=` filters
+only macro bodies. Use `macros=[]` to read the technology without loading macros.
 
 ---
 

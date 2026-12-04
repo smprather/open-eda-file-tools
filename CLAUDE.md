@@ -8,7 +8,7 @@ libraries and command-line tools under the `open-eda-file-tools` umbrella:
 
 - `liberty_tools` — Liberty `.lib` parser, writer, viewer and formatter
   (`liberty-view`, `liberty-tools format`, and the `liberty-format` wrapper).
-- `lef_tools` — cell LEF parser and queries (`lef-tools`).
+- `lef_tools` — cell and technology LEF parser and queries (`lef-tools`).
 - `def_tools` — DEF parser, binary cache and design queries (`def-tools`).
 - `timing_data` — shared clock/data roles, reader discovery, reports, and OTD (`sta-tools`).
 - `sdc_tools` — SDC clock extraction (`sdc-tools`), evaluated in a real Tcl
@@ -231,6 +231,9 @@ lef_tools/           Python wrapper and `lef-tools` CLI
 
 - **LEF coordinates stay in microns.** `parse_lef` never applies a DEF's
   `UNITS DISTANCE MICRONS`; DEF-derived outputs stay in database units (DBU).
+- **Python loads the technology stack alongside cell macros.** `parse_lef`
+  exposes layer and via metadata from the Rust core. The macro filter applies
+  only to macro bodies.
 - **Technology layer subtypes supplement the base kind.** `LayerData.lef58_type`
   records the uppercase subtype from the quoted `LEF58_TYPE` property.
   Passivation layers keep their cut kind and stack order.

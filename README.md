@@ -11,7 +11,7 @@ tool for each. One package, one version, one install.
 | Format | Python package | Commands | Guide |
 | --- | --- | --- | --- |
 | Liberty `.lib` | `liberty_tools` | `liberty-tools format`, `liberty-format`, `liberty-view` | [docs/liberty.md](docs/liberty.md) |
-| Cell LEF `.lef` | `lef_tools` | `lef-tools` | [docs/lef.md](docs/lef.md) |
+| Cell and technology LEF `.lef` | `lef_tools` | `lef-tools` | [docs/lef.md](docs/lef.md) |
 | DEF `.def` | `def_tools` | `def-tools` | [docs/def.md](docs/def.md) |
 | SDC `.sdc`, `.sdc.gz` | `sdc_tools` | `sdc-tools` | [docs/sdc.md](docs/sdc.md) |
 | OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `sta-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
