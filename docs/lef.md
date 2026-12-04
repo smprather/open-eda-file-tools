@@ -60,6 +60,8 @@ for via in library.vias():
   string. Optional properties use `None`. `spacing_um` comes from the first
   unqualified `SPACING` statement. For layers that specify spacing only with
   `SPACINGTABLE`, such as Metal1 through Metal4 in this IHP file, it is `None`.
+  Width- and run-length-dependent spacing lookup and minimum cut counts are
+  tracked in [issue #27](https://github.com/smprather/open-eda-file-tools/issues/27).
   `sheet_resistance` is in ohms per square and `cut_resistance` is in ohms per cut.
 - `vias()` returns `LefVia` objects in first-seen order with the last definition
   of each name. `resistance` is the via's own `RESISTANCE` in ohms. Fixed-via

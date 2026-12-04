@@ -364,6 +364,9 @@ cut_array.first_center_x, cut_array.first_center_y -> float  # lower-left cut ce
 
 Pass technology LEFs first to preserve their layer order. `macros=` filters
 only macro bodies. Use `macros=[]` to read the technology without loading macros.
+`spacing_um` is `None` for table-only spacing, including Metal1 through Metal4
+in the IHP SG13CMOS5L tech LEF. Width- and run-length-dependent spacing and
+minimum cut counts are tracked in [issue #27](https://github.com/smprather/open-eda-file-tools/issues/27).
 
 ---
 
