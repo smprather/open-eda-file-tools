@@ -23,6 +23,7 @@ the input format or backend still use the filename to select the parser.
 | Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
 | Read the tech-LEF stack and vias | `lef_tools.parse_lef(paths, macros=[])` → `library.layers()`, `library.layer(name)`, `library.vias()` | Stack in declaration order, dimensions in microns | `LefLayer`, `LefVia` |
+| Query routing-layer spacing and cut counts | `layer.min_spacing(width_um, parallel_run_um)`, `layer.min_cuts(width_um)` | Microns and integer cut counts | `float \| None`, `int` |
 | Dump placed DEF instances + bboxes (CSV, Parquet, table) | `def-tools instances --lef ... --def ...` | `--format csv\|parquet\|table`, `--lib`, `--clock-data`, `--columns` | Coordinates in **microns** (`DBU / UNITS DISTANCE MICRONS`) |
 | Dump hierarchical DEF instances | `def-tools instances --def top.def --block-def CPU=cpu.def` | Repeat `--block-def MACRO=PATH` for each definition | Placed blocks and descendants in top-level microns |
 | Stream placed DEF instance bboxes in Python | `def_tools.instance_bboxes(lefs, def_path)` | Streaming Rust iterator | `InstanceBBoxIter` (coordinates in **DEF DBU**) |
@@ -341,6 +342,19 @@ layer.sheet_resistance -> float | None                  # ohms per square
 layer.cut_resistance -> float | None                    # ohms per cut
 layer.thickness_um -> float | None
 
+layer.spacing_table -> lef_tools.LefSpacingTable | None   # PARALLELRUNLENGTH
+layer.unsupported_spacing_tables -> list[str]            # e.g. INFLUENCE, TWOWIDTHS
+layer.minimum_cut_rules -> list[lef_tools.LefMinimumCutRule]
+layer.min_spacing(width_um: float, parallel_run_um: float) -> float | None
+layer.min_cuts(width_um: float) -> int
+
+table.widths_um, table.parallel_run_lengths_um -> list[float]
+table.spacings_um -> list[list[float]]                    # width rows, run-length columns
+rule.num_cuts -> int
+rule.width_um -> float
+rule.within_um, rule.length_um, rule.length_within_um -> float | None
+rule.direction -> str | None                            # FROMABOVE or FROMBELOW
+
 via.name -> str
 via.is_default -> bool
 via.rule, via.pattern -> str | None
@@ -365,8 +379,12 @@ cut_array.first_center_x, cut_array.first_center_y -> float  # lower-left cut ce
 Pass technology LEFs first to preserve their layer order. `macros=` filters
 only macro bodies. Use `macros=[]` to read the technology without loading macros.
 `spacing_um` is `None` for table-only spacing, including Metal1 through Metal4
-in the IHP SG13CMOS5L tech LEF. Width- and run-length-dependent spacing and
-minimum cut counts are tracked in [issue #27](https://github.com/smprather/open-eda-file-tools/issues/27).
+in the IHP SG13CMOS5L tech LEF. `min_spacing` chooses the last row and column
+whose thresholds are at or below the inputs, using the first entry below an
+axis range. With no parallel run-length table it falls back to `spacing_um`.
+`min_cuts` takes the maximum count across direct-wire rules with thresholds
+strictly below the width, considering both directions and defaulting to 1.
+`LENGTH` rules are available as raw metadata for attached thin wires.
 
 ---
 
@@ -754,8 +772,11 @@ The first declaration of each case-sensitive layer name supplies its metadata.
 `stack_index` starts at zero across all layers. `routing_order` and `cut_order`
 count only their respective layer kinds. Layer dimensions are in microns. A
 single `PITCH` or `OFFSET` value applies to both axes. `spacing_um` contains the
-first unqualified `SPACING` value when present. `lef58_type: Option<String>`
-contains the uppercase subtype from a quoted `LEF58_TYPE` property. A
+first unqualified `SPACING` value when present. The `LayerData::min_spacing`
+and `LayerData::min_cuts` methods use the same lookups as Python. The raw rules
+are in `spacing_table`, `unsupported_spacing_tables`, and `minimum_cut_rules`.
+`lef58_type: Option<String>` contains the uppercase subtype from a quoted
+`LEF58_TYPE` property. A
 passivation opening has `Some("PASSIVATION")` and retains `LayerKind::Cut`
 and its normal `cut_order`.
 
