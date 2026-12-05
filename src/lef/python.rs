@@ -223,13 +223,14 @@ impl LefMacro {
 /// One technology layer in LEF stack order.
 #[pyclass(frozen, module = "lef_tools")]
 pub struct LefLayer {
-    library: Arc<LibraryData>,
-    index: usize,
+    inner: LayerData,
 }
 
-impl LefLayer {
-    fn data(&self) -> &LayerData {
-        &self.library.layers()[self.index]
+impl From<&LayerData> for LefLayer {
+    fn from(layer: &LayerData) -> Self {
+        Self {
+            inner: layer.clone(),
+        }
     }
 }
 
@@ -237,12 +238,12 @@ impl LefLayer {
 impl LefLayer {
     #[getter]
     fn name(&self) -> &str {
-        &self.data().name
+        &self.inner.name
     }
 
     #[getter]
     fn kind(&self) -> &str {
-        match &self.data().kind {
+        match &self.inner.kind {
             LayerKind::Routing => "ROUTING",
             LayerKind::Cut => "CUT",
             LayerKind::Masterslice => "MASTERSLICE",
@@ -254,27 +255,27 @@ impl LefLayer {
 
     #[getter]
     fn lef58_type(&self) -> Option<&str> {
-        self.data().lef58_type.as_deref()
+        self.inner.lef58_type.as_deref()
     }
 
     #[getter]
     fn stack_index(&self) -> u16 {
-        self.data().stack_index
+        self.inner.stack_index
     }
 
     #[getter]
     fn routing_order(&self) -> Option<u16> {
-        self.data().routing_order
+        self.inner.routing_order
     }
 
     #[getter]
     fn cut_order(&self) -> Option<u16> {
-        self.data().cut_order
+        self.inner.cut_order
     }
 
     #[getter]
     fn direction(&self) -> Option<&'static str> {
-        self.data().direction.map(|direction| match direction {
+        self.inner.direction.map(|direction| match direction {
             LayerDirection::Horizontal => "HORIZONTAL",
             LayerDirection::Vertical => "VERTICAL",
             LayerDirection::Diag45 => "DIAG45",
@@ -284,44 +285,44 @@ impl LefLayer {
 
     #[getter]
     fn width_um(&self) -> Option<f64> {
-        self.data().width_um
+        self.inner.width_um
     }
 
     #[getter]
     fn min_width_um(&self) -> Option<f64> {
-        self.data().min_width_um
+        self.inner.min_width_um
     }
 
     #[getter]
     fn pitch_x_um(&self) -> Option<f64> {
-        self.data().pitch_x_um
+        self.inner.pitch_x_um
     }
 
     #[getter]
     fn pitch_y_um(&self) -> Option<f64> {
-        self.data().pitch_y_um
+        self.inner.pitch_y_um
     }
 
     #[getter]
     fn offset_x_um(&self) -> Option<f64> {
-        self.data().offset_x_um
+        self.inner.offset_x_um
     }
 
     #[getter]
     fn offset_y_um(&self) -> Option<f64> {
-        self.data().offset_y_um
+        self.inner.offset_y_um
     }
 
     /// The first unqualified SPACING in microns, or None for table-only spacing.
     #[getter]
     fn spacing_um(&self) -> Option<f64> {
-        self.data().spacing_um
+        self.inner.spacing_um
     }
 
     /// The PARALLELRUNLENGTH table, if the layer defines one.
     #[getter]
     fn spacing_table(&self) -> Option<LefSpacingTable> {
-        self.data()
+        self.inner
             .spacing_table
             .as_ref()
             .map(|table| LefSpacingTable {
@@ -334,13 +335,13 @@ impl LefLayer {
     /// SPACINGTABLE kinds whose rules are unavailable to the lookup.
     #[getter]
     fn unsupported_spacing_tables(&self) -> Vec<String> {
-        self.data().unsupported_spacing_tables.clone()
+        self.inner.unsupported_spacing_tables.clone()
     }
 
     /// Minimum-cut rules in declaration order, including their qualifiers.
     #[getter]
     fn minimum_cut_rules(&self) -> Vec<LefMinimumCutRule> {
-        self.data()
+        self.inner
             .minimum_cut_rules
             .iter()
             .map(|rule| LefMinimumCutRule {
@@ -359,27 +360,27 @@ impl LefLayer {
 
     /// Look up parallel spacing in microns, using scalar SPACING as a fallback.
     fn min_spacing(&self, width_um: f64, parallel_run_um: f64) -> Option<f64> {
-        self.data().min_spacing(width_um, parallel_run_um)
+        self.inner.min_spacing(width_um, parallel_run_um)
     }
 
     /// Maximum applicable cut count for a via directly on a wire, or one.
     fn min_cuts(&self, width_um: f64) -> u32 {
-        self.data().min_cuts(width_um)
+        self.inner.min_cuts(width_um)
     }
 
     #[getter]
     fn sheet_resistance(&self) -> Option<f64> {
-        self.data().sheet_resistance
+        self.inner.sheet_resistance
     }
 
     #[getter]
     fn cut_resistance(&self) -> Option<f64> {
-        self.data().cut_resistance
+        self.inner.cut_resistance
     }
 
     #[getter]
     fn thickness_um(&self) -> Option<f64> {
-        self.data().thickness_um
+        self.inner.thickness_um
     }
 }
 
@@ -567,22 +568,14 @@ impl LefLibrary {
 
     /// Technology layers in first-declaration stack order.
     fn layers(&self) -> Vec<LefLayer> {
-        (0..self.inner.layers().len())
-            .map(|index| LefLayer {
-                library: Arc::clone(&self.inner),
-                index,
-            })
-            .collect()
+        self.inner.layers().iter().map(LefLayer::from).collect()
     }
 
     /// Look up a technology layer by its case-sensitive name.
     fn layer(&self, name: &str) -> PyResult<LefLayer> {
         self.inner
             .layer(name)
-            .map(|layer| LefLayer {
-                library: Arc::clone(&self.inner),
-                index: usize::from(layer.stack_index),
-            })
+            .map(LefLayer::from)
             .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
     }
 
