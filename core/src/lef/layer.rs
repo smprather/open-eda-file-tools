@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use super::routing_rules::{MinimumCutRule, ParallelRunLengthSpacingTable};
+
 /// Technology layer class from a LEF `LAYER` declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerKind {
@@ -68,6 +70,12 @@ pub struct LayerData {
     pub offset_y_um: Option<f64>,
     /// First unqualified `SPACING` value, if present.
     pub spacing_um: Option<f64>,
+    /// The routing-layer PARALLELRUNLENGTH spacing grid, if present.
+    pub spacing_table: Option<ParallelRunLengthSpacingTable>,
+    /// Uppercase kinds of other SPACINGTABLE statements, in declaration order.
+    pub unsupported_spacing_tables: Vec<String>,
+    /// MINIMUMCUT statements in declaration order.
+    pub minimum_cut_rules: Vec<MinimumCutRule>,
     /// Scalar `RESISTANCE RPERSQ` in ohms per square.
     pub sheet_resistance: Option<f64>,
     /// `RESISTANCE` in ohms per cut.
@@ -76,6 +84,28 @@ pub struct LayerData {
 }
 
 impl LayerData {
+    /// Look up spacing by width and parallel run length in microns. Use the
+    /// scalar SPACING value when there is no PARALLELRUNLENGTH table.
+    pub fn min_spacing(&self, width_um: f64, parallel_run_um: f64) -> Option<f64> {
+        self.spacing_table
+            .as_ref()
+            .map(|table| table.min_spacing(width_um, parallel_run_um))
+            .or(self.spacing_um)
+    }
+
+    /// Return the most cuts required for a via directly on a wire of this
+    /// width, or one when no rule applies. The width must exceed the rule
+    /// threshold. Consider both connection directions and leave LENGTH rules
+    /// for the thin-wire case.
+    pub fn min_cuts(&self, width_um: f64) -> u32 {
+        self.minimum_cut_rules
+            .iter()
+            .filter(|rule| rule.length_um.is_none() && width_um > rule.width_um)
+            .map(|rule| rule.num_cuts)
+            .max()
+            .unwrap_or(1)
+    }
+
     pub(super) fn new(name: String) -> Self {
         Self {
             name,
@@ -92,6 +122,9 @@ impl LayerData {
             offset_x_um: None,
             offset_y_um: None,
             spacing_um: None,
+            spacing_table: None,
+            unsupported_spacing_tables: Vec::new(),
+            minimum_cut_rules: Vec::new(),
             sheet_resistance: None,
             cut_resistance: None,
             thickness_um: None,

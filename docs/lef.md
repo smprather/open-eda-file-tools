@@ -60,8 +60,6 @@ for via in library.vias():
   string. Optional properties use `None`. `spacing_um` comes from the first
   unqualified `SPACING` statement. For layers that specify spacing only with
   `SPACINGTABLE`, such as Metal1 through Metal4 in this IHP file, it is `None`.
-  Width- and run-length-dependent spacing lookup and minimum cut counts are
-  tracked in [issue #27](https://github.com/smprather/open-eda-file-tools/issues/27).
   `sheet_resistance` is in ohms per square and `cut_resistance` is in ohms per cut.
 - `vias()` returns `LefVia` objects in first-seen order with the last definition
   of each name. `resistance` is the via's own `RESISTANCE` in ohms. Fixed-via
@@ -71,6 +69,30 @@ for via in library.vias():
   boxes, and polygon points. Generated vias have bounding rectangles and
   expose their compact cut grid through `via.cut_array`. All via geometry is
   in microns.
+
+### Routing-layer spacing and minimum cuts
+
+```python
+metal4 = library.layer("Metal4")
+print(metal4.min_spacing(width_um=0.50, parallel_run_um=20.0))  # 0.24 microns
+print(metal4.min_cuts(width_um=1.50))  # 2
+```
+
+- `spacing_table` exposes the `PARALLELRUNLENGTH` width and run-length axes and
+  the grid, in microns. `min_spacing(width_um, parallel_run_um)` uses the last
+  threshold at or below each argument. It uses the first row or column below
+  the corresponding axis range. Without a parallel run-length table it
+  returns `spacing_um`, which can be `None`.
+- `unsupported_spacing_tables` lists the kinds of tables that were detected but
+  left unevaluated, including `INFLUENCE` and `TWOWIDTHS`. The spacing lookup
+  covers the parsed parallel table or scalar rule only.
+- `minimum_cut_rules` keeps the cut count, width threshold and optional
+  `WITHIN`, `FROMABOVE`, `FROMBELOW`, and `LENGTH ... WITHIN` qualifiers.
+  `min_cuts(width_um)` returns the highest count for a via directly on a wire
+  whose width exceeds the rule threshold. It considers both connection
+  directions and returns 1 if no direct-wire rule applies. `LENGTH` rules
+  apply to vias on attached thin wires. Use the raw rules when checking
+  connection direction, cut proximity, or attached-wire geometry.
 
 See the [typed Python API](ai-api.md#4-lef_tools--exact-python-api) for all fields.
 
@@ -90,6 +112,8 @@ base dimensions retained. Pass technology LEFs first
 to preserve their layer order. The parser can select pin rectangles and
 polygons by power or ground use or by hard-macro class. Obstruction geometry
 has its own filter. All of this geometry stays in LEF microns.
+Rust's `LayerData` exposes the same spacing grid, unsupported table kinds,
+minimum-cut rules, and `min_spacing` and `min_cuts` methods.
 Layer metadata includes the uppercase `lef58_type` subtype when the layer
 supplies a quoted `LEF58_TYPE` property. A passivation opening has subtype
 `PASSIVATION` and retains `LayerKind::Cut` and its position in the stack.

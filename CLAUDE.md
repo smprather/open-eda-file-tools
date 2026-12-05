@@ -234,6 +234,10 @@ lef_tools/           Python wrapper and `lef-tools` CLI
 - **Python loads the technology stack alongside cell macros.** `parse_lef`
   exposes layer and via metadata from the Rust core. The macro filter applies
   only to macro bodies.
+- **Routing-rule lookups live in the core.** `spacing_um` is the first
+  unqualified scalar spacing. `min_spacing` uses the parallel run-length grid
+  when supplied, and `min_cuts` returns a width-only count for a via on the
+  wire. Other spacing table kinds and full cut qualifiers remain visible.
 - **Technology layer subtypes supplement the base kind.** `LayerData.lef58_type`
   records the uppercase subtype from the quoted `LEF58_TYPE` property.
   Passivation layers keep their cut kind and stack order.

@@ -842,3 +842,98 @@ def test_macro_only_lef_has_empty_technology(tmp_path):
     library = parse_lef(write_lef(tmp_path, "cells.lef", REP))
     assert library.layers() == []
     assert library.vias() == []
+
+
+def test_parallel_run_length_spacing_table(tmp_path):
+    path = write_lef(tmp_path, "spacing.lef", """\
+LAYER Metal4
+  TYPE ROUTING ;
+  SPACINGTABLE
+    PARALLELRUNLENGTH 0.00 1.00 1.0e+1
+    WIDTH 0.00 0.21 0.21 0.21
+    WIDTH 0.39 0.21 0.24 0.24
+    WIDTH 10.0 0.21 0.24 0.60 ;
+  SPACINGTABLE INFLUENCE WIDTH 0.8 WITHIN 1.0 SPACING 0.25 ;
+  WIDTH 0.20 ;
+END Metal4
+LAYER Other
+  TYPE ROUTING ;
+  SPACINGTABLE TWOWIDTHS WIDTH 0 0.30 ;
+  SPACING 0.30 ;
+END Other
+LAYER NoSpacing TYPE ROUTING ; END NoSpacing
+END LIBRARY
+""")
+    library = parse_lef(path, macros=[])
+    metal = library.layer("Metal4")
+    table = metal.spacing_table
+    assert table is not None
+    assert table.parallel_run_lengths_um == [0.0, 1.0, 10.0]
+    assert table.widths_um == [0.0, 0.39, 10.0]
+    assert table.spacings_um == [
+        [0.21, 0.21, 0.21],
+        [0.21, 0.24, 0.24],
+        [0.21, 0.24, 0.60],
+    ]
+    assert metal.width_um == 0.20
+    assert metal.spacing_um is None
+    assert metal.min_spacing(0.38, 20.0) == 0.21
+    assert metal.min_spacing(0.39, 0.99) == 0.21
+    assert metal.min_spacing(width_um=0.39, parallel_run_um=1.0) == 0.24
+    assert metal.min_spacing(10.0, 9.99) == 0.24
+    assert metal.min_spacing(10.0, 10.0) == 0.60
+    assert metal.min_spacing(12.0, 20.0) == 0.60
+    assert metal.unsupported_spacing_tables == ["INFLUENCE"]
+
+    other = library.layer("Other")
+    assert other.spacing_table is None
+    assert other.unsupported_spacing_tables == ["TWOWIDTHS"]
+    assert other.min_spacing(0.4, 2.0) == 0.30
+    no_spacing = library.layer("NoSpacing")
+    assert no_spacing.unsupported_spacing_tables == []
+    assert no_spacing.min_spacing(0.4, 2.0) is None
+
+
+def test_minimum_cut_rules_and_width_lookup(tmp_path):
+    path = write_lef(tmp_path, "minimum_cut.lef", """\
+LAYER Metal4
+  TYPE ROUTING ;
+  MINIMUMCUT 4 WIDTH 2.0 WITHIN 0.8 FROMBELOW ;
+  MINIMUMCUT 2 WIDTH 1.4 ;
+  MINIMUMCUT 5 WIDTH 0.5 FROMABOVE LENGTH 10.0 WITHIN 1.0 ;
+  MINIMUMCUT 3 WIDTH 2.5 FROMABOVE ;
+END Metal4
+END LIBRARY
+""")
+    layer = parse_lef(path).layer("Metal4")
+    below, direct, length, above = layer.minimum_cut_rules
+    assert (below.num_cuts, below.width_um, below.within_um, below.direction) == (
+        4, 2.0, 0.8, "FROMBELOW",
+    )
+    assert (direct.num_cuts, direct.width_um, direct.direction, direct.within_um) == (
+        2, 1.4, None, None,
+    )
+    assert (length.direction, length.length_um, length.length_within_um) == (
+        "FROMABOVE", 10.0, 1.0,
+    )
+    assert (above.direction, above.length_um, above.length_within_um) == (
+        "FROMABOVE", None, None,
+    )
+    assert layer.min_cuts(1.0) == 1
+    assert layer.min_cuts(width_um=1.4) == 1
+    assert layer.min_cuts(1.41) == 2
+    assert layer.min_cuts(3.0) == 4
+
+
+@pytest.mark.parametrize(("rule", "error"), [
+    ("SPACINGTABLE PARALLELRUNLENGTH 0 1 WIDTH 0 0.2 ;", "expected 2 spacings"),
+    ("SPACINGTABLE PARALLELRUNLENGTH 1 0 WIDTH 0 0.2 0.3 ;", "run lengths"),
+    ("SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 1 0.2 WIDTH 0 0.3 ;", "widths"),
+    ("SPACINGTABLE PARALLELRUNLENGTH 0 ;", "expected a WIDTH row"),
+    ("MINIMUMCUT 0 WIDTH 1 ;", "invalid cut count"),
+    ("MINIMUMCUT 2 WIDTH 1 LENGTH 3 ;", "expected WITHIN"),
+])
+def test_malformed_routing_rule_names_the_layer(tmp_path, rule, error):
+    path = write_lef(tmp_path, "malformed.lef", f"LAYER Metal4 TYPE ROUTING ; {rule} END Metal4")
+    with pytest.raises(ValueError, match=rf"malformed\.lef: LAYER Metal4 .*{error}"):
+        parse_lef(path)

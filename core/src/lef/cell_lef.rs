@@ -15,6 +15,7 @@ use rayon::prelude::*;
 
 use super::layer::{LayerData, LayerDirection, LayerKind, LayerStack};
 use super::lexer::{Lexer, Token, open_input};
+use super::routing_rules::{parse_minimum_cut, parse_spacing_table};
 use super::via::{ViaDef, ViaRule, parse_generated_rule, parse_geometry, parse_via};
 
 // ---------------------------------------------------------------------------
@@ -743,6 +744,10 @@ fn parse_layer_body<R: Read>(
                     lexer.skip_statement(missing)?;
                 }
             }
+            "SPACINGTABLE" => parse_spacing_table(lexer, &mut layer, &ctx)?,
+            "MINIMUMCUT" => layer
+                .minimum_cut_rules
+                .push(parse_minimum_cut(lexer, &ctx)?),
             "RESISTANCE" => {
                 let suffix = lexer.required(missing)?;
                 if suffix.is_keyword("RPERSQ") {

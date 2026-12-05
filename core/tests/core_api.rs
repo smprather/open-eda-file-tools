@@ -905,3 +905,36 @@ fn indexed_attributes_preserve_projection_and_child_errors() {
     assert!(cells.next().unwrap().unwrap().is_sequential);
     assert!(cells.next().is_none());
 }
+
+#[test]
+fn test_routing_layer_rules_are_available_in_the_core_api() {
+    let tmp = temp_dir("routing_layer_rules");
+    let path = write(
+        &tmp,
+        "routing.lef",
+        "\
+LAYER metal1
+  TYPE ROUTING ;
+  SPACINGTABLE PARALLELRUNLENGTH 0.5 1
+    WIDTH 0.1 0.2 0.3
+    WIDTH 0.2 0.4 0.5 ;
+  SPACINGTABLE INFLUENCE WIDTH 0.5 WITHIN 0.5 SPACING 0.5 ;
+  MINIMUMCUT 2 WIDTH 0.4 ;
+END metal1
+",
+    );
+    let library = parse_cell_lef_metadata(&[path], false).unwrap();
+    let layer = library.layer("metal1").unwrap();
+    let table = layer.spacing_table.as_ref().unwrap();
+    assert_eq!(table.widths_um(), &[0.1, 0.2]);
+    assert_eq!(table.parallel_run_lengths_um(), &[0.5, 1.0]);
+    assert_eq!(table.spacings_um(), &[vec![0.2, 0.3], vec![0.4, 0.5]]);
+    assert_eq!(layer.spacing_um, None);
+    assert_eq!(layer.min_spacing(0.05, 0.1), Some(0.2));
+    assert_eq!(layer.min_spacing(0.2, 1.0), Some(0.5));
+    assert_eq!(layer.unsupported_spacing_tables, ["INFLUENCE"]);
+    assert_eq!(layer.minimum_cut_rules[0].num_cuts, 2);
+    assert_eq!(layer.min_cuts(0.4), 1);
+    assert_eq!(layer.min_cuts(0.41), 2);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
