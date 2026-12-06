@@ -21,6 +21,8 @@ from .comparison import (
 )
 
 
+_Extrapolation = Literal["linear", "clamp", "error"]
+
 class LibertyDocument:
     @property
     def library_name(self) -> str: ...
@@ -414,6 +416,30 @@ class TimingTable:
         index_3: float | None = None,
         **roles: float,
     ) -> float | None: ...
+    def interpolate(
+        self,
+        index_1: float | None = None,
+        index_2: float | None = None,
+        index_3: float | None = None,
+        *,
+        extrapolate: _Extrapolation = "linear",
+        **roles: float,
+    ) -> float: ...
+    def interpolate_ex(
+        self,
+        index_1: float | None = None,
+        index_2: float | None = None,
+        index_3: float | None = None,
+        *,
+        extrapolate: _Extrapolation = "linear",
+        **roles: float,
+    ) -> tuple[float, bool]: ...
+    def interpolate_many(
+        self,
+        points: Sequence[Sequence[float]],
+        *,
+        extrapolate: _Extrapolation = "linear",
+    ) -> tuple[list[float], list[bool]]: ...
     def value_at(self, row: int, col: int, depth: int | None = None) -> float: ...
     def vectors(self) -> list[TimingTable]: ...
     def to_polars(self) -> Any: ...

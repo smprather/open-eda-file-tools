@@ -3057,10 +3057,15 @@ pub(crate) fn parse_number(value: &str) -> Option<f64> {
 /// Returns None when the coordinate is not on the axis.
 #[doc(hidden)]
 pub fn find_axis_position(values: &[f64], target: f64) -> Option<usize> {
-    values.iter().position(|value| {
-        let tolerance = 1e-12 + 1e-9 * value.abs().max(target.abs());
-        (value - target).abs() <= tolerance
-    })
+    values
+        .iter()
+        .position(|&value| value == target)
+        .or_else(|| {
+            values.iter().position(|value| {
+                let tolerance = 1e-12 + 1e-9 * value.abs().max(target.abs());
+                (value - target).abs() <= tolerance
+            })
+        })
 }
 
 /// Flat position of a grid point in the flat `values` list: `index_3` varies
@@ -3095,9 +3100,16 @@ pub(crate) fn role_synonyms(name: &str) -> &'static [&'static str] {
             "output_capacitance",
             "capacitance",
         ],
-        "transition" | "slew" | "input_slew" | "input_transition" | "input_net_transition" => {
-            &["input_net_transition", "input_transition"]
-        }
+        "transition"
+        | "slew"
+        | "input_slew"
+        | "input_transition"
+        | "input_net_transition"
+        | "input_transition_time" => &[
+            "input_net_transition",
+            "input_transition",
+            "input_transition_time",
+        ],
         "time" => &["time"],
         "voltage" | "vin" | "input_voltage" => &["input_voltage", "voltage"],
         "current" | "iout" | "output_current" => &["output_current", "current"],

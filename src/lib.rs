@@ -5,6 +5,7 @@ mod liberty_rows;
 pub mod otd;
 pub mod pex;
 mod sdc;
+mod table_interpolation;
 pub mod threads;
 use liberty_data::Shared;
 use liberty_rows::{TableIpc, TableRows};
@@ -14,6 +15,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
+use table_interpolation::InterpolationGrid;
 
 use open_eda_file_tools_core::liberty;
 use open_eda_file_tools_core::liberty::*;
@@ -1491,6 +1493,69 @@ impl CcsnStage {
             .collect()
     }
 }
+impl TimingTable {
+    fn axes(&self) -> [&[f64]; 3] {
+        [&self.index_1, &self.index_2, &self.index_3]
+    }
+
+    fn resolve_coordinates(
+        &self,
+        mut coords: [Option<f64>; 3],
+        roles: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<[Option<f64>; 3]> {
+        if let Some(roles) = roles {
+            for (key, value) in roles.iter() {
+                let keyword: String = key.extract()?;
+                let coordinate: f64 = value.extract()?;
+                let axis = self.axis_vars[..self.axis_count()]
+                    .iter()
+                    .position(|role| {
+                        role.as_deref()
+                            .map(|role| role_matches_role(role, &keyword))
+                            .unwrap_or(false)
+                    })
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "table has no axis named {keyword:?}; its axes are {:?}",
+                            self.axis_roles()
+                        ))
+                    })?;
+                if coords[axis].is_some() {
+                    return Err(PyValueError::new_err(format!(
+                        "axis {} was given twice",
+                        axis + 1
+                    )));
+                }
+                coords[axis] = Some(coordinate);
+            }
+        }
+        Ok(coords)
+    }
+
+    fn validate_coordinates(&self, coords: &[Option<f64>; 3], axes: usize) -> PyResult<()> {
+        for axis in 0..axes {
+            if coords[axis].is_none() {
+                return Err(PyValueError::new_err(format!(
+                    "axis {} ({}) needs a coordinate",
+                    axis + 1,
+                    self.axis_vars[axis]
+                        .clone()
+                        .unwrap_or_else(|| "unnamed".to_string())
+                )));
+            }
+        }
+        for axis in axes..3 {
+            if coords[axis].is_some() {
+                return Err(PyValueError::new_err(format!(
+                    "axis {} was given but the table only has {axes} axes",
+                    axis + 1
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl TimingTable {
     #[getter]
@@ -1538,15 +1603,10 @@ impl TimingTable {
 
     /// Number of axes the table has (1, 2 or 3).
     fn axis_count(&self) -> usize {
-        if self.index_1.is_empty() {
-            0
-        } else if self.index_2.is_empty() {
-            1
-        } else if self.index_3.is_empty() {
-            2
-        } else {
-            3
-        }
+        self.axes()
+            .iter()
+            .take_while(|axis| !axis.is_empty())
+            .count()
     }
 
     /// The physical variable of each axis, in index order
@@ -1599,59 +1659,12 @@ impl TimingTable {
         index_3: Option<f64>,
         roles: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<f64>> {
-        let mut coords: [Option<f64>; 3] = [index_1, index_2, index_3];
-        if let Some(roles) = roles {
-            for (key, value) in roles.iter() {
-                let keyword: String = key.extract()?;
-                let coordinate: f64 = value.extract()?;
-                let axis = self
-                    .axis_roles()
-                    .iter()
-                    .position(|role| {
-                        role.as_deref()
-                            .map(|role| role_matches_role(role, &keyword))
-                            .unwrap_or(false)
-                    })
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!(
-                            "table has no axis named {keyword:?}; its axes are {:?}",
-                            self.axis_roles()
-                        ))
-                    })?;
-                if coords[axis].is_some() {
-                    return Err(PyValueError::new_err(format!(
-                        "axis {} was given twice",
-                        axis + 1
-                    )));
-                }
-                coords[axis] = Some(coordinate);
-            }
-        }
+        let coords = self.resolve_coordinates([index_1, index_2, index_3], roles)?;
         let axes = self.axis_count();
         if axes == 0 {
-            // The table has no grid (a CCS wave container, for instance), so
-            // no point can be on it.
             return Ok(None);
         }
-        for axis in 0..axes {
-            if coords[axis].is_none() {
-                return Err(PyValueError::new_err(format!(
-                    "axis {} ({}) needs a coordinate",
-                    axis + 1,
-                    self.axis_vars[axis]
-                        .clone()
-                        .unwrap_or_else(|| "unnamed".to_string())
-                )));
-            }
-        }
-        for axis in axes..3 {
-            if coords[axis].is_some() {
-                return Err(PyValueError::new_err(format!(
-                    "axis {} was given but the table only has {axes} axes",
-                    axis + 1
-                )));
-            }
-        }
+        self.validate_coordinates(&coords, axes)?;
         let index_1 = match find_axis_position(&self.index_1, coords[0].unwrap()) {
             Some(position) => position,
             None => return Ok(None),
@@ -1680,6 +1693,62 @@ impl TimingTable {
             self.index_3.len(),
         );
         Ok(self.values.get(flat).copied())
+    }
+
+    /// Interpolate or extrapolate at coordinates in the table's own units.
+    #[pyo3(signature = (index_1=None, index_2=None, index_3=None, *, extrapolate="linear", **roles))]
+    fn interpolate(
+        &self,
+        index_1: Option<f64>,
+        index_2: Option<f64>,
+        index_3: Option<f64>,
+        extrapolate: &str,
+        roles: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<f64> {
+        self.interpolate_ex(index_1, index_2, index_3, extrapolate, roles)
+            .map(|(value, _)| value)
+    }
+
+    /// Return the interpolated value and whether any coordinate was outside.
+    #[pyo3(signature = (index_1=None, index_2=None, index_3=None, *, extrapolate="linear", **roles))]
+    fn interpolate_ex(
+        &self,
+        index_1: Option<f64>,
+        index_2: Option<f64>,
+        index_3: Option<f64>,
+        extrapolate: &str,
+        roles: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<(f64, bool)> {
+        let coords = self.resolve_coordinates([index_1, index_2, index_3], roles)?;
+        let axes = self.axis_count();
+        self.validate_coordinates(&coords, axes)?;
+        let grid = InterpolationGrid::new(self.axes(), &self.values, extrapolate)
+            .map_err(PyValueError::new_err)?;
+        let point = coords.map(Option::unwrap_or_default);
+        grid.interpolate(&point[..axes])
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Interpolate a batch of coordinate rows in index order.
+    #[pyo3(signature = (points, *, extrapolate="linear"))]
+    fn interpolate_many(
+        &self,
+        py: Python<'_>,
+        points: Vec<Vec<f64>>,
+        extrapolate: &str,
+    ) -> PyResult<(Vec<f64>, Vec<bool>)> {
+        py.detach(|| {
+            let grid = InterpolationGrid::new(self.axes(), &self.values, extrapolate)?;
+            points
+                .iter()
+                .enumerate()
+                .map(|(index, point)| {
+                    grid.interpolate(point)
+                        .map_err(|error| format!("point {index}: {error}"))
+                })
+                .collect::<Result<_, _>>()
+        })
+        .map_err(PyValueError::new_err)
     }
 
     /// The value at a grid position: `row` indexes `index_1`, `col` indexes

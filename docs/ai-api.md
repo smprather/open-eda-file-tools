@@ -237,6 +237,10 @@ table.template -> str | None
 table.axis_roles() -> list[str | None]
 table.axis_role(axis: int) -> str | None   # 1-based: 1, 2, or 3
 table.lookup(index_1=None, index_2=None, index_3=None, **roles) -> float | None
+# extrapolate: "linear" | "clamp" | "error"
+table.interpolate(index_1=None, index_2=None, index_3=None, *, extrapolate="linear", **roles) -> float
+table.interpolate_ex(index_1=None, index_2=None, index_3=None, *, extrapolate="linear", **roles) -> tuple[float, bool]
+table.interpolate_many(points: Sequence[Sequence[float]], *, extrapolate="linear") -> tuple[list[float], list[bool]]
 table.value_at(row: int, col: int, depth: int | None = None) -> float
 table.vectors() -> list[lt.TimingTable]
 table.to_polars() -> polars.DataFrame
@@ -271,7 +275,12 @@ diff.to_polars() -> polars.DataFrame
    template in full, filtered, and indexed reads.
 2. **Flat table values are row-major**: `index_1` varies slowest, `index_3`
    fastest. Use `table.lookup()` (by coordinate value) or `table.value_at()`
-   (by 0-based grid index).
+   (by 0-based grid index). `interpolate()` blends 1D–3D grids in table units.
+   `interpolate_ex()` flags any coordinate beyond its axis range, including
+   clamped coordinates. `interpolate_many()` takes rows in index order and
+   returns values and outside flags in input order. The grid must have
+   strictly increasing finite axes and complete values. A singleton axis
+   still requires a coordinate. A scalar uses an empty coordinate row.
 3. **`when` filter is Boolean implication**: `when="A"` matches `"A & B"` and
    `"A & !B"`, but not `"A | B"` or arcs without a `when` attribute.
    Operator precedence is inversion, XOR, AND, then OR.
