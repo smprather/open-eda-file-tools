@@ -77,6 +77,40 @@ a coordinate; a missing one raises `ValueError`. `value_at()` is the
 by-grid-index accessor: it raises `IndexError` when the position is outside
 the table, a negative position included.
 
+### Interpolating Between Grid Points
+
+`TimingTable.interpolate()` accepts the same index coordinates and axis role
+names as `lookup()`. It blends linearly along each axis, giving bilinear and
+trilinear interpolation for two- and three-axis tables. Returned values keep
+the table's units. This works for delay, transition, and internal-power tables.
+The `transition` shorthand also matches the `input_transition_time` axis common
+in internal-power templates.
+
+```python
+delay = table.interpolate(load=0.25, transition=0.07)
+value, outside = table.interpolate_ex(load=9.0, transition=0.07, extrapolate="clamp")
+values, outside_mask = table.interpolate_many(
+    [(0.07, 0.25), (0.07, 9.0)],  # index_1, index_2 for each point
+    extrapolate="linear",
+)
+```
+
+`extrapolate="linear"` (the default) extends the outermost segment on each
+out-of-range axis. `"clamp"` holds the edge on that axis, and `"error"` raises
+`ValueError`. The outside flag is true when any coordinate is beyond its axis
+range, including when it was clamped.
+
+A single-index axis contributes a constant. Its coordinate is still required
+and counts as outside when it differs from the sole index. A scalar table
+takes no coordinates and always returns its value. `interpolate_many()`
+takes a sequence of coordinate rows in index order and returns two lists in
+input order. Use an empty coordinate row for each scalar evaluation.
+
+Missing, extra, duplicate, or non-finite coordinates raise `ValueError`.
+The table must also have strictly increasing finite axes and exactly one
+value per grid point. A valid query at a grid point returns that sample
+exactly. `lookup()` gives exact index values priority over its tolerance.
+
 ### Axis Roles
 
 Which axis is the load and which is the transition is a property of the
@@ -515,6 +549,7 @@ table.axis_roles()
 table.axis_role(n)
 table.index_1_variable
 table.lookup(index_1=..., index_2=..., load=..., transition=...)
+table.interpolate(load=..., transition=..., extrapolate="linear")
 table.value_at(row, col, depth=None)
 table.to_polars()
 ```

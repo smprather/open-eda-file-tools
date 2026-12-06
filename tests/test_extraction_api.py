@@ -233,6 +233,10 @@ library (pwr_lib) {
   voltage_unit : "1V";
   current_unit : "1mA";
   time_unit : "1ps";
+  power_lut_template (pt) {
+    variable_1 : input_transition_time;
+    variable_2 : total_output_net_capacitance;
+  }
   cell (buf) {
     pin (Y) {
       direction : output;
@@ -285,6 +289,9 @@ def test_internal_power_energy_unit_and_propagating_extraction(tmp_path):
     assert group.related_pg_pin == "VDD"
     assert group.tables() == ["rise_power", "fall_power"]
     assert group.table("rise_power").values == [0.1, 0.2, 0.3, 0.4]
+    rise_power = group.table("rise_power")
+    assert rise_power.lookup(load=10, transition=1) == 0.1
+    assert rise_power.interpolate(load=15, transition=1.5) == pytest.approx(0.25)
 
     rise = doc.to_polars(kind="power", pin="Y", table="rise_power")
     assert rise.height == 4

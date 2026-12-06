@@ -8,9 +8,10 @@ are declared explicitly below.
 
 from collections.abc import Iterator, Sequence
 from os import PathLike
-from typing import Any, final
+from typing import Any, Literal, final
 
 _StrPath = str | PathLike[str]
+_Extrapolation = Literal["linear", "clamp", "error"]
 
 def _sequential_flags(path: str) -> list[tuple[str, bool]]: ...
 def _has_gzip_magic(prefix: bytes) -> bool: ...
@@ -31,6 +32,30 @@ class Document:
 
 @final
 class TimingTable:
+    def interpolate(
+        self,
+        index_1: float | None = None,
+        index_2: float | None = None,
+        index_3: float | None = None,
+        *,
+        extrapolate: _Extrapolation = "linear",
+        **roles: float,
+    ) -> float: ...
+    def interpolate_ex(
+        self,
+        index_1: float | None = None,
+        index_2: float | None = None,
+        index_3: float | None = None,
+        *,
+        extrapolate: _Extrapolation = "linear",
+        **roles: float,
+    ) -> tuple[float, bool]: ...
+    def interpolate_many(
+        self,
+        points: Sequence[Sequence[float]],
+        *,
+        extrapolate: _Extrapolation = "linear",
+    ) -> tuple[list[float], list[bool]]: ...
     def _rows_ipc(self) -> tuple[bytes, int] | None: ...
     def __getattr__(self, name: str) -> Any: ...
 

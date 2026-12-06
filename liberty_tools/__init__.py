@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import _native
 from .comparison import (
@@ -18,6 +18,8 @@ from .comparison import (
     compare,
 )
 
+
+_Extrapolation = Literal["linear", "clamp", "error"]
 
 def _frame_from_ipc(payload: tuple[bytes, int] | None):
     import polars as pl
@@ -1242,7 +1244,7 @@ class TimingTable:
 
         Every axis of the table needs a coordinate; a missing one is an error
         (``ValueError``). Coordinates are matched against the axis values with
-        a small relative tolerance.
+        a small relative tolerance after checking for an exact match.
         """
         return self._native.lookup(
             index_1=index_1,
@@ -1250,6 +1252,52 @@ class TimingTable:
             index_3=index_3,
             **roles,
         )
+
+    def interpolate(
+        self,
+        index_1: float | None = None,
+        index_2: float | None = None,
+        index_3: float | None = None,
+        *,
+        extrapolate: _Extrapolation = "linear",
+        **roles: float,
+    ) -> float:
+        """Interpolate in the table's units using axis values or role names.
+
+        Interpolation is linear along each axis. Beyond the grid, ``"linear"``
+        extends the edge segment, ``"clamp"`` holds the edge, and ``"error"``
+        raises ``ValueError``. An axis with one index contributes a constant.
+        """
+        return self._native.interpolate(
+            index_1, index_2, index_3, extrapolate=extrapolate, **roles
+        )
+
+    def interpolate_ex(
+        self,
+        index_1: float | None = None,
+        index_2: float | None = None,
+        index_3: float | None = None,
+        *,
+        extrapolate: _Extrapolation = "linear",
+        **roles: float,
+    ) -> tuple[float, bool]:
+        """Like :meth:`interpolate`, with a flag for coordinates outside the grid."""
+        return self._native.interpolate_ex(
+            index_1, index_2, index_3, extrapolate=extrapolate, **roles
+        )
+
+    def interpolate_many(
+        self,
+        points: Sequence[Sequence[float]],
+        *,
+        extrapolate: _Extrapolation = "linear",
+    ) -> tuple[list[float], list[bool]]:
+        """Interpolate coordinate rows in index order and return values and outside flags.
+
+        Each row has one coordinate per table axis, or is empty for a scalar
+        table. Under ``"error"``, any out-of-range row raises ``ValueError``.
+        """
+        return self._native.interpolate_many(points, extrapolate=extrapolate)
 
     def value_at(self, row: int, col: int, depth: int | None = None) -> float:
         """The value at a grid position.
