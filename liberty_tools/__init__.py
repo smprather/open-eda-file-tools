@@ -802,7 +802,8 @@ class TimingArc:
 
     Exposes the arc's scalar attributes plus its timing tables
     (``cell_rise``, ``cell_fall``, constraints, …). CCS noise stages are
-    available through :meth:`ccsn_stages`.
+    available through :meth:`ccsn_stages`, and LVF ``ocv_sigma_*`` spread
+    tables through :meth:`sigma_tables`.
     """
 
     def __init__(self, native: _native.TimingArc):
@@ -841,6 +842,26 @@ class TimingArc:
 
     def table(self, name: str) -> TimingTable:
         return TimingTable(self._native.table(name))
+
+    def sigma_tables(self) -> list[TimingTable]:
+        """LVF ``ocv_sigma_*`` tables of this arc, in file order.
+
+        Each table carries :attr:`TimingTable.sigma_type` (``"early"``,
+        ``"late"`` or ``"early_and_late"``). Sigma tables are kept out of
+        :meth:`tables` so nominal lookups and exports are unchanged.
+        """
+        return [TimingTable(table) for table in self._native.sigma_tables()]
+
+    def sigma_table(
+        self, name: str, sigma_type: str | None = None
+    ) -> TimingTable:
+        """One LVF sigma table by name, optionally narrowed by ``sigma_type``.
+
+        Early and late groups share a name, so an ambiguous lookup raises
+        ``ValueError`` instead of returning an arbitrary group. Unknown names
+        raise ``KeyError``.
+        """
+        return TimingTable(self._native.sigma_table(name, sigma_type))
 
     def ccsn_stages(self) -> list[CcsnStage]:
         return [CcsnStage(stage) for stage in self._native.ccsn_stages()]
@@ -1164,6 +1185,15 @@ class TimingTable:
     def name(self) -> str:
         """Table name, e.g. ``"cell_rise"`` or ``"rise_constraint"``."""
         return self._native.name
+
+    @property
+    def sigma_type(self) -> str | None:
+        """LVF sigma type: ``"early"``, ``"late"`` or ``"early_and_late"``.
+
+        ``None`` for a nominal table. Sigma tables default to
+        ``"early_and_late"`` when the Liberty group omits ``sigma_type``.
+        """
+        return self._native.sigma_type
 
     @property
     def index_1(self) -> list[float]:

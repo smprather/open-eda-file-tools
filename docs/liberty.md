@@ -182,6 +182,29 @@ The timing dataframe uses long-form rows with columns such as:
 - `depth`
 - `value`
 
+## LVF Sigma Tables
+
+Liberty Variation Format (LVF) libraries put per-arc 1-sigma spread tables
+inside `timing()` as `ocv_sigma_*` groups. They are exposed separately from
+the nominal tables:
+
+```python
+arc.tables()        # nominal only: ["cell_rise", ...]
+arc.sigma_tables()  # every ocv_sigma_* group, in file order
+early = arc.sigma_table("ocv_sigma_cell_rise", sigma_type="early")
+
+for table in arc.sigma_tables():
+    print(table.name, table.sigma_type, table.values)
+```
+
+`table.sigma_type` is `"early"`, `"late"` or `"early_and_late"`; the last is
+the default when the group omits `sigma_type`. Early and late groups share a
+name, so `sigma_table(name)` without `sigma_type` raises `ValueError` rather
+than returning an arbitrary one; an unknown name raises `KeyError`. Sigma
+tables use the same axes, template resolution, flat row-major `values`,
+`lookup()`, and interpolation as nominal tables. They are not included in
+`tables()`, `timing_tables()`, or `to_polars()`.
+
 ## Scalar Attributes And Units
 
 The document, the cell and the pin expose their simple and complex
@@ -535,11 +558,14 @@ pin.min_pulse_width()               # both forms of the minimum pulse width
 arc.related_pin
 arc.timing_type
 arc.when
-arc.tables()
+arc.tables()                        # nominal tables only
 arc.table(name)
+arc.sigma_tables()                  # LVF ocv_sigma_* tables
+arc.sigma_table(name, sigma_type=None)
 arc.ccsn_stages()                   # CCS-noise stage data (CCSN libs)
 
 table.name
+table.sigma_type                    # None for nominal tables
 table.index_1
 table.index_2
 table.index_3

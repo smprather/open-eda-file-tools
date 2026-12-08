@@ -19,6 +19,7 @@ the input format or backend still use the filename to select the parser.
 | Parse Liberty structure only (pins, `ff`/`latch`, arcs — no float tables) | `liberty_tools.parse_file(path, skip_tables=True)` | `skip_tables=True` skips table bodies | `LibertyDocument` (table lists empty) |
 | Lazy random-access cell lookup on huge `.lib` | `liberty_tools.LibraryIndex.open(path)` | `.cell(name)` parses one cell on demand | `LibraryIndex` |
 | Extract timing or switching-energy tables to Polars | `doc.to_polars(kind="timing" \| "power", **filters)` | `when="..."` uses Boolean implication | `polars.DataFrame` |
+| Read LVF per-arc sigma tables | `arc.sigma_tables()` / `arc.sigma_table(name, sigma_type=...)` | Separate from nominal tables; defaults to `early_and_late` | `list[lt.TimingTable]` / `lt.TimingTable` |
 | Compare two Liberty libraries | `liberty_tools.compare(a, b, ...)` | Aligns grids by axis role, never guesses | `Comparison` |
 | Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
@@ -114,8 +115,9 @@ import liberty_tools as lt
 
 # Parse a .lib or .lib.gz file.
 # - cells=[...]: skip unselected cell bodies at parse time.
-# - skip_tables=True: byte-skip floating-point table bodies, including CCS power, when
-#   only pins, directions, attributes, ff/latch, or timing-arc scalars are needed.
+# - skip_tables=True: byte-skip floating-point table bodies, including CCS power and
+#   LVF sigma tables, when only pins, directions, attributes, ff/latch, or
+#   timing-arc scalars are needed.
 lt.parse_file(
     path: str | Path,
     cells: Sequence[str] | None = None,
@@ -222,13 +224,16 @@ arc.timing_type -> str | None
 arc.when -> str | None
 arc.sdf_cond -> str | None
 arc.timing_sense -> str | None
-arc.tables() -> list[str]
+arc.tables() -> list[str]                     # nominal tables only
 arc.table(name: str) -> lt.TimingTable
+arc.sigma_tables() -> list[lt.TimingTable]    # LVF ocv_sigma_* groups
+arc.sigma_table(name: str, sigma_type: str | None = None) -> lt.TimingTable
 arc.when_expr() -> lt.BooleanExpression | None
 arc.sdf_cond_expr() -> lt.BooleanExpression | None
 arc.ccsn_stages() -> list[lt.CcsnStage]
 
 table.name -> str
+table.sigma_type -> str | None                # None for nominal tables
 table.index_1 -> list[float]
 table.index_2 -> list[float]
 table.index_3 -> list[float]

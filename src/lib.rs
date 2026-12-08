@@ -1407,6 +1407,68 @@ impl TimingArc {
             .ok_or_else(|| PyKeyError::new_err(format!("unknown timing table {name:?}")))
     }
 
+    /// LVF `ocv_sigma_*` tables, in file order.
+    fn sigma_tables(&self) -> Vec<TimingTable> {
+        self.data
+            .children(|data| &data.sigma_tables)
+            .map(TimingTable::from)
+            .collect()
+    }
+
+    /// One LVF sigma table by name, optionally narrowed by `sigma_type`.
+    /// Multiple groups with the same name are normal (early and late), so an
+    /// ambiguous lookup raises instead of returning an arbitrary one.
+    #[pyo3(signature = (name, sigma_type=None))]
+    fn sigma_table(&self, name: &str, sigma_type: Option<&str>) -> PyResult<TimingTable> {
+        let indices: Vec<usize> = self
+            .sigma_tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| {
+                table.name == name
+                    && sigma_type.is_none_or(|wanted| {
+                        table
+                            .sigma_type
+                            .as_deref()
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        match indices.as_slice() {
+            [] => {
+                let available = self
+                    .sigma_tables
+                    .iter()
+                    .map(|table| {
+                        format!(
+                            "{}:{}",
+                            table.name,
+                            table.sigma_type.as_deref().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(PyKeyError::new_err(format!(
+                    "unknown sigma table {name:?} (available: {available})"
+                )))
+            }
+            [index] => Ok(TimingTable::from(
+                self.data.child(|data| &data.sigma_tables, *index),
+            )),
+            _ => {
+                let types = indices
+                    .iter()
+                    .filter_map(|&index| self.sigma_tables[index].sigma_type.as_deref())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(PyValueError::new_err(format!(
+                    "timing table {name:?} has multiple sigma types ({types}); pass sigma_type="
+                )))
+            }
+        }
+    }
+
     fn ccsn_stages(&self) -> Vec<CcsnStage> {
         self.data
             .children(|data| &data.ccsn_stages)
@@ -1561,6 +1623,12 @@ impl TimingTable {
     #[getter]
     fn name(&self) -> String {
         self.data.name.clone()
+    }
+
+    /// LVF `sigma_type` for an `ocv_sigma_*` table; `None` for a nominal table.
+    #[getter]
+    fn sigma_type(&self) -> Option<String> {
+        self.data.sigma_type.clone()
     }
 
     #[getter]

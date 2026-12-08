@@ -271,6 +271,9 @@ pub struct TimingArcData {
     pub sdf_cond: Option<String>,
     pub timing_sense: Option<String>,
     pub tables: Vec<TimingTableData>,
+    /// LVF `ocv_sigma_*` tables, in file order. Kept separate from `tables`
+    /// so nominal lookups and exports do not see them.
+    pub sigma_tables: Vec<TimingTableData>,
     pub ccsn_stages: Vec<CcsnStageData>,
 }
 
@@ -293,6 +296,10 @@ pub struct CcsnStageData {
 #[derive(Debug, Clone)]
 pub struct TimingTableData {
     pub name: String,
+    /// LVF `sigma_type` (`early`, `late`, `early_and_late`); `None` for a
+    /// nominal table. Sigma tables default to `early_and_late` when the
+    /// attribute is absent.
+    pub sigma_type: Option<String>,
     pub index_1: Vec<f64>,
     pub index_2: Vec<f64>,
     pub index_3: Vec<f64>,
@@ -2592,6 +2599,7 @@ impl<'a> Parser<'a> {
         let mut sdf_cond = None;
         let mut timing_sense = None;
         let mut tables = Vec::new();
+        let mut sigma_tables = Vec::new();
         let mut ccsn_stages = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
@@ -2604,6 +2612,17 @@ impl<'a> Parser<'a> {
                             &mut ccsn_stages,
                             self.parse_ccsn_stage_body(item_name)?,
                         );
+                    } else if is_sigma_table_group(&item_name) {
+                        if self.skip_tables {
+                            self.skip_group_body_fast()?;
+                        } else {
+                            let template = args.first().cloned();
+                            let mut table = self.parse_timing_table_body(item_name, template)?;
+                            if table.sigma_type.is_none() {
+                                table.sigma_type = Some("early_and_late".to_string());
+                            }
+                            sigma_tables.push(table);
+                        }
                     } else if is_timing_table_group(&item_name) {
                         if self.skip_tables {
                             self.skip_group_body_fast()?;
@@ -2639,6 +2658,7 @@ impl<'a> Parser<'a> {
             sdf_cond,
             timing_sense,
             tables,
+            sigma_tables,
             ccsn_stages,
         })
     }
@@ -2737,6 +2757,7 @@ impl<'a> Parser<'a> {
         template: Option<String>,
     ) -> Result<TimingTableData, ParseError> {
         let mut axes = [None, None, None];
+        let mut sigma_type = None;
         let mut values = Vec::new();
         let mut reference_time = None;
         let mut vectors = Vec::new();
@@ -2768,6 +2789,8 @@ impl<'a> Parser<'a> {
                 let value = self.read_simple_attribute_value()?;
                 if item_name == "reference_time" {
                     reference_time = parse_number(&value);
+                } else if item_name == "sigma_type" {
+                    sigma_type = Some(value);
                 } else if item_name == "driver_waveform_name" {
                     // normalized_driver_waveform groups name themselves here, not
                     // in the group header (which holds the template name).
@@ -2781,6 +2804,7 @@ impl<'a> Parser<'a> {
         let [index_1, index_2, index_3] = axes.map(Option::unwrap_or_default);
         Ok(TimingTableData {
             name,
+            sigma_type,
             index_1,
             index_2,
             index_3,
@@ -2977,6 +3001,12 @@ pub(crate) fn indexed_value(base: &str, index: Option<&str>) -> String {
         Some(index) => format!("{base}[{index}]"),
         None => base.to_string(),
     }
+}
+
+/// LVF sigma tables are named `ocv_sigma_*` (cell delay, transition,
+/// constraint, and future variants). They share the timing-table body.
+pub(crate) fn is_sigma_table_group(name: &str) -> bool {
+    name.starts_with("ocv_sigma_")
 }
 
 pub(crate) fn is_timing_table_group(name: &str) -> bool {
@@ -3850,6 +3880,7 @@ fn resolve_table_templates(
     ) {
         for arc in arcs {
             resolve_table_templates_in(&mut arc.tables, templates, template_axes);
+            resolve_table_templates_in(&mut arc.sigma_tables, templates, template_axes);
             for stage in &mut arc.ccsn_stages {
                 if let Some(table) = stage.dc_current.as_mut() {
                     resolve_table_templates_in(

@@ -66,9 +66,10 @@ doc.to_polars(cell="and2_x1", table="cell_rise")   # long-form frame via Arrow I
 ```
 
 Beyond timing tables, the library reads switching energy (`internal_power`),
-CCS current waveforms and CCS-noise stages, filters arcs by Boolean `when`
-condition, writes edited attributes back without disturbing the rest of the
-file, and compares two libraries arc by arc. For large files:
+CCS current waveforms and CCS-noise stages, LVF per-arc sigma tables
+(`arc.sigma_tables()`), filters arcs by Boolean `when` condition, writes edited
+attributes back without disturbing the rest of the file, and compares two
+libraries arc by arc. For large files:
 
 ```python
 lt.parse_file(path, cells=["and2_x1"])    # skip every other cell while parsing
