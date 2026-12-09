@@ -4,5 +4,10 @@
 [source.crates-io]
 replace-with = "vendored-sources"
 
+[source."git+https://github.com/smprather/spice-netlist-ls.git?rev=0333a65984d4b64179c8c8c3ef7988d43aa578f1"]
+git = "https://github.com/smprather/spice-netlist-ls.git"
+rev = "0333a65984d4b64179c8c8c3ef7988d43aa578f1"
+replace-with = "vendored-sources"
+
 [source.vendored-sources]
 directory = "vendor/cargo"

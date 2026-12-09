@@ -1,0 +1,15 @@
+pub mod detect;
+pub mod dialect;
+pub mod ir;
+pub mod parser;
+pub mod segments;
+
+pub use detect::{DialectScores, detect_dialect, score_dialect};
+pub use dialect::{Dialect, DialectKind, get_dialect};
+pub use ir::{Directive, File, Instance, Param, Stmt, Subckt};
+pub use parser::{parse_str, parse_str_spanned};
+
+/// Case-insensitive ASCII prefix check without allocating an uppercased copy.
+pub(crate) fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}

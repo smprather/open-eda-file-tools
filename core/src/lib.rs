@@ -20,6 +20,7 @@ pub mod pex;
 #[doc(hidden)]
 pub mod publication;
 pub mod sdc;
+pub mod spice;
 pub mod threads;
 
 pub use orient::Orient;

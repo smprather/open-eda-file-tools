@@ -18,3 +18,6 @@ hashbrown = { version = "0.17", default-features = false }
 memchr = "2.8"
 rayon = "1.11"
 quine-mc_cluskey = "0.2.4"
+# Std-only SPICE syntax layer shared with spice-netlist-ls (same author, MIT).
+# Pinned by revision; vendored under vendor/cargo (see .cargo/config.toml).
+spice-netlist-syntax = { git = "https://github.com/smprather/spice-netlist-ls.git", rev = "0333a65984d4b64179c8c8c3ef7988d43aa578f1", package = "spice-netlist-syntax" }

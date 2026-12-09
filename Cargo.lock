@@ -655,6 +655,7 @@ dependencies = [
  "memchr",
  "quine-mc_cluskey",
  "rayon",
+ "spice-netlist-syntax",
 ]
 
 [[package]]
@@ -906,6 +907,11 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "spice-netlist-syntax"
+version = "0.1.0"
+source = "git+https://github.com/smprather/spice-netlist-ls.git?rev=0333a65984d4b64179c8c8c3ef7988d43aa578f1#0333a65984d4b64179c8c8c3ef7988d43aa578f1"
 
 [[package]]
 name = "syn"

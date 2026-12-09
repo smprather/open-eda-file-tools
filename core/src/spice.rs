@@ -1,0 +1,412 @@
+//! Structural SPICE netlist reader: title, dialect, subcircuits, instances
+//! and directives of one plain or gzipped SPICE-family file.
+//!
+//! This module contains no SPICE grammar. Tokenizing, continuations,
+//! comments and dialect detection come from the `spice-netlist-syntax`
+//! crate shared with `spice-netlist-ls`; this module only maps its
+//! statement tree onto the owned model below. Hierarchy resolution,
+//! `.include` following, expression evaluation and connectivity are
+//! deliberately out of scope: values stay exactly as written.
+
+use spice_netlist_syntax::detect::detect_dialect;
+use spice_netlist_syntax::dialect::{DialectKind, dialect_from_str, get_dialect};
+use spice_netlist_syntax::ir::{Directive, Instance, Param, Stmt, Subckt};
+use spice_netlist_syntax::parser::parse_str_spanned;
+use std::io::Read;
+use std::path::Path;
+
+use crate::Error;
+
+/// SPICE dialect of a netlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// HSPICE syntax (the detected default for most decks).
+    Hspice,
+    /// ngspice syntax.
+    Ngspice,
+    /// Spectre SPICE syntax.
+    Spectre,
+    /// LTspice syntax.
+    Ltspice,
+}
+
+impl Dialect {
+    /// Stable lowercase name: `"hspice"`, `"ngspice"`, `"spectre"`, or
+    /// `"ltspice"`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hspice => "hspice",
+            Self::Ngspice => "ngspice",
+            Self::Spectre => "spectre",
+            Self::Ltspice => "ltspice",
+        }
+    }
+
+    /// Parse a dialect name, case-insensitively, including the shared
+    /// parser's aliases (`hsp`, `ng`, `lt`, `specter`). `"auto"` is not a
+    /// dialect; callers map it to `None` (detect).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        dialect_from_str(value).map(Self::from_kind)
+    }
+
+    fn from_kind(kind: DialectKind) -> Self {
+        match kind {
+            DialectKind::Hspice => Self::Hspice,
+            DialectKind::Ngspice => Self::Ngspice,
+            DialectKind::Spectre => Self::Spectre,
+            DialectKind::Ltspice => Self::Ltspice,
+        }
+    }
+
+    fn to_kind(self) -> DialectKind {
+        match self {
+            Self::Hspice => DialectKind::Hspice,
+            Self::Ngspice => DialectKind::Ngspice,
+            Self::Spectre => DialectKind::Spectre,
+            Self::Ltspice => DialectKind::Ltspice,
+        }
+    }
+}
+
+/// One parsed SPICE-family file: the structural placeholder model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpiceFile {
+    /// First-line title, when the first content statement is not code.
+    pub title: Option<String>,
+    /// Dialect the file was parsed with (detected unless overridden).
+    pub dialect: Dialect,
+    /// Every `.subckt` declaration, in file order (duplicates kept).
+    pub subckts: Vec<SubcktData>,
+    /// Top-level instances only; subckt bodies live on [`SubcktData`].
+    pub instances: Vec<InstanceData>,
+    /// Top-level directives only (`.model`, `.include`, `.end`, ...).
+    pub directives: Vec<DirectiveData>,
+}
+
+/// One `.subckt` declaration and its body statements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubcktData {
+    /// Subcircuit name, as written.
+    pub name: String,
+    /// Port names, as written.
+    pub ports: Vec<String>,
+    /// Default parameters from the `.subckt` header (`name=value`).
+    pub params: Vec<ParamData>,
+    /// Instances directly in the body.
+    pub instances: Vec<InstanceData>,
+    /// Directives directly in the body (for example a nested `.model`).
+    pub directives: Vec<DirectiveData>,
+    /// Name carried by a mismatching `.ends <name>` line, when present.
+    pub ends_name: Option<String>,
+    /// 1-based line of the `.subckt` header.
+    pub line: usize,
+}
+
+/// One element/subcircuit instance card (`R1 ...`, `M1 ...`, `X1 ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceData {
+    /// Instance name, as written.
+    pub name: String,
+    /// Uppercased first letter of the name (`'?'` when not alphabetic).
+    pub kind: char,
+    /// Every token after the name and before the first `name=value`
+    /// parameter, in order (all nodes plus the model/value token).
+    pub positional: Vec<String>,
+    /// Node tokens by the shared parser's per-element heuristic. Prefer
+    /// [`Self::positional`] for the full card (five-terminal devices).
+    pub nodes: Vec<String>,
+    /// Model or value token, when the heuristic assigns one.
+    pub model_or_value: Option<String>,
+    /// `name=value` parameters, as written.
+    pub params: Vec<ParamData>,
+    /// 1-based line of the card's first physical line.
+    pub line: usize,
+}
+
+/// One dot-card directive (`.model`, `.param`, `.include`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectiveData {
+    /// Directive name without the dot, lowercased by the shared parser.
+    pub name: String,
+    /// Positional arguments, as written.
+    pub args: Vec<String>,
+    /// `name=value` parameters, as written.
+    pub params: Vec<ParamData>,
+    /// 1-based line of the directive's first physical line.
+    pub line: usize,
+}
+
+/// One `name=value` parameter; both sides stay exactly as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamData {
+    /// Parameter name (the shared IR's `key`).
+    pub name: String,
+    /// Raw value text (never evaluated).
+    pub value: String,
+}
+
+/// Parse one plain or gzipped SPICE-family file at `path`.
+///
+/// `dialect` overrides dialect detection when given. Text inputs go
+/// through [`crate::input::open`], so gzip is detected from the file
+/// contents, not the extension.
+pub fn parse(path: &Path, dialect: Option<Dialect>) -> Result<SpiceFile, Error> {
+    let mut reader = crate::input::open(path)?;
+    let mut text = String::new();
+    reader.read_to_string(&mut text)?;
+    parse_text(&text, dialect)
+}
+
+/// Parse SPICE-family text into the structural model.
+///
+/// The first content statement is treated as the title (as a simulator
+/// treats line 1) unless its first physical line starts with `.`, `*`,
+/// `//`, `+`, or `simulator lang=`. `.control`/`.endc` and
+/// `.protect`/`.unprotect` interiors are skipped (the boundary cards are
+/// kept as directives), and a top-level `.end` stops the file.
+pub fn parse_text(text: &str, dialect: Option<Dialect>) -> Result<SpiceFile, Error> {
+    let kind = dialect.map_or_else(|| detect_dialect(text), Dialect::to_kind);
+    let (file, spans) = parse_str_spanned(text, get_dialect(kind));
+    let mut converter = Converter {
+        cursor: SpanCursor {
+            spans: &spans,
+            pos: 0,
+        },
+        lines: text.lines().collect(),
+        title_decided: false,
+        title: None,
+    };
+    let body = converter.convert_body(&file.stmts, true)?;
+    Ok(SpiceFile {
+        title: converter.title,
+        dialect: Dialect::from_kind(kind),
+        subckts: body.subckts,
+        instances: body.instances,
+        directives: body.directives,
+    })
+}
+
+#[derive(Default)]
+struct Converted {
+    subckts: Vec<SubcktData>,
+    instances: Vec<InstanceData>,
+    directives: Vec<DirectiveData>,
+}
+
+/// Consumes 0-based physical line spans in the shared parser's emission
+/// order: a subckt consumes its header span, its body spans, then its
+/// `.ends` span (the `(usize::MAX, usize::MAX)` sentinel when EOF closed
+/// it). Blank and comment lines occupy spans too.
+struct SpanCursor<'a> {
+    spans: &'a [(usize, usize)],
+    pos: usize,
+}
+
+impl<'a> SpanCursor<'a> {
+    fn peek(&self) -> Option<(usize, usize)> {
+        self.spans.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<(usize, usize)> {
+        let span = self.peek();
+        if span.is_some() {
+            self.pos += 1;
+        }
+        span
+    }
+}
+
+/// 1-based line for a span start; the EOF sentinel has no line.
+fn span_line(span: Option<(usize, usize)>) -> usize {
+    match span {
+        Some((start, _)) if start != usize::MAX => start + 1,
+        _ => 0,
+    }
+}
+
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Consume the spans of a statement inside a skipped `.control` or
+/// `.protect` block, recursing into subckt bodies so the cursor stays
+/// aligned with the emission order.
+fn skip_stmt(stmt: &Stmt<'_>, cursor: &mut SpanCursor<'_>) {
+    match stmt {
+        Stmt::Subckt(sub) => {
+            cursor.next();
+            for inner in &sub.body {
+                skip_stmt(inner, cursor);
+            }
+            cursor.next();
+        }
+        _ => {
+            cursor.next();
+        }
+    }
+}
+
+struct Converter<'a> {
+    cursor: SpanCursor<'a>,
+    lines: Vec<&'a str>,
+    title_decided: bool,
+    title: Option<String>,
+}
+
+impl Converter<'_> {
+    /// Decide the title from the first content statement. Returns `true`
+    /// when that statement was consumed as the title (its span is eaten
+    /// and no record is produced for it). Only meaningful at top level;
+    /// blank and comment statements never reach here.
+    fn try_take_title(&mut self) -> bool {
+        if self.title_decided {
+            return false;
+        }
+        self.title_decided = true;
+        let Some((start, end)) = self.cursor.peek() else {
+            return false;
+        };
+        if start == usize::MAX {
+            return false;
+        }
+        let Some(first) = self.lines.get(start).copied() else {
+            return false;
+        };
+        let trimmed = first.trim_start();
+        let is_code = trimmed.starts_with('.')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('+')
+            || starts_with_ci(trimmed, "simulator lang=");
+        if is_code {
+            return false;
+        }
+        self.cursor.next();
+        let last = end.min(self.lines.len().saturating_sub(1));
+        let mut parts: Vec<String> = Vec::new();
+        if start <= last {
+            for line in &self.lines[start..=last] {
+                let text = line.trim();
+                let text = text.strip_prefix('+').map_or(text, str::trim);
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
+            }
+        }
+        let title = parts.join(" ");
+        self.title = if title.is_empty() { None } else { Some(title) };
+        true
+    }
+
+    fn convert_body(&mut self, stmts: &[Stmt<'_>], top_level: bool) -> Result<Converted, Error> {
+        let mut out = Converted::default();
+        let mut skip_until: Option<&'static str> = None;
+        for stmt in stmts {
+            if let Some(end_name) = skip_until {
+                let closes =
+                    matches!(stmt, Stmt::Directive(d) if d.name.eq_ignore_ascii_case(end_name));
+                if closes {
+                    skip_until = None;
+                } else {
+                    skip_stmt(stmt, &mut self.cursor);
+                    continue;
+                }
+            }
+            match stmt {
+                Stmt::Blank | Stmt::Comment(_) | Stmt::Verbatim(_) => {
+                    self.cursor.next();
+                }
+                Stmt::Instance(inst) => {
+                    if top_level && self.try_take_title() {
+                        continue;
+                    }
+                    let line = span_line(self.cursor.next());
+                    out.instances.push(convert_instance(inst, line));
+                }
+                Stmt::Directive(dir) => {
+                    if top_level && self.try_take_title() {
+                        continue;
+                    }
+                    let line = span_line(self.cursor.next());
+                    out.directives.push(convert_directive(dir, line));
+                    if dir.name.eq_ignore_ascii_case("control") {
+                        skip_until = Some("endc");
+                    } else if dir.name.eq_ignore_ascii_case("protect") {
+                        skip_until = Some("unprotect");
+                    } else if top_level && dir.name.eq_ignore_ascii_case("end") {
+                        break;
+                    }
+                }
+                Stmt::Subckt(sub) => {
+                    if top_level && self.try_take_title() {
+                        continue;
+                    }
+                    if !top_level {
+                        let line = span_line(self.cursor.peek());
+                        return Err(Error::Message(format!(
+                            "nested .subckt {} at line {line} is not supported by the structural SPICE reader",
+                            sub.name
+                        )));
+                    }
+                    out.subckts.push(self.convert_subckt(sub)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn convert_subckt(&mut self, sub: &Subckt<'_>) -> Result<SubcktData, Error> {
+        let line = span_line(self.cursor.next());
+        let body = self.convert_body(&sub.body, false)?;
+        self.cursor.next();
+        Ok(SubcktData {
+            name: sub.name.to_string(),
+            ports: sub.ports.iter().map(|port| port.to_string()).collect(),
+            params: sub.params.iter().map(convert_param).collect(),
+            instances: body.instances,
+            directives: body.directives,
+            ends_name: sub.ends_name.as_ref().map(|name| name.to_string()),
+            line,
+        })
+    }
+}
+
+fn convert_instance(inst: &Instance<'_>, line: usize) -> InstanceData {
+    InstanceData {
+        name: inst.name.to_string(),
+        kind: inst.name.chars().next().map_or('?', |c| {
+            if c.is_ascii_alphabetic() {
+                c.to_ascii_uppercase()
+            } else {
+                '?'
+            }
+        }),
+        positional: inst
+            .positional
+            .iter()
+            .map(|token| token.to_string())
+            .collect(),
+        nodes: inst.nodes.iter().map(|node| node.to_string()).collect(),
+        model_or_value: inst.model_or_value.as_ref().map(|m| m.to_string()),
+        params: inst.params.iter().map(convert_param).collect(),
+        line,
+    }
+}
+
+fn convert_directive(dir: &Directive<'_>, line: usize) -> DirectiveData {
+    DirectiveData {
+        name: dir.name.to_string(),
+        args: dir.args.iter().map(|arg| arg.to_string()).collect(),
+        params: dir.params.iter().map(convert_param).collect(),
+        line,
+    }
+}
+
+fn convert_param(param: &Param<'_>) -> ParamData {
+    ParamData {
+        name: param.key.to_string(),
+        value: param.value.to_string(),
+    }
+}
