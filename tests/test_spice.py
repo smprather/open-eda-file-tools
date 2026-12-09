@@ -1,6 +1,8 @@
 import gzip
 from pathlib import Path
 
+import pytest
+
 import spice_tools
 
 FIXTURE = """RC lowpass
@@ -142,3 +144,214 @@ def test_cli_instances_filters_subckt(tmp_path):
     assert result.exit_code == 0
     assert "M1" in result.output
     assert "X1" not in result.output
+
+
+def _write(tmp_path, name, text):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_uppercase_directives_are_lowercased(tmp_path):
+    path = _write(
+        tmp_path,
+        "upper.cdl",
+        ".SUBCKT inv a y\n.MODEL nch nmos level=1\n.PARAM x=1\n.ENDS\n.END\n",
+    )
+    netlist = spice_tools.parse(path)
+    assert [d.name for d in netlist.subckt("inv").directives()] == ["model", "param"]
+    assert [d.name for d in netlist.directives()] == ["end"]
+
+
+def test_spaced_equals_params_are_merged(tmp_path):
+    for card in [
+        "M1 d g s b nch w = 1u l=0.1u",
+        "M1 d g s b nch w= 1u l=0.1u",
+        "M1 d g s b nch w =1u l=0.1u",
+    ]:
+        path = _write(tmp_path, "spaced.sp", f".subckt inv d g s b\n{card}\n.ends\n")
+        device = spice_tools.parse(path).subckt("inv").instances()[0]
+        assert [(p.name, p.value) for p in device.params] == [
+            ("w", "1u"),
+            ("l", "0.1u"),
+        ], card
+
+
+def test_slash_comment_is_not_an_instance(tmp_path):
+    path = _write(tmp_path, "slash.sp", "demo\n// ripple note\nR1 a b 1k\n.end\n")
+    netlist = spice_tools.parse(path)
+    assert [inst.name for inst in netlist.instances()] == ["R1"]
+    assert netlist.instances()[0].line == 3
+
+
+def test_simulator_lang_is_not_an_instance(tmp_path):
+    for first in ["simulator lang=spectre", "simulator lang = spectre"]:
+        path = _write(tmp_path, "spectre.sp", f"{first}\nM1 (d g s b) nch\n")
+        netlist = spice_tools.parse(path)
+        assert netlist.title is None, first
+        assert [inst.name for inst in netlist.instances()] == ["M1"], first
+
+
+def test_control_with_unterminated_subckt_recovers(tmp_path):
+    path = _write(
+        tmp_path,
+        "blocks.sp",
+        ".control\n.subckt s a b\nR1 a b 1k\n.endc\nR2 a b 1k\n",
+    )
+    netlist = spice_tools.parse(path)
+    assert netlist.subckts() == []
+    assert [inst.name for inst in netlist.instances()] == ["R2"]
+    assert netlist.instances()[0].line == 5
+    assert [d.name for d in netlist.directives()] == ["control", "endc"]
+
+
+def test_unterminated_control_raises(tmp_path):
+    path = _write(tmp_path, "open.sp", ".control\nrun\n")
+    with pytest.raises(ValueError, match="unterminated"):
+        spice_tools.parse(path)
+
+
+def test_five_terminal_params_pin_heuristic(tmp_path):
+    # Documented heuristic: nodes truncate to four, the fifth token is
+    # reported as the model, and the real model name stays as a
+    # valueless first param. `positional` is the reliable field.
+    path = _write(
+        tmp_path, "mos.sp", ".subckt x d g s b t\nM1 d g s b t nch w=1u\n.ends\n"
+    )
+    device = spice_tools.parse(path).subckt("x").instances()[0]
+    assert device.positional == ["d", "g", "s", "b", "t", "nch"]
+    assert device.model_or_value == "t"
+    assert [(p.name, p.value) for p in device.params] == [("nch", ""), ("w", "1u")]
+
+
+def test_duplicate_subckt_last_wins(tmp_path):
+    path = _write(
+        tmp_path,
+        "dup.cdl",
+        ".subckt inv a y\n.ends\n.subckt inv a y vdd\n.ends\n",
+    )
+    netlist = spice_tools.parse(path)
+    assert [sub.name for sub in netlist.subckts()] == ["inv", "inv"]
+    assert netlist.subckt("INV").ports == ["a", "y", "vdd"]
+
+
+def test_eof_closed_subckt(tmp_path):
+    path = _write(tmp_path, "eof.sp", ".subckt inv a y\nM1 y a 0 0 nch\n")
+    netlist = spice_tools.parse(path)
+    assert [inst.name for inst in netlist.subckt("inv").instances()] == ["M1"]
+
+
+def test_blanks_and_comments_before_first_statement(tmp_path):
+    path = _write(tmp_path, "blank.cdl", "* deck\n\n.subckt inv a y\n.ends\n")
+    assert spice_tools.parse(path).title is None
+    path = _write(tmp_path, "blank2.sp", "* deck\n\ndemo title\nR1 a b 1k\n")
+    assert spice_tools.parse(path).title == "demo title"
+
+
+def test_unknown_dialect_raises(tmp_path):
+    with pytest.raises(ValueError, match="unknown SPICE dialect"):
+        spice_tools.parse(write_netlist(tmp_path), dialect="bogus")
+
+
+def test_non_utf8_raises_value_error(tmp_path):
+    path = tmp_path / "bad.sp"
+    path.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(ValueError):
+        spice_tools.parse(path)
+
+
+def test_missing_file_raises_oserror(tmp_path):
+    with pytest.raises(OSError):
+        spice_tools.parse(tmp_path / "missing.sp")
+
+
+def test_line_numbers_after_skipped_block(tmp_path):
+    path = _write(tmp_path, "lines.sp", ".control\nrun\n.endc\nR1 a b 1k\n")
+    netlist = spice_tools.parse(path)
+    assert netlist.instances()[0].line == 4
+
+
+def test_global_is_a_directive(tmp_path):
+    path = _write(
+        tmp_path, "global.sp", ".global vdd\n.subckt inv a y\n.ends\n"
+    )
+    netlist = spice_tools.parse(path)
+    assert netlist.directives()[0].name == "global"
+    assert netlist.directives()[0].args == ["vdd"]
+
+
+def test_every_content_line_accounted(tmp_path):
+    text = (
+        "* deck comment\n"
+        "\n"
+        "demo title\n"
+        ".subckt inv a y\n"
+        "M1 y a 0 0 nch w=1u\n"
+        ".model nch nmos level=1\n"
+        ".ends\n"
+        "X1 a y inv\n"
+        ".global vdd\n"
+        ".end\n"
+        "R9 x y 1k\n"
+    )
+    path = _write(tmp_path, "accounted.sp", text)
+    netlist = spice_tools.parse(path)
+    content_lines = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("*"):
+            content_lines += 1
+        if stripped.lower() == ".end":
+            break
+    instances = len(netlist.instances()) + sum(
+        len(sub.instances()) for sub in netlist.subckts()
+    )
+    directives = len(netlist.directives()) + sum(
+        len(sub.directives()) for sub in netlist.subckts()
+    )
+    accounted = (
+        (1 if netlist.title else 0)
+        + 2 * len(netlist.subckts())
+        + instances
+        + directives
+    )
+    assert accounted == content_lines
+
+
+def test_cli_missing_subckt_is_clean_error(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    result = CliRunner().invoke(
+        main, ["instances", str(write_netlist(tmp_path)), "--subckt", "nope"]
+    )
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert "nope" in result.output
+
+
+def test_cli_unterminated_control_is_clean_error(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    path = _write(tmp_path, "open.sp", ".control\nrun\n")
+    result = CliRunner().invoke(main, ["summary", str(path)])
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert "unterminated" in result.output
+
+
+def test_cli_output_writes_file(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    out = tmp_path / "subs.tsv"
+    result = CliRunner().invoke(
+        main, ["subckts", str(write_netlist(tmp_path)), "--output", str(out)]
+    )
+    assert result.exit_code == 0
+    assert result.output == ""
+    assert "name\tports\tparams\tinstances\tdirectives\tline" in out.read_text(
+        encoding="utf-8"
+    )
+    assert "inv" in out.read_text(encoding="utf-8")

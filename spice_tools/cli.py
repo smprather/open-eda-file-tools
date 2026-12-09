@@ -6,7 +6,7 @@ from pathlib import Path
 
 import rich_click as click
 
-from . import Instance, Param, parse
+from . import Instance, Param, SpiceFile, parse
 from .version import get_version
 
 DIALECT = click.Choice(
@@ -22,7 +22,17 @@ def _emit(rendered: str, output: Path | None) -> None:
     if output is None:
         click.echo(rendered, nl=False)
     else:
-        output.write_text(rendered, encoding="utf-8")
+        try:
+            output.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+
+def _parse_or_fail(path: Path, dialect: str) -> SpiceFile:
+    try:
+        return parse(path, dialect=dialect)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -44,7 +54,7 @@ def main() -> None:
 )
 def summary(file: Path, dialect: str) -> None:
     """Print dialect, title, and statement counts for one file."""
-    netlist = parse(file, dialect=dialect)
+    netlist = _parse_or_fail(file, dialect)
     click.echo(f"file: {file}")
     click.echo(f"dialect: {netlist.dialect}")
     click.echo(f"title: {netlist.title or ''}")
@@ -71,7 +81,7 @@ def summary(file: Path, dialect: str) -> None:
 )
 def subckts(file: Path, dialect: str, output: Path | None) -> None:
     """Print one TSV row per subcircuit declaration."""
-    netlist = parse(file, dialect=dialect)
+    netlist = _parse_or_fail(file, dialect)
     lines = ["name\tports\tparams\tinstances\tdirectives\tline"]
     for sub in netlist.subckts():
         lines.append(
@@ -114,12 +124,15 @@ def instances(
     file: Path, dialect: str, subckt_name: str | None, output: Path | None
 ) -> None:
     """Print instances as TSV (top level, or one subcircuit's body)."""
-    netlist = parse(file, dialect=dialect)
+    netlist = _parse_or_fail(file, dialect)
     if subckt_name is None:
         owner = ""
         rows: list[Instance] = netlist.instances()
     else:
-        sub = netlist.subckt(subckt_name)
+        try:
+            sub = netlist.subckt(subckt_name)
+        except KeyError as exc:
+            raise click.ClickException(f"no such subckt: {subckt_name}") from exc
         owner = sub.name
         rows = sub.instances()
     lines = ["subckt\tname\ttype\tnodes\tmodel_or_value\tparams\tline"]

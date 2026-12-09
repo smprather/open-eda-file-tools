@@ -70,3 +70,74 @@ fn keeps_full_positional_tokens_for_a_five_terminal_mos() {
     assert_eq!(device.nodes, ["d", "g", "s", "b"]);
     assert_eq!(device.model_or_value.as_deref(), Some("t"));
 }
+
+#[test]
+fn directive_names_are_lowercased() {
+    let text = ".SUBCKT inv a y\n.MODEL nch nmos level=1\n.PARAM x=1\n.ENDS\n.END\n";
+    let file = parse_text(text, None).unwrap();
+    assert_eq!(file.subckts[0].directives[0].name, "model");
+    assert_eq!(file.subckts[0].directives[1].name, "param");
+    assert_eq!(file.directives[0].name, "end");
+}
+
+#[test]
+fn spaced_equals_params_are_merged() {
+    for card in [
+        "M1 d g s b nch w = 1u l=0.1u",
+        "M1 d g s b nch w= 1u l=0.1u",
+        "M1 d g s b nch w =1u l=0.1u",
+    ] {
+        let text = format!(".subckt inv d g s b\n{card}\n.ends\n");
+        let file = parse_text(&text, None).unwrap();
+        let params: Vec<_> = file.subckts[0].instances[0]
+            .params
+            .iter()
+            .map(|param| (param.name.as_str(), param.value.as_str()))
+            .collect();
+        assert_eq!(params, [("w", "1u"), ("l", "0.1u")], "card: {card}");
+    }
+}
+
+#[test]
+fn slash_comments_and_orphan_continuations_are_not_instances() {
+    let file = parse_text("demo\n// ripple note\nR1 a b 1k\n.end\n", None).unwrap();
+    assert_eq!(file.title.as_deref(), Some("demo"));
+    assert_eq!(file.instances.len(), 1);
+    assert_eq!(file.instances[0].name, "R1");
+    assert_eq!(file.instances[0].line, 3);
+
+    let file = parse_text("* note\n+ orphan\nR1 a b 1k\n.end\n", None).unwrap();
+    assert_eq!(file.instances.len(), 1);
+    assert_eq!(file.instances[0].name, "R1");
+}
+
+#[test]
+fn simulator_lang_lines_are_not_instances() {
+    for first in ["simulator lang=spectre", "simulator lang = spectre"] {
+        let text = format!("{first}\nM1 (d g s b) nch\n");
+        let file = parse_text(&text, None).unwrap();
+        assert!(file.title.is_none(), "first line: {first}");
+        assert_eq!(file.instances.len(), 1, "first line: {first}");
+        assert_eq!(file.instances[0].name, "M1");
+    }
+}
+
+#[test]
+fn control_block_with_unterminated_subckt_recovers_after_endc() {
+    let text = ".control\n.subckt s a b\nR1 a b 1k\n.endc\nR2 a b 1k\n";
+    let file = parse_text(text, None).unwrap();
+    assert!(file.subckts.is_empty());
+    assert_eq!(file.instances.len(), 1);
+    assert_eq!(file.instances[0].name, "R2");
+    assert_eq!(file.instances[0].line, 5);
+    let names: Vec<_> = file.directives.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["control", "endc"]);
+}
+
+#[test]
+fn unterminated_control_block_is_an_error() {
+    let err = parse_text(".control\nrun\n", None).unwrap_err();
+    assert!(err.to_string().contains("unterminated"), "{err}");
+    let err = parse_text(".subckt inv a y\n.control\nrun\n.ends\n", None).unwrap_err();
+    assert!(err.to_string().contains("unterminated"), "{err}");
+}

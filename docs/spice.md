@@ -56,6 +56,10 @@ whose first line is `R1 a b 1k` reads that card as its title — which is
 what a simulator does. This surprises readers who expect every first
 line to be code, so it is called out here rather than hidden.
 
+`//` comment lines and orphan `+` continuations produce no records in
+any dialect, and a `simulator lang=` header line (either spacing) is
+likewise not an instance.
+
 ## Directives and ownership
 
 `.model`, `.include`, `.lib`, `.param`, `.global`, and unknown dot-cards
@@ -69,15 +73,18 @@ A `.model` or `.param` inside a `.subckt` is reached through
 not flattened into the file-level list, so every record has a visible
 owner.
 
-Compact `name=value` tokens are split into `Param(name, value)` at the
-first `=`. The shared parser leaves some general-device trailing tokens
-as single valueless params; those appear with an empty `value`.
+`name=value` tokens are split into `Param(name, value)` at the first
+`=`, and the spaced spellings (`w = 1u`, `w= 1u`, `w =1u`) merge the same
+way. Tokens the parser leaves valueless (flags) appear with an empty
+`value`.
 
 ## Control blocks, protected blocks, and `.end`
 
 - `.control` … `.endc` interiors are simulator command language, not
   netlist cards. They are skipped; the boundary cards are kept as
-  directives.
+  directives. A `.control`/`.protect` block with no closing card is an
+  error rather than a silent truncation; if the closer appears inside
+  an unterminated `.subckt` in the block, parsing recovers after it.
 - `.protect` … `.unprotect` interiors are skipped the same way.
 - A top-level `.end` is kept as a directive and stops the file; content
   after it is ignored.
@@ -99,7 +106,8 @@ instance name and before the first `name=value` parameter — so prefer
 ```python
 device.positional    # ["d", "g", "s", "b", "t", "nch"]
 device.nodes         # ["d", "g", "s", "b"]
-device.model_or_value  # "t"
+device.model_or_value  # "t" (the fifth node, per the heuristic)
+device.params        # [("nch", ""), ("w", "1u")] — real model left valueless
 ```
 
 ## CLI
@@ -116,9 +124,11 @@ Every command accepts `--dialect auto|hspice|ngspice|spectre|ltspice`
 
 ## Errors
 
-An unreadable file raises `OSError`; an unknown dialect name or
-non-UTF-8 input raises `ValueError`; `SpiceFile.subckt(name)` raises
-`KeyError` when absent.
+An unreadable file raises `OSError`; an unknown dialect name,
+non-UTF-8 input, nested `.subckt`, or unterminated
+`.control`/`.protect` block raises `ValueError`;
+`SpiceFile.subckt(name)` raises `KeyError` when absent. The CLI turns
+these into a one-line `Error:` message with exit code 1.
 
 ## Explicit non-goals (placeholder scope)
 

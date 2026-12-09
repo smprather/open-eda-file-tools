@@ -128,7 +128,8 @@ pub struct InstanceData {
 /// One dot-card directive (`.model`, `.param`, `.include`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectiveData {
-    /// Directive name without the dot, lowercased by the shared parser.
+    /// Directive name without the dot, lowercased during conversion
+    /// (the shared parser keeps the written case).
     pub name: String,
     /// Positional arguments, as written.
     pub args: Vec<String>,
@@ -163,9 +164,10 @@ pub fn parse(path: &Path, dialect: Option<Dialect>) -> Result<SpiceFile, Error> 
 ///
 /// The first content statement is treated as the title (as a simulator
 /// treats line 1) unless its first physical line starts with `.`, `*`,
-/// `//`, `+`, or `simulator lang=`. `.control`/`.endc` and
+/// `//`, `+`, or `simulator lang`. `.control`/`.endc` and
 /// `.protect`/`.unprotect` interiors are skipped (the boundary cards are
-/// kept as directives), and a top-level `.end` stops the file.
+/// kept as directives), a top-level `.end` stops the file, and an
+/// unterminated `.control`/`.protect` block is an error.
 pub fn parse_text(text: &str, dialect: Option<Dialect>) -> Result<SpiceFile, Error> {
     let kind = dialect.map_or_else(|| detect_dialect(text), Dialect::to_kind);
     let (file, spans) = parse_str_spanned(text, get_dialect(kind));
@@ -193,6 +195,9 @@ struct Converted {
     subckts: Vec<SubcktData>,
     instances: Vec<InstanceData>,
     directives: Vec<DirectiveData>,
+    /// Statements processed from the input slice (including skipped and
+    /// title-consumed ones), for span draining after an early stop.
+    consumed: usize,
 }
 
 /// Consumes 0-based physical line spans in the shared parser's emission
@@ -279,7 +284,7 @@ impl Converter<'_> {
             || trimmed.starts_with('*')
             || trimmed.starts_with("//")
             || trimmed.starts_with('+')
-            || starts_with_ci(trimmed, "simulator lang=");
+            || starts_with_ci(trimmed, "simulator lang");
         if is_code {
             return false;
         }
@@ -304,11 +309,17 @@ impl Converter<'_> {
         let mut out = Converted::default();
         let mut skip_until: Option<&'static str> = None;
         for stmt in stmts {
+            out.consumed += 1;
             if let Some(end_name) = skip_until {
                 let closes =
                     matches!(stmt, Stmt::Directive(d) if d.name.eq_ignore_ascii_case(end_name));
                 if closes {
                     skip_until = None;
+                } else if let Stmt::Subckt(sub) = stmt {
+                    if self.skip_subckt_body(sub, end_name, top_level, &mut out)? {
+                        skip_until = None;
+                    }
+                    continue;
                 } else {
                     skip_stmt(stmt, &mut self.cursor);
                     continue;
@@ -323,7 +334,9 @@ impl Converter<'_> {
                         continue;
                     }
                     let line = span_line(self.cursor.next());
-                    out.instances.push(convert_instance(inst, line));
+                    if !is_non_record_instance(inst) {
+                        out.instances.push(convert_instance(inst, line));
+                    }
                 }
                 Stmt::Directive(dir) => {
                     if top_level && self.try_take_title() {
@@ -354,7 +367,65 @@ impl Converter<'_> {
                 }
             }
         }
+        if let Some(end_name) = skip_until {
+            let opener = if end_name == "endc" {
+                "control"
+            } else {
+                "protect"
+            };
+            return Err(Error::Message(format!(
+                "unterminated .{opener} block: no .{end_name} before end of input"
+            )));
+        }
         Ok(out)
+    }
+
+    /// Skip a subckt found inside a `.control`/`.protect` block,
+    /// recovering when the block's closing card appears inside the
+    /// (unterminated) subckt body: statements after the closer convert
+    /// at the enclosing level, matching their source position. Returns
+    /// whether the block closed. The subckt's spans (header, body,
+    /// `.ends` or EOF sentinel) are consumed either way.
+    fn skip_subckt_body(
+        &mut self,
+        sub: &Subckt<'_>,
+        end_name: &str,
+        top_level: bool,
+        out: &mut Converted,
+    ) -> Result<bool, Error> {
+        self.cursor.next();
+        let mut closed = false;
+        let mut idx = 0;
+        while idx < sub.body.len() {
+            let stmt = &sub.body[idx];
+            if closed {
+                let rest = self.convert_body(&sub.body[idx..], top_level)?;
+                let drained = idx + rest.consumed;
+                out.instances.extend(rest.instances);
+                out.directives.extend(rest.directives);
+                out.subckts.extend(rest.subckts);
+                for skipped in &sub.body[drained..] {
+                    skip_stmt(skipped, &mut self.cursor);
+                }
+                break;
+            }
+            match stmt {
+                Stmt::Directive(dir) if dir.name.eq_ignore_ascii_case(end_name) => {
+                    let line = span_line(self.cursor.next());
+                    out.directives.push(convert_directive(dir, line));
+                    closed = true;
+                }
+                Stmt::Subckt(inner) => {
+                    if self.skip_subckt_body(inner, end_name, top_level, out)? {
+                        closed = true;
+                    }
+                }
+                _ => skip_stmt(stmt, &mut self.cursor),
+            }
+            idx += 1;
+        }
+        self.cursor.next();
+        Ok(closed)
     }
 
     fn convert_subckt(&mut self, sub: &Subckt<'_>) -> Result<SubcktData, Error> {
@@ -364,7 +435,7 @@ impl Converter<'_> {
         Ok(SubcktData {
             name: sub.name.to_string(),
             ports: sub.ports.iter().map(|port| port.to_string()).collect(),
-            params: sub.params.iter().map(convert_param).collect(),
+            params: convert_params(&sub.params),
             instances: body.instances,
             directives: body.directives,
             ends_name: sub.ends_name.as_ref().map(|name| name.to_string()),
@@ -390,37 +461,109 @@ fn convert_instance(inst: &Instance<'_>, line: usize) -> InstanceData {
             .collect(),
         nodes: inst.nodes.iter().map(|node| node.to_string()).collect(),
         model_or_value: inst.model_or_value.as_ref().map(|m| m.to_string()),
-        params: inst.params.iter().map(convert_param).collect(),
+        params: convert_params(&inst.params),
         line,
     }
 }
 
 fn convert_directive(dir: &Directive<'_>, line: usize) -> DirectiveData {
     DirectiveData {
-        name: dir.name.to_string(),
+        name: dir.name.to_ascii_lowercase(),
         args: dir.args.iter().map(|arg| arg.to_string()).collect(),
-        params: dir.params.iter().map(convert_param).collect(),
+        params: convert_params(&dir.params),
         line,
     }
 }
 
-fn convert_param(param: &Param<'_>) -> ParamData {
-    // The shared parser's general-device branch keeps tokens after the
-    // model as valueless params keyed by the whole token (`w=1u` with an
-    // empty value) so its formatter round-trips. This model never
-    // re-emits, so split a compact `name=value` token at the first `=`,
-    // mirroring the parser's own `split_args_params` rule. Other paths
-    // (subckt headers, directives, R/C/L and X tails) already split.
-    if param.value.is_empty()
-        && let Some((name, value)) = param.key.split_once('=')
-    {
-        return ParamData {
-            name: name.trim().to_string(),
-            value: value.trim().to_string(),
-        };
+/// Normalize shared-parser params to `name=value` pairs.
+///
+/// Most parser paths already split on `=` (`split_args_params`), but the
+/// general-device branch keeps every tail token as a valueless param
+/// keyed by the whole token so its formatter round-trips. Re-tokenize
+/// (valued params rejoin as `key=value`) and re-apply the parser's own
+/// splitting rules, so the spaced spellings (`w = 1u`, `w= 1u`,
+/// `w =1u`) merge the same way everywhere. Genuine valueless flags stay
+/// valueless.
+fn convert_params(params: &[Param<'_>]) -> Vec<ParamData> {
+    let tokens: Vec<String> = params
+        .iter()
+        .map(|param| {
+            if param.value.is_empty() {
+                param.key.to_string()
+            } else {
+                format!("{}={}", param.key, param.value)
+            }
+        })
+        .collect();
+    let mut out: Vec<ParamData> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "=" {
+            if let Some(prev) = out.last_mut().filter(|prev| prev.value.is_empty())
+                && i + 1 < tokens.len()
+                && tokens[i + 1] != "="
+            {
+                prev.value = tokens[i + 1].clone();
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((name, value)) = tok.split_once('=') {
+            if name.is_empty() {
+                if let Some(prev) = out.last_mut().filter(|prev| prev.value.is_empty()) {
+                    prev.value = value.to_string();
+                } else {
+                    out.push(ParamData {
+                        name: String::new(),
+                        value: value.to_string(),
+                    });
+                }
+                i += 1;
+                continue;
+            }
+            let mut value = value.to_string();
+            if value.is_empty()
+                && i + 1 < tokens.len()
+                && tokens[i + 1] != "="
+                && !tokens[i + 1].contains('=')
+            {
+                i += 1;
+                value = tokens[i].clone();
+            }
+            out.push(ParamData {
+                name: name.to_string(),
+                value,
+            });
+            i += 1;
+            continue;
+        }
+        out.push(ParamData {
+            name: tok.clone(),
+            value: String::new(),
+        });
+        i += 1;
     }
-    ParamData {
-        name: param.key.to_string(),
-        value: param.value.to_string(),
-    }
+    out
+}
+
+/// Instances the shared parser produces for lines that are not netlist
+/// cards in this model: `//` comment lines in dialects whose comment
+/// rule is only `*`/`$`, orphan `+` continuations kept verbatim, and
+/// `simulator lang=...` section headers (either spacing). Their spans
+/// are consumed by the caller; they produce no record.
+fn is_non_record_instance(inst: &Instance<'_>) -> bool {
+    inst.name.starts_with("//")
+        || inst.name == "+"
+        || (inst.name.eq_ignore_ascii_case("simulator")
+            && (inst
+                .positional
+                .first()
+                .is_some_and(|token| starts_with_ci(token, "lang"))
+                || inst
+                    .params
+                    .first()
+                    .is_some_and(|param| starts_with_ci(&param.key, "lang"))))
 }

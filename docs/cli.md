@@ -216,4 +216,4 @@ connectivity). See [`docs/spice.md`](spice.md).
 - `summary` prints `file`, `dialect`, `title`, `subckts`, `instances`, and `directives` (top-level counts).
 - `subckts` prints TSV `name`, `ports`, `params`, `instances`, `directives`, `line`; lists within a column are comma-joined.
 - `instances` prints TSV `subckt`, `name`, `type`, `nodes`, `model_or_value`, `params`, `line` for top-level instances, or one subcircuit's body with `--subckt NAME` (case-insensitive).
-- Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, or `simulator lang=`; `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped; a top-level `.end` stops the file.
+- Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, or `simulator lang`; `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped (unterminated block is an error); a top-level `.end` stops the file. Parse errors, a missing `--subckt`, and unwritable `--output` paths exit 1 with a one-line `Error:` message, no traceback.

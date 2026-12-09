@@ -684,7 +684,7 @@ netlist = spice_tools.parse(path: str | Path, dialect: str = "auto") -> spice_to
 # dialect: "auto" (detect) | "hspice" | "ngspice" | "spectre" | "ltspice".
 # Plain or gzipped by content. Unreadable -> OSError; unknown dialect or
 # non-UTF-8 input -> ValueError.
-netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang=
+netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang
 netlist.dialect -> str
 netlist.subckts() -> list[spice_tools.Subckt]   # file order, duplicates kept
 sub = netlist.subckt(name: str) -> spice_tools.Subckt   # case-insensitive; last declaration wins; KeyError if absent
@@ -703,7 +703,7 @@ inst.kind -> str                             # uppercased first letter ("?" if n
 inst.positional -> list[str]                 # full card before first name=value; prefer over nodes
 inst.nodes -> list[str]                      # shared-parser heuristic (truncates 5-terminal MOS)
 inst.model_or_value -> str | None
-inst.params -> list[spice_tools.Param]
+inst.params -> list[spice_tools.Param]       # spaced w = 1u forms merge; 5-terminal heuristic may prefix a valueless model-name param
 inst.line -> int
 
 dir.name -> str                              # without the dot, lowercased
@@ -716,6 +716,8 @@ param.value -> str
 
 # .control/.endc and .protect/.unprotect interiors are skipped (boundary
 # cards kept as directives); a top-level .end is kept and stops the file.
+# An unterminated .control/.protect block is a ValueError. // comment lines,
+# orphan + continuations, and simulator lang= headers are not records.
 # A nested .subckt inside a body is a ValueError naming it and its line.
 # CLI: spice-tools summary FILE [--dialect D]
 #      spice-tools subckts FILE [--dialect D] [--output PATH]

@@ -560,9 +560,12 @@ docs/spice/          reference notes (sources referenced, not copied)
   case-insensitive and returns the last declaration.
 - **`positional` is the full card.** `nodes`/`model_or_value` keep the
   shared parser's formatter heuristic (it truncates a five-terminal MOS
-  to four nodes); `positional` keeps every token before the first
-  `name=value`. Compact `name=value` param tokens are split at the
-  first `=` during conversion.
+  to four nodes and leaves the real model as a valueless param);
+  `positional` keeps every token before the first `name=value`.
+  Spaced `w = 1u` spellings are merged during conversion. Directive
+  names are lowercased during conversion; `//` lines, orphan `+`
+  continuations, and `simulator lang` headers are not records; an
+  unterminated `.control`/`.protect` block is an error.
 
 ## Liberty spec reference
 
