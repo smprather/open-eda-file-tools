@@ -141,3 +141,24 @@ fn unterminated_control_block_is_an_error() {
     let err = parse_text(".subckt inv a y\n.control\nrun\n.ends\n", None).unwrap_err();
     assert!(err.to_string().contains("unterminated"), "{err}");
 }
+
+#[test]
+fn empty_subckt_name_is_an_error() {
+    let err = parse_text(".subckt\n.ends\n", None).unwrap_err();
+    assert!(err.to_string().contains("empty .subckt name"), "{err}");
+    assert!(err.to_string().contains("line 1"), "{err}");
+}
+
+#[test]
+fn spectre_paren_nodes_are_clean() {
+    let text = "simulator lang=spectre\nM1 (d g s b) nch w=1u\n";
+    let file = parse_text(text, None).unwrap();
+    let device = &file.instances[0];
+    assert_eq!(device.nodes, ["d", "g", "s", "b"]);
+    assert_eq!(device.positional, ["d", "g", "s", "b", "nch"]);
+    assert_eq!(device.model_or_value.as_deref(), Some("nch"));
+
+    let text = "simulator lang=spectre\nM1 ( d g s b ) nch w=1u\n";
+    let file = parse_text(text, None).unwrap();
+    assert_eq!(file.instances[0].positional, ["d", "g", "s", "b", "nch"]);
+}

@@ -37,6 +37,13 @@ __all__ = [
 _StrPath = str | PathLike[str]
 
 
+def _ascii_lower(value: str) -> str:
+    """Lowercase ASCII A-Z only, matching the Rust side's comparisons."""
+    return "".join(
+        chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in value
+    )
+
+
 class Param:
     """One ``name=value`` parameter; both sides exactly as written."""
 
@@ -202,14 +209,14 @@ class SpiceFile:
         return [Subckt(sub) for sub in self._native.subckts()]
 
     def subckt(self, name: str) -> Subckt:
-        """Last declaration named `name` (case-insensitive).
+        """Last declaration named `name` (ASCII case-insensitive).
 
         Raises:
             KeyError: No subckt with that name.
         """
         found: Subckt | None = None
         for sub in self.subckts():
-            if sub.name.casefold() == name.casefold():
+            if _ascii_lower(sub.name) == _ascii_lower(name):
                 found = sub
         if found is None:
             raise KeyError(name)
@@ -241,5 +248,5 @@ def parse(path: _StrPath, dialect: str = "auto") -> SpiceFile:
     skipped, and a top-level ``.end`` stops the file. Raises ``OSError``
     for an unreadable file and ``ValueError`` for an unknown dialect.
     """
-    native_dialect = None if dialect == "auto" else dialect
+    native_dialect = None if _ascii_lower(dialect) == "auto" else dialect
     return SpiceFile(_parse_spice(path, native_dialect))

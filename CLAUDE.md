@@ -557,12 +557,14 @@ docs/spice/          reference notes (sources referenced, not copied)
   `directives()` never flatten subckt bodies; nested directives belong
   to their subckt. A nested `.subckt` inside a body is an error naming
   it. Duplicate subckt names are kept; `subckt(name)` is
-  case-insensitive and returns the last declaration.
+  ASCII case-insensitive and returns the last declaration. An empty
+  `.subckt` name is an error naming its line.
 - **`positional` is the full card.** `nodes`/`model_or_value` keep the
   shared parser's formatter heuristic (it truncates a five-terminal MOS
   to four nodes and leaves the real model as a valueless param);
   `positional` keeps every token before the first `name=value`.
-  Spaced `w = 1u` spellings are merged during conversion. Directive
+  Spaced `w = 1u` spellings are merged during conversion, and Spectre
+  parenthesized node lists are stripped of their listing parens. Directive
   names are lowercased during conversion; `//` lines, orphan `+`
   continuations, and `simulator lang` headers are not records; an
   unterminated `.control`/`.protect` block is an error.

@@ -355,3 +355,52 @@ def test_cli_output_writes_file(tmp_path):
         encoding="utf-8"
     )
     assert "inv" in out.read_text(encoding="utf-8")
+
+
+def test_dialect_auto_and_aliases_any_case(tmp_path):
+    path = write_netlist(tmp_path)
+    assert spice_tools.parse(path, dialect="AUTO").dialect == "hspice"
+    assert spice_tools.parse(path, dialect="Auto").dialect == "hspice"
+    assert spice_tools.parse(path, dialect="HSP").dialect == "hspice"
+    assert spice_tools.parse(path, dialect="NGSPICE").dialect == "ngspice"
+
+
+def test_cli_dialect_aliases(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    result = CliRunner().invoke(
+        main, ["summary", str(write_netlist(tmp_path)), "--dialect", "NG"]
+    )
+    assert result.exit_code == 0
+    assert "dialect: ngspice" in result.output
+    result = CliRunner().invoke(
+        main, ["summary", str(write_netlist(tmp_path)), "--dialect", "AUTO"]
+    )
+    assert result.exit_code == 0
+
+
+def test_empty_subckt_name_raises(tmp_path):
+    path = _write(tmp_path, "empty.sp", ".subckt\n.ends\n")
+    with pytest.raises(ValueError, match="empty .subckt name"):
+        spice_tools.parse(path)
+
+
+def test_subckt_lookup_is_ascii_only(tmp_path):
+    path = _write(tmp_path, "uni.sp", ".subckt ßx a y\n.ends\n")
+    netlist = spice_tools.parse(path)
+    assert netlist.subckt("ßX").name == "ßx"
+    with pytest.raises(KeyError):
+        netlist.subckt("SSX")
+
+
+def test_spectre_paren_nodes_are_clean(tmp_path):
+    path = _write(
+        tmp_path,
+        "paren.sp",
+        "simulator lang=spectre\nM1 (d g s b) nch w=1u\n",
+    )
+    device = spice_tools.parse(path).instances()[0]
+    assert device.nodes == ["d", "g", "s", "b"]
+    assert device.positional == ["d", "g", "s", "b", "nch"]
+    assert device.model_or_value == "nch"

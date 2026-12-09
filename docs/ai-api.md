@@ -681,13 +681,13 @@ dependency, vendored); there is no SPICE grammar in this repository.
 import spice_tools
 
 netlist = spice_tools.parse(path: str | Path, dialect: str = "auto") -> spice_tools.SpiceFile
-# dialect: "auto" (detect) | "hspice" | "ngspice" | "spectre" | "ltspice".
+# dialect: "auto" (detect) | "hspice" | "ngspice" | "spectre" | "ltspice" (aliases hsp/ng/lt/specter; any case).
 # Plain or gzipped by content. Unreadable -> OSError; unknown dialect or
 # non-UTF-8 input -> ValueError.
 netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang
 netlist.dialect -> str
 netlist.subckts() -> list[spice_tools.Subckt]   # file order, duplicates kept
-sub = netlist.subckt(name: str) -> spice_tools.Subckt   # case-insensitive; last declaration wins; KeyError if absent
+sub = netlist.subckt(name: str) -> spice_tools.Subckt   # ASCII case-insensitive; last declaration wins; KeyError if absent
 netlist.instances() -> list[spice_tools.Instance]       # top-level only
 netlist.directives() -> list[spice_tools.Directive]     # top-level only
 
@@ -699,7 +699,7 @@ sub.line -> int
 sub.instances() / sub.directives() / sub.statements()   # statements merges both by line
 
 inst.name -> str
-inst.kind -> str                             # uppercased first letter ("?" if not alphabetic)
+inst.kind -> str                             # uppercased first letter ("?" if not ASCII alphabetic)
 inst.positional -> list[str]                 # full card before first name=value; prefer over nodes
 inst.nodes -> list[str]                      # shared-parser heuristic (truncates 5-terminal MOS)
 inst.model_or_value -> str | None
@@ -716,7 +716,7 @@ param.value -> str
 
 # .control/.endc and .protect/.unprotect interiors are skipped (boundary
 # cards kept as directives); a top-level .end is kept and stops the file.
-# An unterminated .control/.protect block is a ValueError. // comment lines,
+# An unterminated .control/.protect block or empty .subckt name is a ValueError. // comment lines,
 # orphan + continuations, and simulator lang= headers are not records.
 # A nested .subckt inside a body is a ValueError naming it and its line.
 # CLI: spice-tools summary FILE [--dialect D]

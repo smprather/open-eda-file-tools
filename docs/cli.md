@@ -204,7 +204,7 @@ pex-tools nets --spef design.spef [--top 20] [--mode auto|stream] [--threads N] 
 ## `spice-tools`
 
 ```bash
-spice-tools summary FILE [--dialect auto|hspice|ngspice|spectre|ltspice]
+spice-tools summary FILE [--dialect auto|hspice|hsp|ngspice|ng|spectre|specter|ltspice|lt]
 spice-tools subckts FILE [--dialect D] [--output PATH]
 spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
 ```

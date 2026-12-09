@@ -10,7 +10,18 @@ from . import Instance, Param, SpiceFile, parse
 from .version import get_version
 
 DIALECT = click.Choice(
-    ["auto", "hspice", "ngspice", "spectre", "ltspice"], case_sensitive=False
+    [
+        "auto",
+        "hspice",
+        "hsp",
+        "ngspice",
+        "ng",
+        "spectre",
+        "specter",
+        "ltspice",
+        "lt",
+    ],
+    case_sensitive=False,
 )
 
 

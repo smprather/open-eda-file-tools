@@ -109,7 +109,7 @@ pub struct SubcktData {
 pub struct InstanceData {
     /// Instance name, as written.
     pub name: String,
-    /// Uppercased first letter of the name (`'?'` when not alphabetic).
+    /// Uppercased first letter of the name (`'?'` when not ASCII alphabetic).
     pub kind: char,
     /// Every token after the name and before the first `name=value`
     /// parameter, in order (all nodes plus the model/value token).
@@ -430,6 +430,9 @@ impl Converter<'_> {
 
     fn convert_subckt(&mut self, sub: &Subckt<'_>) -> Result<SubcktData, Error> {
         let line = span_line(self.cursor.next());
+        if sub.name.is_empty() {
+            return Err(Error::Message(format!("empty .subckt name at line {line}")));
+        }
         let body = self.convert_body(&sub.body, false)?;
         self.cursor.next();
         Ok(SubcktData {
@@ -444,7 +447,31 @@ impl Converter<'_> {
     }
 }
 
+/// Strip Spectre parenthesized-listing parens from a token list:
+/// `(d g s b)` tokenizes as `(d`, `g`, `s`, `b)`, and `( d g s b )`
+/// leaves bare `(`/`)` tokens. One leading `(` and the matching
+/// trailing `)` are removed; tokens emptied that way drop out.
+fn clean_paren_tokens(tokens: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = tokens.to_vec();
+    if let Some(first) = out.iter().position(|token| token.starts_with('(')) {
+        if let Some(stripped) = out[first].strip_prefix('(') {
+            out[first] = stripped.to_string();
+        }
+        if let Some(last) = (first..out.len()).find(|&i| out[i].ends_with(')'))
+            && let Some(stripped) = out[last].strip_suffix(')')
+        {
+            out[last] = stripped.to_string();
+        }
+        out.retain(|token| !token.is_empty());
+    }
+    out
+}
+
 fn convert_instance(inst: &Instance<'_>, line: usize) -> InstanceData {
+    let had_paren_list = inst
+        .positional
+        .first()
+        .is_some_and(|token| token.starts_with('('));
     InstanceData {
         name: inst.name.to_string(),
         kind: inst.name.chars().next().map_or('?', |c| {
@@ -454,13 +481,28 @@ fn convert_instance(inst: &Instance<'_>, line: usize) -> InstanceData {
                 '?'
             }
         }),
-        positional: inst
-            .positional
-            .iter()
-            .map(|token| token.to_string())
-            .collect(),
-        nodes: inst.nodes.iter().map(|node| node.to_string()).collect(),
-        model_or_value: inst.model_or_value.as_ref().map(|m| m.to_string()),
+        positional: clean_paren_tokens(
+            &inst
+                .positional
+                .iter()
+                .map(|token| token.to_string())
+                .collect::<Vec<_>>(),
+        ),
+        nodes: clean_paren_tokens(
+            &inst
+                .nodes
+                .iter()
+                .map(|node| node.to_string())
+                .collect::<Vec<_>>(),
+        ),
+        model_or_value: inst.model_or_value.as_ref().map(|model| {
+            if had_paren_list {
+                let stripped = model.strip_prefix('(').unwrap_or(model);
+                stripped.strip_suffix(')').unwrap_or(stripped).to_string()
+            } else {
+                model.to_string()
+            }
+        }),
         params: convert_params(&inst.params),
         line,
     }

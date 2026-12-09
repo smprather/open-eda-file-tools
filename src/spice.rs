@@ -198,7 +198,8 @@ fn core_error_to_py(err: open_eda_file_tools_core::Error) -> PyErr {
 #[pyo3(signature = (path, dialect=None))]
 fn parse_spice(py: Python<'_>, path: PathBuf, dialect: Option<&str>) -> PyResult<SpiceFile> {
     let dialect = match dialect {
-        None | Some("auto") => None,
+        None => None,
+        Some(value) if value.eq_ignore_ascii_case("auto") => None,
         Some(value) => Some(
             Dialect::parse(value)
                 .ok_or_else(|| PyValueError::new_err(format!("unknown SPICE dialect {value:?}")))?,

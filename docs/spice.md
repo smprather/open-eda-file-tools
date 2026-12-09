@@ -27,7 +27,7 @@ netlist = spice_tools.parse("design.sp", dialect="ngspice")
 netlist.title               # str | None
 netlist.dialect             # "hspice" | "ngspice" | "spectre" | "ltspice"
 netlist.subckts()           # list[Subckt], file order, duplicates kept
-netlist.subckt("inv")       # case-insensitive; last declaration wins; KeyError if absent
+netlist.subckt("inv")       # ASCII case-insensitive; last wins; KeyError if absent
 netlist.instances()         # top-level instances only
 netlist.directives()        # every other top-level dot-card
 ```
@@ -110,6 +110,9 @@ device.model_or_value  # "t" (the fifth node, per the heuristic)
 device.params        # [("nch", ""), ("w", "1u")] — real model left valueless
 ```
 
+Spectre parenthesized node lists (`M1 (d g s b) nch`) are cleaned:
+the listing parens are stripped from `nodes` and `positional`.
+
 ## CLI
 
 ```
@@ -119,13 +122,14 @@ spice-tools instances FILE [--subckt NAME] [--output PATH]
 ```
 
 Every command accepts `--dialect auto|hspice|ngspice|spectre|ltspice`
+(aliases `hsp`/`ng`/`lt`/`specter`, any casing, on every surface)
 (default `auto`, detected). `subckts`/`instances` print TSV and accept
 `--output`; within a TSV column, ports/nodes/params are comma-joined.
 
 ## Errors
 
 An unreadable file raises `OSError`; an unknown dialect name,
-non-UTF-8 input, nested `.subckt`, or unterminated
+non-UTF-8 input, nested `.subckt`, empty `.subckt` name, or unterminated
 `.control`/`.protect` block raises `ValueError`;
 `SpiceFile.subckt(name)` raises `KeyError` when absent. The CLI turns
 these into a one-line `Error:` message with exit code 1.

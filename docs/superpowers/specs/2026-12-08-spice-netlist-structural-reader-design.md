@@ -226,7 +226,7 @@ spice-tools instances FILE [--subckt NAME] [--output PATH]
 
 `summary` prints the dialect, title, subcircuit count, top-level instance
 count, and directive count. `subckts` prints name, ports, params, instance
-count, and line. `instances` prints subckt, name, type, nodes,
+count, directive count, and line. `instances` prints subckt, name, type, nodes,
 model/value, params, and line. Output is TSV, matching the PEX CLI;
 `--output` writes a file instead of stdout. `--dialect` is accepted on every
 command.
