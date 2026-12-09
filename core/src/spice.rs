@@ -405,6 +405,20 @@ fn convert_directive(dir: &Directive<'_>, line: usize) -> DirectiveData {
 }
 
 fn convert_param(param: &Param<'_>) -> ParamData {
+    // The shared parser's general-device branch keeps tokens after the
+    // model as valueless params keyed by the whole token (`w=1u` with an
+    // empty value) so its formatter round-trips. This model never
+    // re-emits, so split a compact `name=value` token at the first `=`,
+    // mirroring the parser's own `split_args_params` rule. Other paths
+    // (subckt headers, directives, R/C/L and X tails) already split.
+    if param.value.is_empty()
+        && let Some((name, value)) = param.key.split_once('=')
+    {
+        return ParamData {
+            name: name.trim().to_string(),
+            value: value.trim().to_string(),
+        };
+    }
     ParamData {
         name: param.key.to_string(),
         value: param.value.to_string(),

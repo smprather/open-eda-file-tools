@@ -520,6 +520,50 @@ class PexHistogram:
     bounds: list[float]
     counts: list[int]
 
+@final
+class SpiceParam:
+    name: str
+    value: str
+
+@final
+class SpiceInstance:
+    name: str
+    kind: str
+    positional: list[str]
+    nodes: list[str]
+    model_or_value: str | None
+    line: int
+    def params(self) -> list[SpiceParam]: ...
+
+@final
+class SpiceDirective:
+    name: str
+    args: list[str]
+    line: int
+    def params(self) -> list[SpiceParam]: ...
+
+@final
+class SpiceSubckt:
+    name: str
+    ports: list[str]
+    ends_name: str | None
+    line: int
+    def params(self) -> list[SpiceParam]: ...
+    def instances(self) -> list[SpiceInstance]: ...
+    def directives(self) -> list[SpiceDirective]: ...
+
+@final
+class SpiceFile:
+    title: str | None
+    dialect: str
+    def subckts(self) -> list[SpiceSubckt]: ...
+    def instances(self) -> list[SpiceInstance]: ...
+    def directives(self) -> list[SpiceDirective]: ...
+
+def parse_spice(
+    path: _StrPath, dialect: str | None = None
+) -> SpiceFile: ...
+
 def parse_pex(
     path: _StrPath, keep_entries: bool = True, mode: str = "auto"
 ) -> PexFile: ...

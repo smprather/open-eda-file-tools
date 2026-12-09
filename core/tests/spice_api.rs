@@ -21,6 +21,8 @@ fn parses_title_subckt_instances_and_nested_directives() {
     assert_eq!(sub.instances.len(), 1);
     assert_eq!(sub.instances[0].positional, ["y", "a", "vss", "vss", "nch"]);
     assert_eq!(sub.instances[0].nodes, ["y", "a", "vss", "vss"]);
+    assert_eq!(sub.instances[0].params[0].name, "w");
+    assert_eq!(sub.instances[0].params[0].value, "1u");
     assert_eq!(sub.instances[0].model_or_value.as_deref(), Some("nch"));
     assert_eq!(sub.directives.len(), 1);
     assert_eq!(sub.directives[0].name, "model");

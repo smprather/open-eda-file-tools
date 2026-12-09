@@ -5,6 +5,7 @@ mod liberty_rows;
 pub mod otd;
 pub mod pex;
 mod sdc;
+pub mod spice;
 mod table_interpolation;
 pub mod threads;
 use liberty_data::Shared;
@@ -1991,6 +1992,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pex::register(m)?;
     otd::register(m)?;
     sdc::register(m)?;
+    spice::register(m)?;
     Ok(())
 }
 struct TableFilters<'a> {
