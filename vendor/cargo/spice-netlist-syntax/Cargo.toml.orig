@@ -1,0 +1,11 @@
+[package]
+name = "spice-netlist-syntax"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Syntax layer (tokenizer, parser, IR, dialect detection) for Berkeley SPICE netlists"
+repository = "https://github.com/smprather/spice-netlist-syntax"
+keywords = ["spice", "netlist", "parser", "eda", "syntax"]
+categories = ["parser-implementations"]
+
+[dependencies]

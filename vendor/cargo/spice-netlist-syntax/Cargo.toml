@@ -19,9 +19,18 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "SPICE netlist syntax layer shared by spice-netlist-ls and open-eda-file-tools"
-readme = false
+description = "Syntax layer (tokenizer, parser, IR, dialect detection) for Berkeley SPICE netlists"
+readme = "README.md"
+keywords = [
+    "spice",
+    "netlist",
+    "parser",
+    "eda",
+    "syntax",
+]
+categories = ["parser-implementations"]
 license = "MIT"
+repository = "https://github.com/smprather/spice-netlist-syntax"
 
 [lib]
 name = "spice_netlist_syntax"

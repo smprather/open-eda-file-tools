@@ -674,8 +674,8 @@ for net in pex.nets:
 Structural placeholder only: title, dialect, subcircuits/ports/default
 params, top-level instances, and directives. No hierarchy, `.include`
 following, expression evaluation, connectivity, linting, or formatting.
-The grammar lives in the shared `spice-netlist-syntax` crate (pinned git
-dependency, vendored); there is no SPICE grammar in this repository.
+The grammar lives in the shared `spice-netlist-syntax` crate (crates.io,
+vendored here); there is no SPICE grammar in this repository.
 
 ```python
 import spice_tools
@@ -729,7 +729,7 @@ param.value -> str
 The repo is a Cargo workspace: the root `Cargo.toml` is the Python extension
 (`_native`), and `core/` is `open-eda-file-tools-core`, an **rlib** with no
 pyo3, Arrow or Parquet in its dependency graph (flate2/zlib-rs, hashbrown, memchr,
-rayon, quine-mc_cluskey, and the std-only `spice-netlist-syntax` pinned git
+rayon, quine-mc_cluskey, and the std-only `spice-netlist-syntax` crates.io
 dependency only — builds fully offline from a vendored mirror,
 no C toolchain). Downstream Rust tools depend on it directly:
 

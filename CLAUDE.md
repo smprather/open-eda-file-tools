@@ -539,7 +539,7 @@ docs/spice/          reference notes (sources referenced, not copied)
 - **No SPICE grammar in this repository.** Tokenizing, continuations,
   comments, dialect detection, and statement parsing live in the shared
   `spice-netlist-syntax` crate (extracted from `spice-netlist-ls`, MIT,
-  pinned by git revision and vendored under `vendor/cargo`). `core`
+  published on crates.io and vendored here under `vendor/cargo`). `core`
   only maps its statement tree; if the shared crate cannot be used,
   SPICE support waits — never vendor a copy of the parser into
   `core/src`.

@@ -11,7 +11,7 @@ This repository contains **no SPICE grammar**. Tokenizing,
 continuations, comments, and dialect detection live in the shared
 [`spice-netlist-syntax`](https://github.com/smprather/spice-netlist-ls)
 crate (extracted from the `spice-netlist-ls` formatter/language server,
-same author, MIT), which `core` depends on pinned by git revision and
+same author, MIT), which `core` depends on from crates.io,
 vendored under `vendor/cargo` for offline builds. `core/src/spice.rs`
 only maps the shared parser's statement tree onto owned records, and
 the pyo3 layer in `src/spice.rs` only exposes that model.

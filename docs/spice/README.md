@@ -15,9 +15,9 @@ included.
 
 ## The parser used
 
-The grammar this reader consumes is the pinned
-`spice-netlist-syntax` dependency (vendored under `vendor/cargo` for
-offline builds), extracted from
+The grammar this reader consumes is the
+`spice-netlist-syntax` crates.io dependency (vendored under
+`vendor/cargo` for offline builds), extracted from
 [`spice-netlist-ls`](https://github.com/smprather/spice-netlist-ls)
 (MIT, same author): tokenizing, continuations, comments, dialect
 detection, and statement parsing. There is no SPICE grammar under
