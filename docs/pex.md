@@ -70,7 +70,7 @@ for net in pex::summaries(path, SummaryMode::Stream)? {
 }
 ```
 
-See the [Rust core reference](ai-api.md#8-rust-core-open-eda-file-tools-core--plain-rust-no-python)
+See the [Rust core reference](ai-api.md#9-rust-core-open-eda-file-tools-core--plain-rust-no-python)
 for parallel summaries, full parsing, and histograms.
 
 ## Supported Syntax & Extensions

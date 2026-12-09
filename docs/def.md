@@ -301,7 +301,7 @@ refuses the same input with the same error.
 
 ## Python API
 
-The [Rust core API](ai-api.md#8-rust-core-open-eda-file-tools-core--plain-rust-no-python)
+The [Rust core API](ai-api.md#9-rust-core-open-eda-file-tools-core--plain-rust-no-python)
 also provides `def::scan_clock_nets_and_instances`, which streams placed
 bboxes and reads connections for selected regular clock nets in one pass.
 It uses LEF sizes when available and a square four-site marker from the

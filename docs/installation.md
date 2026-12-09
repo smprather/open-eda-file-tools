@@ -2,9 +2,9 @@
 
 `open-eda-file-tools` is a single Python project that installs all the
 libraries (`liberty_tools`, `lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`,
-`timing_data`)
+`spice_tools`, `timing_data`)
 and all command-line tools (`liberty-tools`, `liberty-format`, `liberty-view`,
-`lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`, `sta-tools`).
+`lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`, `sta-tools`, `spice-tools`).
 
 ## Prerequisites
 
@@ -63,6 +63,7 @@ uv run def-tools --version
 uv run sdc-tools --version
 uv run sta-tools --version
 uv run pex-tools --version
+uv run spice-tools --version
 ```
 
 All packages include `py.typed` markers and `.pyi` type stubs for static

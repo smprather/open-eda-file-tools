@@ -12,6 +12,7 @@ package and version:
 | `sta-tools` | Report timing-data roles and domains or export OTD windows. |
 | `sdc-tools` | Extract SDC clocks via a sandboxed Tcl >= 8.6 interpreter and trace clock-tree cells through DEF connectivity. |
 | `pex-tools` | Summarize SPEF/DSPF parasitics, compute capacitance histograms, and rank nets by capacitance. |
+| `spice-tools` | Print structural SPICE netlist summaries: subcircuits, ports, params, and instances (placeholder scope). |
 
 Every command supports `-h` / `--help` and `--version`.
 
@@ -197,3 +198,22 @@ pex-tools nets --spef design.spef [--top 20] [--mode auto|stream] [--threads N] 
 
 - `--mode auto` parses `*D_NET` and `*R_NET` blocks in parallel with Rayon. `--mode stream` buffers one net block at a time. The summary reads the header and totals in one pass in either mode.
 - SPEF `min:typ:max` triplets contribute their typical value. Malformed or missing required RC values report the net and record.
+
+---
+
+## `spice-tools`
+
+```bash
+spice-tools summary FILE [--dialect auto|hspice|ngspice|spectre|ltspice]
+spice-tools subckts FILE [--dialect D] [--output PATH]
+spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
+```
+
+Structural placeholder scope only (title, dialect, subcircuits, instances,
+directives; no hierarchy, include following, expression evaluation, or
+connectivity). See [`docs/spice.md`](spice.md).
+
+- `summary` prints `file`, `dialect`, `title`, `subckts`, `instances`, and `directives` (top-level counts).
+- `subckts` prints TSV `name`, `ports`, `params`, `instances`, `directives`, `line`; lists within a column are comma-joined.
+- `instances` prints TSV `subckt`, `name`, `type`, `nodes`, `model_or_value`, `params`, `line` for top-level instances, or one subcircuit's body with `--subckt NAME` (case-insensitive).
+- Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, or `simulator lang=`; `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped; a top-level `.end` stops the file.

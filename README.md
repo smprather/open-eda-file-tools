@@ -5,8 +5,8 @@
 # open-eda-file-tools
 
 Fast, Rust-backed readers for the files a digital chip design flow produces —
-Liberty, LEF, DEF, SDC and SPEF/DSPF — with a Python API and a command-line
-tool for each. One package, one version, one install.
+Liberty, LEF, DEF, SDC, SPEF/DSPF and SPICE netlists — with a Python API and a
+command-line tool for each. One package, one version, one install.
 
 | Format | Python package | Commands | Guide |
 | --- | --- | --- | --- |
@@ -16,6 +16,7 @@ tool for each. One package, one version, one install.
 | SDC `.sdc`, `.sdc.gz` | `sdc_tools` | `sdc-tools` | [docs/sdc.md](docs/sdc.md) |
 | OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `sta-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
 | SPEF / DSPF `.spef`, `.dspf` | `pex_tools` | `pex-tools` | [docs/pex.md](docs/pex.md) |
+| SPICE netlists `.sp`, `.cdl`, `.net`, `.cir` | `spice_tools` | `spice-tools` | [docs/spice.md](docs/spice.md) |
 
 The text-format readers accept plain or gzip-compressed input and detect
 compression from the file contents. Use conventional extensions where a
@@ -150,6 +151,19 @@ pex-tools nets --spef design.spef --top 20      # largest nets by capacitance
 Net blocks are parsed in parallel. Add `--mode stream` to hold one net block in
 memory at a time when the file is larger than you want to load.
 
+### SPICE netlists
+
+```bash
+spice-tools summary cells.cdl                     # dialect, title, counts
+spice-tools subckts cells.cdl                     # name, ports, params, counts, line
+spice-tools instances cells.cdl --subckt inv      # one subcircuit's instances
+```
+
+Structural placeholder scope: title, dialect, subcircuits, instances, and
+directives only — no hierarchy, includes, expressions, or connectivity. The
+grammar is the shared `spice-netlist-syntax` crate; this repository holds no
+SPICE grammar of its own.
+
 ### Putting them together
 
 The tools are built to chain. This produces a table of every placed instance
@@ -222,7 +236,7 @@ More numbers in [docs/def.md](docs/def.md#performance-and-cpu-use).
 | [docs/ai-api.md](docs/ai-api.md) | Single-page reference for agents: decision table, typed signatures, invariants, recipes |
 | [docs/cli.md](docs/cli.md) | Every command and option |
 | [docs/liberty.md](docs/liberty.md) | Liberty tables, units, writer, comparison, `when` filtering, viewer |
-| [docs/lef.md](docs/lef.md), [docs/def.md](docs/def.md), [docs/sdc.md](docs/sdc.md), [docs/pex.md](docs/pex.md) | Per-tool guides |
+| [docs/lef.md](docs/lef.md), [docs/def.md](docs/def.md), [docs/sdc.md](docs/sdc.md), [docs/pex.md](docs/pex.md), [docs/spice.md](docs/spice.md) | Per-tool guides |
 | [OTD overview](docs/otd-overview.md) · [Specification](docs/otd.md) · [Implementation notes](docs/otd-tools.md) | Open Timing Data exchange format, community review guide and project tools |
 | [docs/installation.md](docs/installation.md) | Prerequisites and install options |
 | [docs/tools.md](docs/tools.md) | How the project is organized and how to add a tool |
@@ -247,7 +261,8 @@ uv run ruff check .
 uv run ty check
 ```
 
-The Liberty, LEF, DEF, and SPEF/DSPF parsers live in `core/`. The Python
+The Liberty, LEF, DEF, and SPEF/DSPF parsers — and the SPICE structural model
+over the shared `spice-netlist-syntax` crate — live in `core/`. The Python
 packages at the repository root use the PyO3 extension in `src/`. The
 tests generate their LEF, DEF, and SDC inputs with `tests/gen/design_gen.py`. The large-file Liberty smoke tests run only when
 `generic80_ss_125c_1p116v_0p84v.lib` is present in the repository root.

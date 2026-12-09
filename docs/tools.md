@@ -12,6 +12,7 @@ command-line front ends:
 | OTD (`.otd`, `.otd.gz`) — open timing data, clock/data roles | `timing_data.otd`, `timing_data` | `sta-tools` | [Timing-data API](timing-data.md) · [OTD specification](otd.md) |
 | SDC (`.sdc`, `.sdc.gz`) | `sdc_tools` | `sdc-tools` | [`docs/sdc.md`](sdc.md) |
 | SPEF / DSPF (`.spef`, `.dspf`, `.gz`) | `pex_tools` | `pex-tools` | [`docs/pex.md`](pex.md) |
+| SPICE netlists (`.sp`, `.cdl`, `.net`, `.cir`, `.gz`) | `spice_tools` | `spice-tools` | [`docs/spice.md`](spice.md) |
 
 Text readers recognize gzip by its signature and read concatenated gzip
 members as one stream. Extension-based commands still use the filename to

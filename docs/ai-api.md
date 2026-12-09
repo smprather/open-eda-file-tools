@@ -1,10 +1,10 @@
 # AI Agent API & CLI Reference
 
 This document is the single-page reference for AI coding agents consuming
-`open-eda-file-tools`. It covers all five Python libraries (`liberty_tools`,
-`lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`) and all six command-line
-entry points (`liberty-tools`, `liberty-format`, `liberty-view`, `lef-tools`,
-`def-tools`, `sdc-tools`, `pex-tools`).
+`open-eda-file-tools`. It covers all six Python libraries (`liberty_tools`,
+`lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`, `spice_tools`) and all seven
+command-line entry points (`liberty-tools`, `liberty-format`, `liberty-view`,
+`lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`, `spice-tools`).
 
 Text-format readers detect gzip from the file contents. Commands that infer
 the input format or backend still use the filename to select the parser.
@@ -37,6 +37,7 @@ the input format or backend still use the filename to select the parser.
 | Summarize SPEF/DSPF parasitics or build capacitance histogram | `pex_tools.summaries(path)` / `pex_tools.histogram(path)` / `pex-tools` | `mode="auto"` (parallel Rayon) or `mode="stream"` (low-memory) | `list[PexSummary]` / `PexHistogram` |
 | Limit CPU use of the native readers | `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
+| Inspect SPICE netlist structure (title, subckts, instances) | `spice_tools.parse(path, dialect="auto")` / `spice-tools summary|subckts|instances FILE` | Structural placeholder only: no hierarchy, includes, expressions, or connectivity | `SpiceFile` / TSV |
 
 ---
 
@@ -668,12 +669,66 @@ for net in pex.nets:
     net.res -> list[pex_tools.PexRes]       # .id, .node1, .node2, .value, .ext
 ```
 
-## 8. Rust core (`open-eda-file-tools-core`) — plain Rust, no Python
+## 8. `spice_tools` — Exact Python API
+
+Structural placeholder only: title, dialect, subcircuits/ports/default
+params, top-level instances, and directives. No hierarchy, `.include`
+following, expression evaluation, connectivity, linting, or formatting.
+The grammar lives in the shared `spice-netlist-syntax` crate (pinned git
+dependency, vendored); there is no SPICE grammar in this repository.
+
+```python
+import spice_tools
+
+netlist = spice_tools.parse(path: str | Path, dialect: str = "auto") -> spice_tools.SpiceFile
+# dialect: "auto" (detect) | "hspice" | "ngspice" | "spectre" | "ltspice".
+# Plain or gzipped by content. Unreadable -> OSError; unknown dialect or
+# non-UTF-8 input -> ValueError.
+netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang=
+netlist.dialect -> str
+netlist.subckts() -> list[spice_tools.Subckt]   # file order, duplicates kept
+sub = netlist.subckt(name: str) -> spice_tools.Subckt   # case-insensitive; last declaration wins; KeyError if absent
+netlist.instances() -> list[spice_tools.Instance]       # top-level only
+netlist.directives() -> list[spice_tools.Directive]     # top-level only
+
+sub.name -> str
+sub.ports -> list[str]
+sub.params -> list[spice_tools.Param]        # .subckt header defaults
+sub.ends_name -> str | None                  # set only on mismatching .ends <name>
+sub.line -> int
+sub.instances() / sub.directives() / sub.statements()   # statements merges both by line
+
+inst.name -> str
+inst.kind -> str                             # uppercased first letter ("?" if not alphabetic)
+inst.positional -> list[str]                 # full card before first name=value; prefer over nodes
+inst.nodes -> list[str]                      # shared-parser heuristic (truncates 5-terminal MOS)
+inst.model_or_value -> str | None
+inst.params -> list[spice_tools.Param]
+inst.line -> int
+
+dir.name -> str                              # without the dot, lowercased
+dir.args -> list[str]
+dir.params -> list[spice_tools.Param]
+dir.line -> int
+
+param.name -> str                            # raw, never evaluated
+param.value -> str
+
+# .control/.endc and .protect/.unprotect interiors are skipped (boundary
+# cards kept as directives); a top-level .end is kept and stops the file.
+# A nested .subckt inside a body is a ValueError naming it and its line.
+# CLI: spice-tools summary FILE [--dialect D]
+#      spice-tools subckts FILE [--dialect D] [--output PATH]
+#      spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
+```
+
+## 9. Rust core (`open-eda-file-tools-core`) — plain Rust, no Python
 
 The repo is a Cargo workspace: the root `Cargo.toml` is the Python extension
 (`_native`), and `core/` is `open-eda-file-tools-core`, an **rlib** with no
 pyo3, Arrow or Parquet in its dependency graph (flate2/zlib-rs, hashbrown, memchr,
-rayon, quine-mc_cluskey only — builds fully offline from a vendored mirror,
+rayon, quine-mc_cluskey, and the std-only `spice-netlist-syntax` pinned git
+dependency only — builds fully offline from a vendored mirror,
 no C toolchain). Downstream Rust tools depend on it directly:
 
 ```toml
@@ -682,7 +737,10 @@ open-eda-file-tools-core = { git = "https://github.com/smprather/open-eda-file-t
 ```
 
 ```rust
-use open_eda_file_tools_core::{Error, def, lef, liberty, pex, sdc, threads};
+use open_eda_file_tools_core::{Error, def, lef, liberty, pex, sdc, spice, threads};
+
+// Structural SPICE model (title, dialect, subckts, instances, directives).
+let netlist = spice::parse_text(text, None)?;
 
 // DEF COMPONENTS -> instance bboxes in integer DBU, LEF SIZE/ORIGIN and
 // UNITS DISTANCE MICRONS honored. A failed row surfaces as the final

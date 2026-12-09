@@ -1,5 +1,7 @@
 //! The plain-Rust core of open-eda-file-tools: LEF, DEF, Liberty, SPEF,
-//! DSPF, and SDC readers with no pyo3, Arrow, or Parquet in scope.
+//! DSPF, SDC, and structural SPICE readers with no pyo3, Arrow, or
+//! Parquet in scope. (SPICE parsing itself lives in the shared
+//! `spice-netlist-syntax` crate; [`spice`] only maps its statement tree.)
 //!
 //! The Python extension (`open-eda-file-tools-native`, the `_native` module)
 //! wraps these types behind pyo3; nothing here requires Python.

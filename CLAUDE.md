@@ -28,12 +28,14 @@ core/src/def.rs             DEF scanner, bbox/net-shape/clock logic, cache (no A
 core/src/def/hierarchy.rs   Mapped multi-DEF hierarchy and top-level instance transforms
 core/src/lef/               Shared LEF/DEF tokenizer (`lexer.rs`) + cell LEF parser (`cell_lef.rs`)
 core/src/pex.rs             SPEF/DSPF parser, summaries, and per-net RC data
+core/src/spice.rs           SPICE structural model over `spice-netlist-syntax` (no grammar here)
 core/src/threads.rs         Process-wide CPU limit (`set_threads`)
 src/                        The `_native` cdylib (pyo3 shell over core):
 src/lib.rs                  Liberty pyclasses/pyfunctions + pymodule registration
 src/def.rs                  DEF pyclasses/pyfunctions + the Arrow/Parquet writer
 src/lef/                    LEF pyclasses/pyfunctions (python.rs)
 src/pex.rs                  SPEF/DSPF pyclasses and pyfunctions
+src/spice.rs                SPICE pyclasses and pyfunctions over core
 src/otd.rs                  OTD reader and Python bindings
 src/threads.rs              `set_threads`/`get_threads` pyfunctions over core
 liberty_tools/              Liberty Python wrapper and comparison module
@@ -43,7 +45,8 @@ lef_tools/                  Cell LEF Python package and `lef-tools` CLI
 def_tools/                  DEF Python package, `def-tools` CLI, SDC reader, IO configurator
 sdc_tools/                  SDC clock extraction, `sdc-tools` CLI (Tcl stub evaluator)
 pex_tools/                  SPEF/DSPF parser, `pex-tools` CLI
-tests/                      Unified pytest suite (Liberty, LEF, DEF, SDC, PEX, and `tests/gen/design_gen.py`)
+spice_tools/                SPICE structural reader, `spice-tools` CLI
+tests/                      Unified pytest suite (Liberty, LEF, DEF, SDC, PEX, SPICE, and `tests/gen/design_gen.py`)
 core/tests/                 Rust integration tests for the plain-Rust public API
 otd-design/                 Design workspace for the next OTD version (non-normative; `docs/otd.md` is the spec)
 docs/                       AI-agent and per-tool Markdown documentation (`docs/ai-api.md`, `docs/cli.md`, `docs/*.md`)
@@ -518,6 +521,48 @@ docs/pex/              format notes; MIT Parser-SPEF docs; `local/` is gitignore
   tokens stay as written.
 - **Physical (`*D_PNET`/`*R_PNET`) and reduced-RSPF sections are skipped**;
   they are not silently interpreted as electrical nets.
+
+## SPICE package (`spice_tools/`)
+
+`spice_tools` reads SPICE-family netlists at placeholder scope:
+
+```
+core/src/spice.rs    structural model over `spice-netlist-syntax` (title, dialect,
+                     subckts/ports/params, instances, directives)
+src/spice.rs         SPICE pyclasses and pyfunctions
+spice_tools/         Python wrapper and `spice-tools` CLI
+docs/spice/          reference notes (sources referenced, not copied)
+```
+
+### Key behaviors to preserve
+
+- **No SPICE grammar in this repository.** Tokenizing, continuations,
+  comments, dialect detection, and statement parsing live in the shared
+  `spice-netlist-syntax` crate (extracted from `spice-netlist-ls`, MIT,
+  pinned by git revision and vendored under `vendor/cargo`). `core`
+  only maps its statement tree; if the shared crate cannot be used,
+  SPICE support waits — never vendor a copy of the parser into
+  `core/src`.
+- **Placeholder scope only:** title, dialect, subckts/ports/default
+  params, top-level instances, directives. No hierarchy resolution,
+  `.include` following, expression evaluation, connectivity, linting,
+  or formatting. Values stay exactly as written.
+- **The wrapper owns the title rule.** The first content statement is
+  the title unless its first physical line starts with `.`, `*`, `//`,
+  `+`, or `simulator lang=` (a flat deck's first card is its title, as
+  in a simulator). `.control`/`.endc` and `.protect`/`.unprotect`
+  interiors are skipped (boundaries kept as directives); a top-level
+  `.end` is kept and stops the file.
+- **Top-level lists are top-level only.** `SpiceFile.instances()` /
+  `directives()` never flatten subckt bodies; nested directives belong
+  to their subckt. A nested `.subckt` inside a body is an error naming
+  it. Duplicate subckt names are kept; `subckt(name)` is
+  case-insensitive and returns the last declaration.
+- **`positional` is the full card.** `nodes`/`model_or_value` keep the
+  shared parser's formatter heuristic (it truncates a five-terminal MOS
+  to four nodes); `positional` keeps every token before the first
+  `name=value`. Compact `name=value` param tokens are split at the
+  first `=` during conversion.
 
 ## Liberty spec reference
 
