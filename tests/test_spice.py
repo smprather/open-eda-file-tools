@@ -111,3 +111,34 @@ def test_gzip_input(tmp_path):
     path = tmp_path / "cell.sp.gz"
     path.write_bytes(gzip.compress(FIXTURE.encode()))
     assert spice_tools.parse(path).subckt("inv").name == "inv"
+
+
+def test_cli_subckts_prints_inv(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    result = CliRunner().invoke(main, ["subckts", str(write_netlist(tmp_path))])
+    assert result.exit_code == 0
+    assert "inv" in result.output
+    assert "a,y,vdd,vss" in result.output
+
+
+def test_cli_summary_counts(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    result = CliRunner().invoke(main, ["summary", str(write_netlist(tmp_path))])
+    assert result.exit_code == 0
+    assert "subckts: 1" in result.output
+
+
+def test_cli_instances_filters_subckt(tmp_path):
+    from click.testing import CliRunner
+    from spice_tools.cli import main
+
+    result = CliRunner().invoke(
+        main, ["instances", str(write_netlist(tmp_path)), "--subckt", "inv"]
+    )
+    assert result.exit_code == 0
+    assert "M1" in result.output
+    assert "X1" not in result.output

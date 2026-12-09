@@ -1,7 +1,7 @@
 [project]
 name = "open-eda-file-tools"
 version = "2026.11.20"
-description = "Fast Rust-backed Liberty, LEF, and DEF parsers and CLI tools"
+description = "Fast Rust-backed Liberty, LEF, DEF, and SPICE parsers and CLI tools"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -21,6 +21,7 @@ lef-tools = "lef_tools.cli:main"
 def-tools = "def_tools.cli:main"
 sdc-tools = "sdc_tools.cli:main"
 sta-tools = "timing_data.cli:main"
+spice-tools = "spice_tools.cli:main"
 
 [build-system]
 requires = ["maturin>=1.8,<2"]
@@ -49,6 +50,8 @@ include = [
   "sdc_tools/py.typed",
   "pex_tools/*.py",
   "pex_tools/py.typed",
+  "spice_tools/*.py",
+  "spice_tools/py.typed",
 ]
 exclude = [
   "*.def",
