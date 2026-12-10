@@ -6,11 +6,14 @@ install them normally with `uv` or `pip`.
 
 ## Vendored Rust crates
 
-`vendor/cargo/` holds every crate the native extension needs (pyo3,
-flate2/zlib-rs, rayon, arrow/parquet with zstd, quine-mc_cluskey for boolean
-minimization, and their transitive deps). `.cargo/config.toml` redirects
-crates.io to that directory, so `cargo` / `maturin` never reach the network for
-crates.
+`vendor/cargo/` holds every registry crate the native extension needs
+(pyo3, flate2/zlib-rs, rayon, arrow/parquet with zstd, quine-mc_cluskey
+for boolean minimization, and their transitive deps). The one exception
+is `spice-netlist-syntax`: that crate is maintained in tree at
+`crates/spice-netlist-syntax` and `core` depends on it by path, so
+SPICE builds need no registry index at all. `.cargo/config.toml`
+redirects crates.io to `vendor/cargo`, so `cargo` / `maturin` never
+reach the network for crates.
 
 A single Rust crate (`open-eda-file-tools-native` in the root `Cargo.toml`)
 builds `liberty_tools._native`, which provides the native backends for
@@ -43,11 +46,12 @@ builds the Rust crate and wheel offline; keep it green when touching `Cargo.toml
 
 ### Workspace layout: the extension and the plain-Rust core
 
-The repo is a Cargo workspace with two crates:
+The repo is a Cargo workspace with three crates:
 
 | Crate | Manifest | Kind | Depends on |
 | --- | --- | --- | --- |
-| `open-eda-file-tools-core` | `core/Cargo.toml` | `rlib` | flate2 (zlib-rs), memchr, rayon, hashbrown, quine-mc_cluskey — **no pyo3, no Arrow/Parquet, no C toolchain** |
+| `spice-netlist-syntax` | `crates/spice-netlist-syntax/Cargo.toml` | `rlib` | std only; local path crate, **not** in `vendor/cargo` |
+| `open-eda-file-tools-core` | `core/Cargo.toml` | `rlib` | flate2 (zlib-rs), memchr, rayon, hashbrown, quine-mc_cluskey, `spice-netlist-syntax` by path — **no pyo3, no Arrow/Parquet, no C toolchain** |
 | `open-eda-file-tools-native` | `Cargo.toml` (root) | `cdylib` `_native` | core + pyo3, arrow, parquet (zstd → zstd-sys → a C compiler) |
 
 The core crate implements the LEF, DEF, Liberty, SPEF, DSPF, and SDC
@@ -55,13 +59,17 @@ readers. SDC evaluation calls system Tcl 8.6 or newer. The root crate
 builds the Python extension around those readers.
 Maturin builds the root manifest (default discovery), so `pyproject.toml`
 and `run_example_offline.sh` are unchanged. For a pure-Rust consumer on an
-air-gapped host, depend on the core crate via a git/path reference and
-`cargo vendor` its (already-minimal) tree; the C compiler requirement
-applies only to the wheel/Parquet path.
+air-gapped host, depend on the core crate via a git/path reference to
+this repository (the `../crates/spice-netlist-syntax` path dependency
+resolves inside the same checkout) and `cargo vendor` its
+(already-minimal) registry tree; the C compiler requirement applies
+only to the wheel/Parquet path.
 
 ### What is vendored and what the environment supplies
 
-`vendor/cargo/` plus `Cargo.lock` contain every Rust **package dependency**.
+`vendor/cargo/` plus `Cargo.lock` contain every Rust **registry**
+dependency. `spice-netlist-syntax` is the sole exception: it is a path
+crate in `crates/`, so it needs neither the vendor tree nor the index.
 No compiler or interpreter is vendored: an offline workstation provides those
 (Engineering Loadout does; see below).
 

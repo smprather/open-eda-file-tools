@@ -2,9 +2,10 @@
 //! and directives of one plain or gzipped SPICE-family file.
 //!
 //! This module contains no SPICE grammar. Tokenizing, continuations,
-//! comments and dialect detection come from the `spice-netlist-syntax`
-//! crate shared with `spice-netlist-ls`; this module only maps its
-//! statement tree onto the owned model below. Hierarchy resolution,
+//! comments and dialect detection come from the local
+//! `crates/spice-netlist-syntax` path crate (extracted from
+//! `spice-netlist-ls`); this module only maps its statement tree onto
+//! the owned model below. Hierarchy resolution,
 //! `.include` following, expression evaluation and connectivity are
 //! deliberately out of scope: values stay exactly as written.
 

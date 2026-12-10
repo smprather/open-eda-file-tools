@@ -2,10 +2,11 @@
 
 Reads one plain or gzipped SPICE-family file into title, dialect,
 subcircuits (ports and default parameters), top-level instances, and
-directives. This is a view over the shared ``spice-netlist-syntax``
-parser, not an interpretation layer: there is no hierarchy resolution,
-``.include`` following, expression evaluation, connectivity, linting, or
-formatting, and this repository contains no SPICE grammar of its own.
+directives. This is a view over the local ``spice-netlist-syntax``
+parser in ``crates/spice-netlist-syntax``, not an interpretation layer:
+there is no hierarchy resolution, ``.include`` following, expression
+evaluation, connectivity, linting, or formatting. The grammar itself
+lives in that crate, not in this package.
 """
 
 from __future__ import annotations

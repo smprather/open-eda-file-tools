@@ -1,3 +1,8 @@
+# Local stash of the spice-netlist-syntax crate (extracted from
+# spice-netlist-ls, MIT). This copy is the one open-eda-file-tools builds;
+# it is a path dependency, not a crates.io dependency, so offline and
+# air-gapped builds never need the registry index for SPICE. The separate
+# crates.io publication remains the upstream for spice-netlist-ls.
 [package]
 name = "spice-netlist-syntax"
 version = "0.1.0"

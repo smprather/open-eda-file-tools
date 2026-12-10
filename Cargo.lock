@@ -911,8 +911,6 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "spice-netlist-syntax"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af0398bfb692fea261f9b887d4c7fd24eafdd7f9d8e2e709bce860b4540d5177"
 
 [[package]]
 name = "syn"

@@ -18,6 +18,7 @@ hashbrown = { version = "0.17", default-features = false }
 memchr = "2.8"
 rayon = "1.11"
 quine-mc_cluskey = "0.2.4"
-# Std-only SPICE syntax layer shared with spice-netlist-ls (same author, MIT);
-# crates.io crate vendored under vendor/cargo (see .cargo/config.toml).
-spice-netlist-syntax = "0.1.0"
+# Std-only SPICE syntax layer, originally extracted from spice-netlist-ls
+# (MIT, same author). Maintained in-tree at crates/spice-netlist-syntax as a
+# path dependency, so SPICE builds need no crates.io index or download.
+spice-netlist-syntax = { path = "../crates/spice-netlist-syntax" }

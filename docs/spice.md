@@ -7,14 +7,15 @@ instances, and directives. This is a deliberately small placeholder
 slice — enough to answer "what subcircuits and instances are in this
 file?" and no more.
 
-This repository contains **no SPICE grammar**. Tokenizing,
-continuations, comments, and dialect detection live in the shared
+Tokenizing, continuations, comments, and dialect detection live in the
 [`spice-netlist-syntax`](https://github.com/smprather/spice-netlist-ls)
 crate (extracted from the `spice-netlist-ls` formatter/language server,
-same author, MIT), which `core` depends on from crates.io,
-vendored under `vendor/cargo` for offline builds. `core/src/spice.rs`
-only maps the shared parser's statement tree onto owned records, and
-the pyo3 layer in `src/spice.rs` only exposes that model.
+same author, MIT), which this repository now maintains in tree at
+`crates/spice-netlist-syntax`. `core` depends on it by path, not from
+crates.io, so SPICE builds need no registry index. Every other crate
+still comes from `vendor/cargo`. `core/src/spice.rs` only maps the
+parser's statement tree onto owned records, and the pyo3 layer in
+`src/spice.rs` only exposes that model.
 
 ## Python API
 

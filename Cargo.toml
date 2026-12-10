@@ -1,5 +1,5 @@
 [workspace]
-members = ["core"]
+members = ["core", "crates/spice-netlist-syntax"]
 resolver = "3"
 
 [workspace.package]

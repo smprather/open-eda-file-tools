@@ -12,11 +12,20 @@ statement parsing into a small IR (`File`/`Stmt`/`Subckt`/`Instance`/
 `Directive`/`Param`). No simulation, expression evaluation, or
 formatting lives here.
 
+## Local stash
+
+This copy lives in `crates/spice-netlist-syntax` in the
+`open-eda-file-tools` repository and is maintained there. `core` depends
+on it by path, so building SPICE support needs no crates.io index or
+download. The crates.io publication of the same crate remains the
+upstream consumed by `spice-netlist-ls`; fixes made here are not
+automatically published there.
+
 ## Use
 
 ```toml
 [dependencies]
-spice-netlist-syntax = "0.1.0"
+spice-netlist-syntax = { path = "crates/spice-netlist-syntax" }
 ```
 
 ```rust
