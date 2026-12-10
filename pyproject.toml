@@ -22,6 +22,7 @@ def-tools = "def_tools.cli:main"
 sdc-tools = "sdc_tools.cli:main"
 sta-tools = "timing_data.cli:main"
 spice-tools = "spice_tools.cli:main"
+waveform-tools = "waveform_tools.cli:main"
 
 [build-system]
 requires = ["maturin>=1.8,<2"]
@@ -52,6 +53,8 @@ include = [
   "pex_tools/py.typed",
   "spice_tools/*.py",
   "spice_tools/py.typed",
+  "waveform_tools/*.py",
+  "waveform_tools/py.typed",
 ]
 exclude = [
   "*.def",

@@ -2,6 +2,7 @@ pub mod def;
 pub mod lef;
 mod liberty_data;
 mod liberty_rows;
+pub mod nutmeg;
 pub mod otd;
 pub mod pex;
 mod sdc;
@@ -1993,6 +1994,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     otd::register(m)?;
     sdc::register(m)?;
     spice::register(m)?;
+    nutmeg::register(m)?;
     Ok(())
 }
 struct TableFilters<'a> {

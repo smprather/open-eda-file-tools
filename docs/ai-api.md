@@ -38,6 +38,7 @@ the input format or backend still use the filename to select the parser.
 | Limit CPU use of the native readers | `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
 | Inspect SPICE netlist structure (title, subckts, instances) | `spice_tools.parse(path, dialect="auto")` / `spice-tools summary|subckts|instances FILE` | Structural placeholder only: no hierarchy, includes, expressions, or connectivity | `SpiceFile` / TSV |
+| Read nutmeg simulation output and measure series | `waveform_tools.parse(path)` / `waveform-tools summary|variables|measure FILE` | `series.through(threshold, direction="cross", start=, stop=)`; no event raises `NoEventError` (a `LookupError`), other failures `ValueError` | `NutmegFile` / key-value lines |
 
 ---
 
@@ -674,8 +675,9 @@ for net in pex.nets:
 Structural placeholder only: title, dialect, subcircuits/ports/default
 params, top-level instances, and directives. No hierarchy, `.include`
 following, expression evaluation, connectivity, linting, or formatting.
-The grammar lives in the shared `spice-netlist-syntax` crate (crates.io,
-vendored here); there is no SPICE grammar in this repository.
+The grammar lives in `crates/spice-netlist-syntax`, a local path crate
+maintained in this repository, so SPICE builds need no crates.io index.
+All other crates come from `vendor/cargo`.
 
 ```python
 import spice_tools
@@ -724,14 +726,67 @@ param.value -> str
 #      spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
 ```
 
-## 9. Rust core (`open-eda-file-tools-core`) — plain Rust, no Python
+## 9. `waveform_tools` — Exact Python API
+
+Nutmeg (ngspice raw) simulation output: plots of variables against a
+sweep axis (time or frequency), ASCII or `Binary:` (little-endian
+doubles), real or complex, every plot kept in file order. This is
+simulation output data, not SPICE netlists; the packages are separate.
+
+```python
+import waveform_tools
+
+waveform = waveform_tools.parse(path: str | Path) -> waveform_tools.NutmegFile
+# Unreadable -> OSError; malformed -> ValueError naming plot and location.
+waveform.title -> str | None        # first plot's Title:
+waveform.date -> str | None         # first plot's Date:
+waveform.plots() -> list[waveform_tools.NutmegPlot]   # file order, all kept
+plot = waveform.plot(selector: int | str) -> waveform_tools.NutmegPlot
+# int: 0 <= i < len else IndexError (no negatives, no bool -> TypeError).
+# str: plot name, last match wins; KeyError if absent.
+
+plot.name -> str                    # Plotname:
+plot.complex -> bool                # Flags: complex
+plot.points -> int
+plot.variables() -> list[waveform_tools.NutmegVariable]   # duplicates kept
+series = plot.variable(name: str) -> waveform_tools.NutmegSeries
+# last exact match wins; KeyError if absent. plot.series(index) also exists.
+
+variable.name -> str
+variable.kind -> str                # type word as written (voltage, time, ...)
+
+series.name / series.kind / series.axis_name -> str     # properties
+series.values() -> list[float | complex]                # point order, as written
+series.axis_values() -> list[float]                     # first variable (real parts if complex)
+series.value_at(x: float) -> float | complex            # linear interpolation; outside axis -> ValueError
+series.through(threshold, direction="cross", start=None, stop=None) -> float
+# first crossing in [start, stop]; direction "rise"|"fall"|"cross" (slope dy/dx).
+# No event -> waveform_tools.NoEventError (subclass of LookupError, not ValueError).
+series.through_all(threshold, direction="cross", start=None, stop=None) -> list[float]
+# every crossing in file point order; [] when none (never raises for no-event).
+series.minimum() / series.maximum() -> float            # real series only
+series.first() / series.last() -> float | complex       # as written
+series.magnitude() -> NutmegSeries                      # complex series only
+
+# Crossing = sign change of y-threshold; exact hits count once at that x;
+# flat-on-threshold and tangent touches are not crossings.
+# Axis must be finite and strictly monotonic; complex axis uses real parts
+# and any nonzero imaginary part -> ValueError. Unknown direction -> ValueError.
+# CLI: waveform-tools summary FILE
+#      waveform-tools variables FILE [--plot INDEX_OR_NAME]
+#      waveform-tools measure FILE VARIABLE [--plot S] (--at X | --through T [--direction D] [--from X] [--to Y] | --min | --max)
+# Multi-plot files need --plot for variables/measure (integer tried before name).
+```
+
+## 10. Rust core (`open-eda-file-tools-core`) — plain Rust, no Python
 
 The repo is a Cargo workspace: the root `Cargo.toml` is the Python extension
 (`_native`), and `core/` is `open-eda-file-tools-core`, an **rlib** with no
 pyo3, Arrow or Parquet in its dependency graph (flate2/zlib-rs, hashbrown, memchr,
-rayon, quine-mc_cluskey, and the std-only `spice-netlist-syntax` crates.io
-dependency only — builds fully offline from a vendored mirror,
-no C toolchain). Downstream Rust tools depend on it directly:
+rayon, quine-mc_cluskey, and the std-only local `crates/spice-netlist-syntax`
+path crate only — builds fully offline from a vendored mirror plus the
+in-tree SPICE crate, with no registry index and no C toolchain).
+Downstream Rust tools depend on it directly:
 
 ```toml
 [dependencies]

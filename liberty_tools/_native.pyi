@@ -564,6 +564,60 @@ def parse_spice(
     path: _StrPath, dialect: str | None = None
 ) -> SpiceFile: ...
 
+class NoEventError(LookupError):
+    """No threshold-crossing event exists in the measured window."""
+
+@final
+class NutmegVariable:
+    name: str
+    kind: str
+
+@final
+class NutmegSeries:
+    name: str
+    kind: str
+    axis_name: str
+    def values(self) -> list[float | complex]: ...
+    def axis_values(self) -> list[float]: ...
+    def value_at(self, x: float) -> float | complex: ...
+    def through(
+        self,
+        threshold: float,
+        direction: str = "cross",
+        start: float | None = None,
+        stop: float | None = None,
+    ) -> float: ...
+    def through_all(
+        self,
+        threshold: float,
+        direction: str = "cross",
+        start: float | None = None,
+        stop: float | None = None,
+    ) -> list[float]: ...
+    def minimum(self) -> float: ...
+    def maximum(self) -> float: ...
+    def first(self) -> float | complex: ...
+    def last(self) -> float | complex: ...
+    def magnitude(self) -> NutmegSeries: ...
+
+@final
+class NutmegPlot:
+    name: str
+    complex: bool
+    points: int
+    def variables(self) -> list[NutmegVariable]: ...
+    def variable(self, name: str) -> NutmegSeries: ...
+    def series(self, index: int) -> NutmegSeries: ...
+
+@final
+class NutmegFile:
+    title: str | None
+    date: str | None
+    def plots(self) -> list[NutmegPlot]: ...
+    def plot(self, selector: int | str) -> NutmegPlot: ...
+
+def parse_nutmeg(path: _StrPath) -> NutmegFile: ...
+
 def parse_pex(
     path: _StrPath, keep_entries: bool = True, mode: str = "auto"
 ) -> PexFile: ...

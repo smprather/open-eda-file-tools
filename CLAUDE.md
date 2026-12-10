@@ -15,6 +15,11 @@ libraries and command-line tools under the `open-eda-file-tools` umbrella:
   interpreter with stubbed SDC commands.
 - `pex_tools` — SPEF/DSPF parasitic parser (`pex-tools`), parallel net-block
   parsing with a streaming low-memory mode.
+- `spice_tools` — structural SPICE netlist reader (`spice-tools`), placeholder
+  scope over the local `crates/spice-netlist-syntax` grammar crate.
+- `waveform_tools` — waveform file readers (`waveform-tools`); starts with
+  nutmeg (ngspice raw) output and series measurements. Future formats join
+  as sibling readers with their own storage.
 
 ## Repository Layout
 
@@ -29,13 +34,16 @@ core/src/def/hierarchy.rs   Mapped multi-DEF hierarchy and top-level instance tr
 core/src/lef/               Shared LEF/DEF tokenizer (`lexer.rs`) + cell LEF parser (`cell_lef.rs`)
 core/src/pex.rs             SPEF/DSPF parser, summaries, and per-net RC data
 core/src/spice.rs           SPICE structural model over `spice-netlist-syntax` (no grammar here)
+core/src/nutmeg.rs          Nutmeg (ngspice raw) parser and analog series measurements
 core/src/threads.rs         Process-wide CPU limit (`set_threads`)
+crates/spice-netlist-syntax/  Local SPICE grammar crate (path dependency; our stash, see SPICE section)
 src/                        The `_native` cdylib (pyo3 shell over core):
 src/lib.rs                  Liberty pyclasses/pyfunctions + pymodule registration
 src/def.rs                  DEF pyclasses/pyfunctions + the Arrow/Parquet writer
 src/lef/                    LEF pyclasses/pyfunctions (python.rs)
 src/pex.rs                  SPEF/DSPF pyclasses and pyfunctions
 src/spice.rs                SPICE pyclasses and pyfunctions over core
+src/nutmeg.rs               Nutmeg pyclasses, `parse_nutmeg`, and `NoEventError`
 src/otd.rs                  OTD reader and Python bindings
 src/threads.rs              `set_threads`/`get_threads` pyfunctions over core
 liberty_tools/              Liberty Python wrapper and comparison module
@@ -46,6 +54,7 @@ def_tools/                  DEF Python package, `def-tools` CLI, SDC reader, IO 
 sdc_tools/                  SDC clock extraction, `sdc-tools` CLI (Tcl stub evaluator)
 pex_tools/                  SPEF/DSPF parser, `pex-tools` CLI
 spice_tools/                SPICE structural reader, `spice-tools` CLI
+waveform_tools/             Waveform readers and measurements, `waveform-tools` CLI (nutmeg first)
 tests/                      Unified pytest suite (Liberty, LEF, DEF, SDC, PEX, SPICE, and `tests/gen/design_gen.py`)
 core/tests/                 Rust integration tests for the plain-Rust public API
 otd-design/                 Design workspace for the next OTD version (non-normative; `docs/otd.md` is the spec)
@@ -297,7 +306,10 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   `tests/gen/design_gen.py`; assertions compare against the generator's
   `manifest.json`, never against values recomputed in the test — a parser bug
   and a generator bug must not cancel out. Details in
-  `docs/test-collateral.md`.
+  `docs/test-collateral.md`. One exception: the tiny ngspice-generated
+  nutmeg files under `tests/fixtures/nutmeg/` (decks kept beside them)
+  are committed collateral, because real simulator output is the
+  conformance target for that reader.
 - **Two fixture kinds are not interchangeable.** Inline synthetic DEF/LEF
   written to `tmp_path` for one construct; generated designs for scale, cell
   mix and section proportions. `tests/test_real_world_def.py` and
@@ -382,7 +394,7 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   runs rayon work installs itself (`parse_components`, `render_rows`,
   `process_net_record_batch`, ...) with no cost when the caller already did.
 - **The core crate has three visibility tiers.** Documented API (plain `pub`,
-  listed in `docs/ai-api.md` section 8); items the bindings use but that are
+  listed in `docs/ai-api.md` section 10); items the bindings use but that are
   not supported API (`#[doc(hidden)] pub`, free to change in any release); and
   everything else, `pub(crate)` or private. A new item starts in the third
   tier; promote it only when the bindings or the documented API need it, and
@@ -529,6 +541,8 @@ docs/pex/              format notes; MIT Parser-SPEF docs; `local/` is gitignore
 ```
 core/src/spice.rs    structural model over `spice-netlist-syntax` (title, dialect,
                      subckts/ports/params, instances, directives)
+crates/spice-netlist-syntax/  SPICE grammar (tokenizer, parser, IR, dialect
+                     detection); local path crate, maintained in-tree
 src/spice.rs         SPICE pyclasses and pyfunctions
 spice_tools/         Python wrapper and `spice-tools` CLI
 docs/spice/          reference notes (sources referenced, not copied)
@@ -536,13 +550,18 @@ docs/spice/          reference notes (sources referenced, not copied)
 
 ### Key behaviors to preserve
 
-- **No SPICE grammar in this repository.** Tokenizing, continuations,
-  comments, dialect detection, and statement parsing live in the shared
-  `spice-netlist-syntax` crate (extracted from `spice-netlist-ls`, MIT,
-  published on crates.io and vendored here under `vendor/cargo`). `core`
-  only maps its statement tree; if the shared crate cannot be used,
-  SPICE support waits — never vendor a copy of the parser into
-  `core/src`.
+- **SPICE grammar lives in our own stash.** Tokenizing, continuations,
+  comments, dialect detection, and statement parsing live in
+  `crates/spice-netlist-syntax` (extracted from `spice-netlist-ls`, MIT;
+  originally published on crates.io as `0.1.0` by the same author).
+  `core` depends on it by path, never by registry version, so SPICE
+  builds need no crates.io index or download — deployment machines may
+  have no index access at all. Every other crate stays vendored under
+  `vendor/cargo` via `.cargo/config.toml`. `core` only maps the local
+  crate's statement tree, so grammar fixes go in
+  `crates/spice-netlist-syntax`, not `core/src/spice.rs`. Fixes made
+  here are not automatically in the crates.io publication or in
+  `spice-netlist-ls`.
 - **Placeholder scope only:** title, dialect, subckts/ports/default
   params, top-level instances, directives. No hierarchy resolution,
   `.include` following, expression evaluation, connectivity, linting,
@@ -568,6 +587,65 @@ docs/spice/          reference notes (sources referenced, not copied)
   names are lowercased during conversion; `//` lines, orphan `+`
   continuations, and `simulator lang` headers are not records; an
   unterminated `.control`/`.protect` block is an error.
+
+## Waveform package (`waveform_tools/`)
+
+`waveform_tools` reads waveform files: signal values against time or
+frequency. It starts with nutmeg (ngspice raw output). It is not part
+of `spice_tools`: netlists are structure, waveform files are measured
+values, and the packages stay separate.
+
+```
+core/src/nutmeg.rs   nutmeg parser (ASCII header, Values:/Binary:) and series measurements
+src/nutmeg.rs        Nutmeg pyclasses, parse_nutmeg, NoEventError (bindings delegate to core)
+waveform_tools/      Python wrapper and `waveform-tools` CLI
+docs/waveform/       reference notes (sources referenced, not copied)
+```
+
+### Key behaviors to preserve
+
+- **Modern hybrid layout only.** ASCII header, then ASCII `Values:` or a
+  `Binary:` section of little-endian doubles, real or complex, with
+  every plot section kept in file order. The 1986 pure-binary struct
+  format is malformed input here, not a supported variant. `Command:`
+  header lines are skipped and never executed.
+- **Counts are validated before allocation.** `No. Variables` and
+  `No. Points` are cross-checked against the variables and values
+  actually present, indices must be sequential, and binary length is
+  checked with checked multiplication. A huge claimed count against a
+  tiny file is a named error, never a huge allocation. Values stay
+  exactly as written; no resampling or unit conversion.
+- **One series per variable, axis is the first variable.** Measurements
+  validate the axis at measure time (finite, strictly monotonic in
+  either direction). For a complex plot the axis is the real parts of
+  the first variable, and any nonzero axis imaginary part makes
+  measurements raise rather than be silently ignored.
+- **`through` is one measurement with direction and window.**
+  `through(threshold, direction="cross", start=None, stop=None)` finds
+  the first sign change of `value - threshold` in the window;
+  `through_all` returns every one in file point order. Direction is
+  the slope dy/dx (`"rise"` / `"fall"` / `"cross"`), so it stays
+  correct on a decreasing axis. Exact threshold hits count once;
+  flat runs and tangent touches are not crossings. `value_at` never
+  clamps or extrapolates.
+- **No-event is typed, not a silent None.** Core `through` returns
+  `Ok(None)` for no event and `Err` when the search cannot be made.
+  Python maps `None` to `waveform_tools.NoEventError`, a `LookupError`
+  subclass (not `ValueError`); `through_all` returns `[]`. The CLI
+  fails non-zero with no traceback. Never print a guessed position.
+- **Duplicates are kept, lookup returns the last match.** Plot and
+  variable lists keep every duplicate in file order; `plot(name)` and
+  `variable(name)` return the last match, as `spice_tools.subckt()`
+  and LEF duplicate macros do.
+- **Real ngspice collateral is committed.** `tests/fixtures/nutmeg/`
+  holds ngspice-generated `.raw` files (ASCII twin, binary twin, and a
+  complex AC sweep) with the generating decks beside them. Tests
+  assert analytic circuit behavior with tolerances, never exact
+  header bytes. Provenance and hashes live in `docs/test-collateral.md`.
+- **Future formats do not share this container.** VCD/FST-style event
+  streams will be sibling readers under `waveform_tools` with their
+  own core modules and types. Dense analog series (`Values`) must
+  never absorb value-change events, or vice versa.
 
 ## Liberty spec reference
 

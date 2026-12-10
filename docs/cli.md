@@ -13,6 +13,7 @@ package and version:
 | `sdc-tools` | Extract SDC clocks via a sandboxed Tcl >= 8.6 interpreter and trace clock-tree cells through DEF connectivity. |
 | `pex-tools` | Summarize SPEF/DSPF parasitics, compute capacitance histograms, and rank nets by capacitance. |
 | `spice-tools` | Print structural SPICE netlist summaries: subcircuits, ports, params, and instances (placeholder scope). |
+| `waveform-tools` | Summarize nutmeg simulation output, list its variables, and measure series (value at a position, threshold crossings, extrema). |
 
 Every command supports `-h` / `--help` and `--version`.
 
@@ -217,3 +218,21 @@ connectivity). See [`docs/spice.md`](spice.md).
 - `subckts` prints TSV `name`, `ports`, `params`, `instances`, `directives`, `line`; lists within a column are comma-joined.
 - `instances` prints TSV `subckt`, `name`, `type`, `nodes`, `model_or_value`, `params`, `line` for top-level instances, or one subcircuit's body with `--subckt NAME` (case-insensitive).
 - Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, or `simulator lang`; `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped (unterminated block is an error); a top-level `.end` stops the file. Parse errors, a missing `--subckt`, and unwritable `--output` paths exit 1 with a one-line `Error:` message, no traceback.
+
+---
+
+## `waveform-tools`
+
+```bash
+waveform-tools summary FILE
+waveform-tools variables FILE [--plot INDEX_OR_NAME]
+waveform-tools measure FILE VARIABLE [--plot S] [--at X | --through T [--direction rise|fall|cross] [--from X] [--to Y] | --min | --max]
+```
+
+Nutmeg (ngspice raw) simulation output. See [`docs/waveform.md`](waveform.md).
+
+- `summary` prints `file`, `title`, `plots`, and one `plot[i]:` line per plot with name, `flags=`, `variables=`, and `points=`.
+- `variables` prints TSV `index`, `name`, `type` for the selected plot.
+- `measure` requires exactly one of `--at`, `--through`, `--min`, or `--max`. `--through` searches the `[--from, --to]` window (axis ends by default) for the first crossing in `--direction` (default `cross`, either slope) and prints `crossing: <axis value>`.
+- `--plot` accepts an integer index (tried first) or a plot name. Multi-plot files require it for `variables` and `measure`; a single-plot file needs none.
+- A `--through` with no event in the window, an unknown plot or variable, an out-of-range `--at`, and malformed files exit 1 with a one-line `Error:` message, no traceback. No-event is a failure, never a printed guess.

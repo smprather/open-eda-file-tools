@@ -17,6 +17,7 @@ command-line tool for each. One package, one version, one install.
 | OTD `.otd` and plug-in timing formats | `timing_data`, `timing_data.otd` | `sta-tools` | [Timing-data API](docs/timing-data.md) · [OTD specification](docs/otd.md) |
 | SPEF / DSPF `.spef`, `.dspf` | `pex_tools` | `pex-tools` | [docs/pex.md](docs/pex.md) |
 | SPICE netlists `.sp`, `.cdl`, `.net`, `.cir` | `spice_tools` | `spice-tools` | [docs/spice.md](docs/spice.md) |
+| Nutmeg simulation output `.raw` | `waveform_tools` | `waveform-tools` | [docs/waveform.md](docs/waveform.md) |
 
 The text-format readers accept plain or gzip-compressed input and detect
 compression from the file contents. Use conventional extensions where a
@@ -25,7 +26,7 @@ command selects the input format from the filename.
 Rust applications can use `open-eda-file-tools-core` from the `core/`
 workspace member. It includes targeted LEF, Liberty, and DEF readers
 and clock-tree tracing from SDC without a Python runtime.
-[Rust API guide](docs/ai-api.md#8-rust-core-open-eda-file-tools-core--plain-rust-no-python)
+[Rust API guide](docs/ai-api.md#10-rust-core-open-eda-file-tools-core--plain-rust-no-python)
 
 **Using this from an AI coding agent?** Read [docs/ai-api.md](docs/ai-api.md)
 first. It is a single page with a task-to-entry-point table, every typed
@@ -161,8 +162,23 @@ spice-tools instances cells.cdl --subckt inv      # one subcircuit's instances
 
 Structural placeholder scope: title, dialect, subcircuits, instances, and
 directives only — no hierarchy, includes, expressions, or connectivity. The
-grammar is the shared `spice-netlist-syntax` crate; this repository holds no
-SPICE grammar of its own.
+grammar is the `spice-netlist-syntax` crate this repository maintains in
+tree at `crates/spice-netlist-syntax` and depends on by path, so SPICE
+builds need no crates.io index.
+
+### Waveform (nutmeg) files
+
+```bash
+waveform-tools summary sim.raw                    # title, plots, variables, points
+waveform-tools variables sim.raw                  # TSV of variables in the plot
+waveform-tools measure sim.raw v(out) --through 0.9 --direction rise --from 1e-6
+```
+
+Nutmeg is ngspice simulation output: variable values against time or
+frequency, in ASCII or binary plots, real or complex. Measurements
+answer value-at-position and threshold-crossing questions directly
+from the series (`series.value_at(x)`, `series.through(threshold,
+direction=..., start=..., stop=...)`).
 
 ### Putting them together
 
@@ -262,7 +278,7 @@ uv run ty check
 ```
 
 The Liberty, LEF, DEF, and SPEF/DSPF parsers — and the SPICE structural model
-over the shared `spice-netlist-syntax` crate — live in `core/`. The Python
+over the local `crates/spice-netlist-syntax` crate — live in `core/`. The Python
 packages at the repository root use the PyO3 extension in `src/`. The
 tests generate their LEF, DEF, and SDC inputs with `tests/gen/design_gen.py`. The large-file Liberty smoke tests run only when
 `generic80_ss_125c_1p116v_0p84v.lib` is present in the repository root.
