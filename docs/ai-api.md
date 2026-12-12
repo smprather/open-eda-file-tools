@@ -35,7 +35,7 @@ the input format or backend still use the filename to select the parser.
 | Report object roles and domains from timing data | `timing_data.write_clock_roles_csv(timing_data.read_clock_data(spec), stream)` | CLI: `sta-tools --source [BACKEND:]PATH` | CSV with JSON domains column |
 | Read / write OTD (open timing data) | `timing_data.otd.read_otd(path)` / `write_otd(path, ...)` | Spec: `docs/otd.md`; no vendor TWF reader ships | `OtdFile` |
 | Summarize SPEF/DSPF parasitics or build capacitance histogram | `pex_tools.summaries(path)` / `pex_tools.histogram(path)` / `pex-tools` | `mode="auto"` (parallel Rayon) or `mode="stream"` (low-memory) | `list[PexSummary]` / `PexHistogram` |
-| Limit CPU use of the native readers | `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
+| Limit CPU use of the native readers | `liberty_tools.set_threads(n)` / `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
 | Inspect SPICE netlist structure (title, subckts, instances) | `spice_tools.parse(path, dialect="auto")` / `spice-tools summary|subckts|instances FILE` | Structural placeholder only: no hierarchy, includes, expressions, or connectivity | `SpiceFile` / TSV |
 | Read nutmeg simulation output and measure series | `waveform_tools.parse(path)` / `waveform-tools summary|variables|measure FILE` | `series.event(threshold, direction="cross", start=, stop=)`; no event raises `NoEventError` (a `LookupError`), other failures `ValueError` | `NutmegFile` / key-value lines |
@@ -115,7 +115,8 @@ OPEN_EDA_CLOCK_DATA_BACKENDS="site-reader=my_pkg.reader:read" \
 ```python
 import liberty_tools as lt
 
-# Parse a .lib or .lib.gz file.
+# Parse a .lib or .lib.gz file (parallelizes cell parsing above the size
+# threshold on the shared native thread pool, honoring set_threads/get_threads).
 # - cells=[...]: skip unselected cell bodies at parse time.
 # - skip_tables=True: byte-skip floating-point table bodies, including CCS power and
 #   LVF sigma tables, when only pins, directions, attributes, ff/latch, or
@@ -126,6 +127,8 @@ lt.parse_file(
     *,
     skip_tables: bool = False,
 ) -> lt.LibertyDocument
+lt.set_threads(threads: int | None = None) -> None  # process-wide native CPU limit (None/0 = all CPUs)
+lt.get_threads() -> int
 
 # Lazy cell-indexed reader (parse each requested cell on demand):
 index = lt.LibraryIndex.open(path: str | Path) -> lt.LibraryIndex

@@ -27,6 +27,17 @@ for arc in arcs:
     print(arc.related_pin, arc.timing_type, arc.when, arc.tables())
 ```
 
+### Parallel Parsing and Thread Limits
+
+`parse_file()` releases the Python GIL and, for files above the parallel size
+threshold (64 KiB decompressed with at least two selected cells), parses cell
+bodies in parallel on the shared native Rayon pool. It honors the process-wide
+CPU limit set with `liberty_tools.set_threads(n)` (shared with `def_tools` and
+`pex_tools`): `set_threads(1)` runs strictly single-threaded, and
+`set_threads(None)` restores the default (all logical CPUs). Calling
+`parse_file()` concurrently across multiple files from Python threads shares
+the same bounded pool without N×M thread oversubscription.
+
 ## Timing Tables
 
 Get one timing table from an arc:

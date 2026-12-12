@@ -1,4 +1,5 @@
 use flate2::write::GzEncoder;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -313,17 +314,119 @@ pub struct TimingTableData {
     local_axes: [bool; 3],
 }
 
+/// Minimum decompressed input size before engaging parallel cell parsing.
+const PARALLEL_MIN_BYTES: usize = 64 * 1024;
+/// Minimum selected cells before dispatching cell parsing to the thread pool.
+const PARALLEL_MIN_CELLS: usize = 2;
+
 #[doc(hidden)]
 pub fn parse_file_document(
     path: &str,
     filter: Option<HashSet<String>>,
     skip_tables: bool,
 ) -> Result<Document, ParseLoadError> {
-    let reader = open_input(path).map_err(ParseLoadError::Io)?;
-    let mut parser = Parser::new(reader, filter, skip_tables).map_err(ParseLoadError::Parse)?;
-    let mut document = parser.parse_document().map_err(ParseLoadError::Parse)?;
+    if crate::threads::budget() <= 1 {
+        let reader = open_input(path).map_err(ParseLoadError::Io)?;
+        let mut parser = Parser::new(reader, filter, skip_tables).map_err(ParseLoadError::Parse)?;
+        let mut document = parser.parse_document().map_err(ParseLoadError::Parse)?;
+        document.source_path = Some(path.to_string());
+        return Ok(document);
+    }
+
+    let data = read_to_memory(Path::new(path)).map_err(ParseLoadError::Io)?;
+    let mut document =
+        parse_slice_document(&data, filter, skip_tables).map_err(ParseLoadError::Parse)?;
     document.source_path = Some(path.to_string());
     Ok(document)
+}
+
+fn parse_slice_document(
+    data: &[u8],
+    filter: Option<HashSet<String>>,
+    skip_tables: bool,
+) -> Result<Document, ParseError> {
+    if data.len() < PARALLEL_MIN_BYTES {
+        let mut parser = Parser::from_slice(data, filter, skip_tables)?;
+        let mut document = parser.parse_document()?;
+        document.source_len = data.len();
+        document.source_hash = fnv1a(data);
+        return Ok(document);
+    }
+
+    let mut parser = Parser::from_slice(data, filter, skip_tables)?;
+    parser.deferred_cells = Some(Vec::new());
+    let mut document = parser.parse_document()?;
+    let deferred = parser.deferred_cells.take().unwrap_or_default();
+    document.cell_spans = deferred
+        .iter()
+        .map(|cell| (cell.name.clone(), cell.item_start, cell.body_end))
+        .collect();
+    document.source_len = data.len();
+
+    let units = document.units;
+    let templates = &document.templates;
+    let template_axes = &document.template_axes;
+
+    if deferred.len() < PARALLEL_MIN_CELLS {
+        document.source_hash = fnv1a(data);
+        let mut cells = Vec::with_capacity(deferred.len());
+        for cell in deferred {
+            cells.push(parse_deferred_cell(
+                data,
+                cell,
+                skip_tables,
+                units,
+                templates,
+                template_axes,
+            )?);
+        }
+        document.cells = cells;
+        return Ok(document);
+    }
+
+    let (source_hash, cell_results) = crate::threads::install(|| {
+        rayon::join(
+            || fnv1a(data),
+            || {
+                deferred
+                    .into_par_iter()
+                    .map(|cell| {
+                        parse_deferred_cell(
+                            data,
+                            cell,
+                            skip_tables,
+                            units,
+                            templates,
+                            template_axes,
+                        )
+                    })
+                    .collect::<Vec<Result<CellData, ParseError>>>()
+            },
+        )
+    });
+
+    let mut cells = Vec::with_capacity(cell_results.len());
+    for result in cell_results {
+        cells.push(result?);
+    }
+    document.cells = cells;
+    document.source_hash = source_hash;
+    Ok(document)
+}
+
+fn parse_deferred_cell(
+    data: &[u8],
+    cell: DeferredCell,
+    skip_tables: bool,
+    units: UnitContext,
+    templates: &[(String, [Option<String>; 3])],
+    template_axes: &[[Vec<f64>; 3]],
+) -> Result<CellData, ParseError> {
+    let mut parser = Parser::from_subslice(data, cell.body_start, cell.body_end, skip_tables)?;
+    let (mut parsed, _) = parser.parse_cell_body(cell.name)?;
+    apply_units(std::slice::from_mut(&mut parsed), units);
+    resolve_table_templates(std::slice::from_mut(&mut parsed), templates, template_axes);
+    Ok(parsed)
 }
 
 /// Return the sequential classification of the first group per name in file order.
@@ -915,9 +1018,37 @@ fn open_input_path(path: &Path) -> io::Result<Box<dyn Read>> {
 // faithful about strings/comments but does *not* build any AST.
 
 pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    open_input_path(path)?.read_to_end(&mut buf)?;
-    Ok(buf)
+    if let Some(mut reader) = crate::input::open_custom(path)? {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    let mut file = File::open(path)?;
+    let file_len = file.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+    let mut header = [0u8; 2];
+    let mut header_len = 0;
+    while header_len < header.len() {
+        match file.read(&mut header[header_len..]) {
+            Ok(0) => break,
+            Ok(count) => header_len += count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if crate::input::has_gzip_magic(&header[..header_len]) {
+        let input = io::Cursor::new(header)
+            .take(header_len as u64)
+            .chain(io::BufReader::with_capacity(128 * 1024, file));
+        let mut decoder = flate2::bufread::MultiGzDecoder::new(input);
+        let mut buf = Vec::with_capacity(file_len.saturating_mul(4).min(64 * 1024 * 1024));
+        decoder.read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        let mut buf = Vec::with_capacity(file_len.max(header_len));
+        buf.extend_from_slice(&header[..header_len]);
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
 }
 
 pub(crate) fn is_index_symbol(b: u8) -> bool {
@@ -1375,19 +1506,213 @@ pub(crate) struct Token {
     end: usize,
 }
 
+enum LexerBacking<'a> {
+    Stream {
+        reader: Box<dyn Read + 'a>,
+        buffer: Box<[u8]>,
+        end: usize,
+        eof: bool,
+    },
+    Slice {
+        /// Full input slice so lazy line/column computation on error reports
+        /// exact file positions even when lexing a cell subslice.
+        full: &'a [u8],
+        /// Exclusive end offset of this lexer's subslice inside `full`.
+        limit: usize,
+    },
+}
+
 pub(crate) struct Lexer<'a> {
-    reader: Box<dyn Read + 'a>,
-    buffer: Box<[u8]>,
+    backing: LexerBacking<'a>,
     cursor: usize,
-    end: usize,
     line: usize,
     column: usize,
-    eof: bool,
-    /// Byte offset of the next byte to consume (source position).
+    /// Byte offset of the next byte to consume in stream mode.
     offset: usize,
-    /// FNV-1a hash over every byte consumed so far. Used to detect that the
-    /// source file changed underneath a parsed document before writing it back.
+    /// FNV-1a hash over every byte consumed so far in stream mode. Used to
+    /// detect that the source file changed underneath a parsed document before
+    /// writing it back.
     hash: u64,
+}
+
+fn line_col_at(bytes: &[u8], pos: usize) -> (usize, usize) {
+    let prefix = &bytes[..pos.min(bytes.len())];
+    let mut line = 1usize;
+    let mut last_nl = None;
+    for idx in memchr::memchr_iter(b'\n', prefix) {
+        line += 1;
+        last_nl = Some(idx);
+    }
+    let col = match last_nl {
+        Some(idx) => prefix.len() - idx,
+        None => prefix.len() + 1,
+    };
+    (line, col)
+}
+
+fn skip_ws_and_comments_slice(bytes: &[u8], mut pos: usize, limit: usize) -> Result<usize, usize> {
+    loop {
+        while pos < limit {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else if b == b'\\' && pos + 1 < limit && matches!(bytes[pos + 1], b'\n' | b'\r') {
+                pos += 2;
+                if bytes[pos - 1] == b'\r' && pos < limit && bytes[pos] == b'\n' {
+                    pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if pos >= limit {
+            return Ok(pos);
+        }
+        match bytes[pos] {
+            b'#' => {
+                pos = match memchr::memchr(b'\n', &bytes[pos..limit]) {
+                    Some(off) => pos + off + 1,
+                    None => limit,
+                };
+            }
+            b'/' if pos + 1 < limit && bytes[pos + 1] == b'/' => {
+                pos += 2;
+                pos = match memchr::memchr(b'\n', &bytes[pos..limit]) {
+                    Some(off) => pos + off + 1,
+                    None => limit,
+                };
+            }
+            b'/' if pos + 1 < limit && bytes[pos + 1] == b'*' => {
+                let comment_start = pos;
+                pos += 2;
+                let mut closed = false;
+                while pos < limit {
+                    let Some(off) = memchr::memchr(b'*', &bytes[pos..limit]) else {
+                        break;
+                    };
+                    pos += off + 1;
+                    if pos < limit && bytes[pos] == b'/' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err(comment_start);
+                }
+            }
+            _ => return Ok(pos),
+        }
+    }
+}
+
+fn read_quoted_slice(
+    full: &[u8],
+    mut pos: usize,
+    limit: usize,
+    quote: u8,
+    quote_start: usize,
+) -> Result<(String, usize), ParseError> {
+    let Some(off) = memchr::memchr2(quote, b'\\', &full[pos..limit]) else {
+        let (line, column) = line_col_at(full, quote_start);
+        return Err(ParseError::new(line, column, "unterminated quoted string"));
+    };
+    if full[pos + off] == quote {
+        let value = String::from_utf8_lossy(&full[pos..pos + off]).into_owned();
+        return Ok((value, pos + off + 1));
+    }
+    let mut value = Vec::with_capacity(off + 16);
+    loop {
+        let Some(off) = memchr::memchr2(quote, b'\\', &full[pos..limit]) else {
+            let (line, column) = line_col_at(full, quote_start);
+            return Err(ParseError::new(line, column, "unterminated quoted string"));
+        };
+        value.extend_from_slice(&full[pos..pos + off]);
+        pos += off;
+        if full[pos] == quote {
+            return Ok((String::from_utf8_lossy(&value).into_owned(), pos + 1));
+        }
+        pos += 1;
+        let Some(&esc) = full.get(pos).filter(|_| pos < limit) else {
+            let (line, column) = line_col_at(full, quote_start);
+            return Err(ParseError::new(line, column, "unterminated quoted string"));
+        };
+        pos += 1;
+        match esc {
+            b'\n' => {}
+            b'\r' => {
+                if pos < limit && full[pos] == b'\n' {
+                    pos += 1;
+                }
+            }
+            other => value.push(other),
+        }
+    }
+}
+
+fn skip_braces_slice(
+    full: &[u8],
+    mut pos: usize,
+    limit: usize,
+    mut depth: usize,
+) -> Result<usize, ParseError> {
+    while depth > 0 {
+        pos = skip_ws_and_comments_slice(full, pos, limit).map_err(|err_pos| {
+            let (line, column) = line_col_at(full, err_pos);
+            ParseError::new(line, column, "unterminated block comment")
+        })?;
+        if pos >= limit {
+            let (line, column) = line_col_at(full, pos);
+            return Err(ParseError::new(
+                line,
+                column,
+                "unexpected end of file while skipping group",
+            ));
+        }
+        let tok_start = pos;
+        let byte = full[pos];
+        pos += 1;
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'"' | b'\'' => loop {
+                let Some(off) = memchr::memchr2(byte, b'\\', &full[pos..limit]) else {
+                    let (line, column) = line_col_at(full, tok_start);
+                    return Err(ParseError::new(line, column, "unterminated quoted string"));
+                };
+                pos += off;
+                if full[pos] == byte {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+                if pos < limit {
+                    pos += 1;
+                }
+            },
+            other if is_symbol(other) => {}
+            _ => {
+                while pos < limit {
+                    let next = full[pos];
+                    if next.is_ascii_whitespace()
+                        || is_symbol(next)
+                        || (next == b'/' && pos + 1 < limit && matches!(full[pos + 1], b'*' | b'/'))
+                    {
+                        break;
+                    }
+                    pos += 1;
+                    if next == b'\\' && pos < limit {
+                        let esc = full[pos];
+                        pos += 1;
+                        if esc == b'\r' && pos < limit && full[pos] == b'\n' {
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(pos)
 }
 
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1396,19 +1721,161 @@ pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 impl<'a> Lexer<'a> {
     pub fn new(reader: Box<dyn Read + 'a>) -> Result<Self, ParseError> {
         Ok(Self {
-            reader,
-            buffer: vec![0; 32 * 1024].into_boxed_slice(),
+            backing: LexerBacking::Stream {
+                reader,
+                buffer: vec![0; 32 * 1024].into_boxed_slice(),
+                end: 0,
+                eof: false,
+            },
             cursor: 0,
-            end: 0,
             line: 1,
             column: 1,
-            eof: false,
             offset: 0,
             hash: FNV_OFFSET,
         })
     }
 
+    pub fn from_subslice(full: &'a [u8], start: usize, limit: usize) -> Self {
+        Self {
+            backing: LexerBacking::Slice { full, limit },
+            cursor: start,
+            line: 1,
+            column: 1,
+            offset: start,
+            hash: FNV_OFFSET,
+        }
+    }
+
+    pub fn offset(&self) -> usize {
+        match self.backing {
+            LexerBacking::Slice { .. } => self.cursor,
+            LexerBacking::Stream { .. } => self.offset,
+        }
+    }
+
+    pub fn position_of(&self, token: &Token) -> (usize, usize) {
+        match self.backing {
+            LexerBacking::Slice { full, .. } => line_col_at(full, token.start),
+            LexerBacking::Stream { .. } => (token.line, token.column),
+        }
+    }
+
+    pub fn current_position(&self) -> (usize, usize) {
+        match self.backing {
+            LexerBacking::Slice { full, .. } => line_col_at(full, self.cursor),
+            LexerBacking::Stream { .. } => (self.line, self.column),
+        }
+    }
+
+    fn next_token_slice(
+        &mut self,
+        full: &'a [u8],
+        limit: usize,
+    ) -> Result<Option<Token>, ParseError> {
+        let pos = skip_ws_and_comments_slice(full, self.cursor, limit).map_err(|err_pos| {
+            let (line, column) = line_col_at(full, err_pos);
+            ParseError::new(line, column, "unterminated block comment")
+        })?;
+        if pos >= limit {
+            self.cursor = limit;
+            return Ok(None);
+        }
+
+        let start = pos;
+        let byte = full[pos];
+        let mut pos = pos + 1;
+        if is_symbol(byte) {
+            self.cursor = pos;
+            return Ok(Some(Token {
+                kind: TokenKind::Symbol(byte),
+                line: 0,
+                column: 0,
+                start,
+                end: pos,
+            }));
+        }
+        if byte == b'"' || byte == b'\'' {
+            let (value, end) = read_quoted_slice(full, pos, limit, byte, start)?;
+            self.cursor = end;
+            return Ok(Some(Token {
+                kind: TokenKind::Word(value),
+                line: 0,
+                column: 0,
+                start,
+                end,
+            }));
+        }
+
+        while pos < limit {
+            let next = full[pos];
+            if next.is_ascii_whitespace()
+                || is_symbol(next)
+                || next == b'\\'
+                || (next == b'/' && pos + 1 < limit && matches!(full[pos + 1], b'*' | b'/'))
+            {
+                break;
+            }
+            pos += 1;
+        }
+        if pos < limit && full[pos] == b'\\' {
+            let mut value = Vec::with_capacity((pos - start) + 16);
+            value.extend_from_slice(&full[start..pos]);
+            while pos < limit {
+                let next = full[pos];
+                if next.is_ascii_whitespace()
+                    || is_symbol(next)
+                    || (next == b'/' && pos + 1 < limit && matches!(full[pos + 1], b'*' | b'/'))
+                {
+                    break;
+                }
+                if next == b'\\' {
+                    pos += 1;
+                    match full.get(pos).filter(|_| pos < limit) {
+                        Some(&b'\n') => {
+                            pos += 1;
+                        }
+                        Some(&b'\r') => {
+                            pos += 1;
+                            if pos < limit && full[pos] == b'\n' {
+                                pos += 1;
+                            }
+                        }
+                        Some(&escaped) => {
+                            value.push(b'\\');
+                            value.push(escaped);
+                            pos += 1;
+                        }
+                        None => value.push(b'\\'),
+                    }
+                    continue;
+                }
+                value.push(next);
+                pos += 1;
+            }
+            self.cursor = pos;
+            return Ok(Some(Token {
+                kind: TokenKind::Word(String::from_utf8_lossy(&value).into_owned()),
+                line: 0,
+                column: 0,
+                start,
+                end: pos,
+            }));
+        }
+
+        self.cursor = pos;
+        Ok(Some(Token {
+            kind: TokenKind::Word(String::from_utf8_lossy(&full[start..pos]).into_owned()),
+            line: 0,
+            column: 0,
+            start,
+            end: pos,
+        }))
+    }
+
     pub fn next_token(&mut self) -> Result<Option<Token>, ParseError> {
+        if let LexerBacking::Slice { full, limit } = self.backing {
+            return self.next_token_slice(full, limit);
+        }
         self.skip_ws_and_comments()?;
         if self.peek()?.is_none() {
             return Ok(None);
@@ -1584,6 +2051,10 @@ impl<'a> Lexer<'a> {
     /// does not change the depth. This is the fast path for table bodies: it
     /// hashes and positions every byte but allocates no tokens or values.
     pub fn skip_braces(&mut self, mut depth: usize) -> Result<(), ParseError> {
+        if let LexerBacking::Slice { full, limit } = self.backing {
+            self.cursor = skip_braces_slice(full, self.cursor, limit, depth)?;
+            return Ok(());
+        }
         while depth > 0 {
             self.skip_ws_and_comments()?;
             let (line, column) = (self.line, self.column);
@@ -1641,10 +2112,20 @@ impl<'a> Lexer<'a> {
 
     pub fn bump(&mut self) -> Result<Option<u8>, ParseError> {
         self.fill_peek(1)?;
-        if self.cursor == self.end {
-            return Ok(None);
-        }
-        let byte = self.buffer[self.cursor];
+        let byte = match &self.backing {
+            LexerBacking::Stream { buffer, end, .. } => {
+                if self.cursor == *end {
+                    return Ok(None);
+                }
+                buffer[self.cursor]
+            }
+            LexerBacking::Slice { full, limit } => {
+                if self.cursor >= *limit {
+                    return Ok(None);
+                }
+                full[self.cursor]
+            }
+        };
         self.cursor += 1;
         if byte == b'\n' {
             self.line += 1;
@@ -1660,31 +2141,61 @@ impl<'a> Lexer<'a> {
 
     pub fn peek(&mut self) -> Result<Option<u8>, ParseError> {
         self.fill_peek(1)?;
-        Ok((self.cursor < self.end).then(|| self.buffer[self.cursor]))
+        Ok(match &self.backing {
+            LexerBacking::Stream { buffer, end, .. } => {
+                (self.cursor < *end).then(|| buffer[self.cursor])
+            }
+            LexerBacking::Slice { full, limit } => {
+                (self.cursor < *limit).then(|| full[self.cursor])
+            }
+        })
     }
 
     pub fn peek_next(&mut self) -> Result<Option<u8>, ParseError> {
         self.fill_peek(2)?;
-        Ok((self.cursor + 1 < self.end).then(|| self.buffer[self.cursor + 1]))
+        Ok(match &self.backing {
+            LexerBacking::Stream { buffer, end, .. } => {
+                (self.cursor + 1 < *end).then(|| buffer[self.cursor + 1])
+            }
+            LexerBacking::Slice { full, limit } => {
+                (self.cursor + 1 < *limit).then(|| full[self.cursor + 1])
+            }
+        })
     }
 
     pub fn fill_peek(&mut self, len: usize) -> Result<(), ParseError> {
-        if self.end - self.cursor >= len || self.eof {
+        let LexerBacking::Stream {
+            reader,
+            buffer,
+            end,
+            eof,
+        } = &mut self.backing
+        else {
+            return Ok(());
+        };
+        if *end - self.cursor >= len || *eof {
             return Ok(());
         }
-        self.buffer.copy_within(self.cursor..self.end, 0);
-        self.end -= self.cursor;
+        buffer.copy_within(self.cursor..*end, 0);
+        *end -= self.cursor;
         self.cursor = 0;
-        while !self.eof && self.end < len {
-            match self.reader.read(&mut self.buffer[self.end..]) {
-                Ok(0) => self.eof = true,
-                Ok(count) => self.end += count,
+        while !*eof && *end < len {
+            match reader.read(&mut buffer[*end..]) {
+                Ok(0) => *eof = true,
+                Ok(count) => *end += count,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => return Err(err.into()),
             }
         }
         Ok(())
     }
+}
+
+struct DeferredCell {
+    name: String,
+    item_start: usize,
+    body_start: usize,
+    body_end: usize,
 }
 
 #[derive(Default)]
@@ -1716,6 +2227,9 @@ pub(crate) struct Parser<'a> {
     previous_end: usize,
     /// Byte span (start, end) of every parsed cell group, in source order.
     cell_spans: Vec<(String, usize, usize)>,
+    /// When `Some`, top-level `cell` groups are recorded as byte spans and
+    /// skipped during the header/structure pass so they can be parsed in parallel.
+    deferred_cells: Option<Vec<DeferredCell>>,
 }
 
 fn keep_nested<T>(project_cells: bool, target: &mut Vec<T>, item: T) {
@@ -1738,6 +2252,46 @@ impl<'a> Parser<'a> {
             project_cells: false,
             previous_end: 0,
             cell_spans: Vec::new(),
+            deferred_cells: None,
+        };
+        parser.advance()?;
+        Ok(parser)
+    }
+
+    fn from_slice(
+        data: &'a [u8],
+        cell_filter: Option<HashSet<String>>,
+        skip_tables: bool,
+    ) -> Result<Self, ParseError> {
+        let mut parser = Self {
+            lexer: Lexer::from_subslice(data, 0, data.len()),
+            current: None,
+            cell_filter,
+            skip_tables,
+            project_cells: false,
+            previous_end: 0,
+            cell_spans: Vec::new(),
+            deferred_cells: None,
+        };
+        parser.advance()?;
+        Ok(parser)
+    }
+
+    fn from_subslice(
+        data: &'a [u8],
+        start: usize,
+        end: usize,
+        skip_tables: bool,
+    ) -> Result<Self, ParseError> {
+        let mut parser = Self {
+            lexer: Lexer::from_subslice(data, start, end),
+            current: None,
+            cell_filter: None,
+            skip_tables,
+            project_cells: false,
+            previous_end: start,
+            cell_spans: Vec::new(),
+            deferred_cells: None,
         };
         parser.advance()?;
         Ok(parser)
@@ -1754,13 +2308,14 @@ impl<'a> Parser<'a> {
             // unbalanced braces (e.g. the ASAP7 SIMPLE group ships a spurious
             // '}' that closes `library` early). Report it instead of failing
             // later with a cryptic "expected identifier" at the next token.
-            if let Some(Token {
-                kind: TokenKind::Symbol(b'}'),
-                line,
-                column,
-                ..
-            }) = self.current
+            if let Some(
+                token @ Token {
+                    kind: TokenKind::Symbol(b'}'),
+                    ..
+                },
+            ) = &self.current
             {
+                let (line, column) = self.lexer.position_of(token);
                 return Err(ParseError::new(
                     line,
                     column,
@@ -1835,7 +2390,7 @@ impl<'a> Parser<'a> {
             cells,
             bus_types,
             source_path: None,
-            source_len: self.lexer.offset,
+            source_len: self.lexer.offset(),
             source_hash: self.lexer.hash,
             cell_spans: std::mem::take(&mut self.cell_spans),
             edits: Arc::new(Mutex::new(Vec::new())),
@@ -1863,12 +2418,29 @@ impl<'a> Parser<'a> {
                                 .as_ref()
                                 .map_or(true, |filter| filter.contains(&cell_name))
                             {
-                                let (cell, _) = self.parse_cell_body(cell_name.clone())?;
-                                cells.push(cell);
-                                // `previous_end` is the end of the cell's closing
-                                // brace: the group text is [item_start, end).
-                                self.cell_spans
-                                    .push((cell_name, item_start, self.previous_end));
+                                if self.deferred_cells.is_some() {
+                                    let body_start = self.previous_end;
+                                    self.skip_group_body_fast()?;
+                                    let body_end = self.previous_end;
+                                    if let Some(deferred) = self.deferred_cells.as_mut() {
+                                        deferred.push(DeferredCell {
+                                            name: cell_name,
+                                            item_start,
+                                            body_start,
+                                            body_end,
+                                        });
+                                    }
+                                } else {
+                                    let (cell, _) = self.parse_cell_body(cell_name.clone())?;
+                                    cells.push(cell);
+                                    // `previous_end` is the end of the cell's closing
+                                    // brace: the group text is [item_start, end).
+                                    self.cell_spans.push((
+                                        cell_name,
+                                        item_start,
+                                        self.previous_end,
+                                    ));
+                                }
                             } else {
                                 self.skip_group_body_fast()?;
                             }
@@ -2852,8 +3424,10 @@ impl<'a> Parser<'a> {
         }
         if depth > 0 {
             self.lexer.skip_braces(depth)?;
+            self.previous_end = self.lexer.offset();
+        } else {
+            self.previous_end = token.end;
         }
-        self.previous_end = self.lexer.offset;
         self.current = self.lexer.next_token()?;
         Ok(())
     }
@@ -2911,11 +3485,14 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(value)
             }
-            Some(token) => Err(ParseError::new(
-                token.line,
-                token.column,
-                "expected identifier or value",
-            )),
+            Some(token) => {
+                let (line, column) = self.lexer.position_of(&token);
+                Err(ParseError::new(
+                    line,
+                    column,
+                    "expected identifier or value",
+                ))
+            }
             None => Err(self.error_here("unexpected end of file")),
         }
     }
@@ -2969,14 +3546,14 @@ impl<'a> Parser<'a> {
     pub fn current_offset(&self) -> usize {
         match &self.current {
             Some(token) => token.start,
-            None => self.lexer.offset,
+            None => self.lexer.offset(),
         }
     }
 
     pub fn current_position(&self) -> (usize, usize) {
         match &self.current {
-            Some(token) => (token.line, token.column),
-            None => (self.lexer.line, self.lexer.column),
+            Some(token) => self.lexer.position_of(token),
+            None => self.lexer.current_position(),
         }
     }
 
@@ -4356,5 +4933,267 @@ mod lexer_read_tests {
                 .to_string()
                 .contains("injected read failure")
         );
+    }
+
+    #[test]
+    fn slice_lexer_matches_stream_lexer_on_tricky_tokens_and_errors() {
+        let input = b"/* comment } */library (x) {\r\n # hash }\n key : \"a\\\r\nb\\\"c\"; // tail {\n p:A'; q:foo\\{bar; r:a\\\nb; }";
+        let mut stream = Lexer::new(Box::new(io::Cursor::new(input))).unwrap();
+        let mut slice = Lexer::from_subslice(input, 0, input.len());
+        loop {
+            let a = stream.next_token().unwrap();
+            let b = slice.next_token().unwrap();
+            match (&a, &b) {
+                (Some(ta), Some(tb)) => {
+                    assert_eq!(ta.kind, tb.kind);
+                    assert_eq!(ta.start, tb.start);
+                    assert_eq!(ta.end, tb.end);
+                    assert_eq!(stream.position_of(ta), slice.position_of(tb));
+                }
+                (None, None) => break,
+                _ => panic!("token mismatch: stream={a:?} slice={b:?}"),
+            }
+        }
+        assert_eq!(stream.offset(), slice.offset());
+
+        for malformed in [
+            &b"library (x) {\n  key : \"unterminated"[..],
+            &b"library (x) {\n  /* unterminated"[..],
+        ] {
+            let mut stream = Lexer::new(Box::new(io::Cursor::new(malformed))).unwrap();
+            let mut slice = Lexer::from_subslice(malformed, 0, malformed.len());
+            let mut err_stream = None;
+            while err_stream.is_none() {
+                match stream.next_token() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(err) => err_stream = Some(err),
+                }
+            }
+            let mut err_slice = None;
+            while err_slice.is_none() {
+                match slice.next_token() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(err) => err_slice = Some(err),
+                }
+            }
+            let es = err_stream.expect("stream should error");
+            let el = err_slice.expect("slice should error");
+            assert_eq!(
+                (es.line, es.column, es.message),
+                (el.line, el.column, el.message)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod parallel_parse_tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    struct ThreadLimitGuard;
+    impl Drop for ThreadLimitGuard {
+        fn drop(&mut self) {
+            let _ = crate::threads::set_threads(None);
+        }
+    }
+
+    fn build_large_test_library(num_cells: usize) -> String {
+        let mut out = String::with_capacity(num_cells * 600);
+        out.push_str(
+            "library (parallel_test) {\n\
+             \x20\x20delay_model : table_lookup;\n\
+             \x20\x20voltage_unit : \"1V\";\n\
+             \x20\x20current_unit : \"1mA\";\n\
+             \x20\x20capacitive_load_unit (1, ff);\n\
+             \x20\x20operating_conditions (typ) { voltage : 1.0; temperature : 25; }\n\
+             \x20\x20type (bus2) { base_type : array; data_type : bit; bit_width : 2; bit_from : 1; bit_to : 0; }\n\
+             \x20\x20cell (EMPTY) {}\n",
+        );
+        for idx in 0..num_cells {
+            let _ = writeln!(
+                out,
+                "  /* cell comment with }} brace */ cell (CELL_{idx:04}) {{\n\
+                 \x20\x20\x20\x20area : {area:.3};\n\
+                 \x20\x20\x20\x20pg_pin (VDD) {{ pg_type : primary_power; }}\n\
+                 \x20\x20\x20\x20leakage_power () {{ value : 0.125; when : A'; }}\n\
+                 \x20\x20\x20\x20pin (A) {{\n\
+                 \x20\x20\x20\x20\x20\x20direction : input;\n\
+                 \x20\x20\x20\x20\x20\x20capacitance : 1.5;\n\
+                 \x20\x20\x20\x20\x20\x20internal_power () {{\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20rise_power (pwr_1d) {{ index_1 (\"0.1, 0.2\"); values (\"1.0, 2.0\"); }}\n\
+                 \x20\x20\x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20pin (Y) {{\n\
+                 \x20\x20\x20\x20\x20\x20direction : output;\n\
+                 \x20\x20\x20\x20\x20\x20function : \"A'\";\n\
+                 \x20\x20\x20\x20\x20\x20timing () {{\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20related_pin : \"A\";\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20timing_sense : negative_unate;\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20cell_rise (late_tmpl) {{\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20index_1 (\"0.05, 0.10\");\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20index_2 (\"1.0, 2.0\");\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20values (\"{v0:.4}, {v1:.4}\", \"{v2:.4}, {v3:.4}\");\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20ocv_sigma_cell_rise (late_tmpl) {{\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20sigma_type : late;\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20values (\"0.01, 0.02\", \"0.03, 0.04\");\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20}}\n\
+                 \x20\x20}}",
+                area = 1.0 + idx as f64 * 0.25,
+                v0 = 0.01 + idx as f64 * 0.0001,
+                v1 = 0.02 + idx as f64 * 0.0001,
+                v2 = 0.03 + idx as f64 * 0.0001,
+                v3 = 0.04 + idx as f64 * 0.0001,
+            );
+        }
+        // Late-declared units and templates after cells.
+        out.push_str(
+            "  time_unit : \"1ps\";\n\
+             \x20\x20lu_table_template (late_tmpl) {\n\
+             \x20\x20\x20\x20variable_1 : input_net_transition;\n\
+             \x20\x20\x20\x20variable_2 : total_output_net_capacitance;\n\
+             \x20\x20\x20\x20index_1 (\"0.05, 0.10\");\n\
+             \x20\x20\x20\x20index_2 (\"1.0, 2.0\");\n\
+             \x20\x20}\n\
+             \x20\x20power_lut_template (pwr_1d) {\n\
+             \x20\x20\x20\x20variable_1 : input_transition_time;\n\
+             \x20\x20}\n\
+             }\n",
+        );
+        out
+    }
+
+    fn assert_documents_equal(a: &Document, b: &Document) {
+        assert_eq!(a.library_name, b.library_name);
+        assert_eq!(a.voltage_unit, b.voltage_unit);
+        assert_eq!(a.current_unit, b.current_unit);
+        assert_eq!(a.time_unit, b.time_unit);
+        assert_eq!(a.capacitive_load_unit, b.capacitive_load_unit);
+        assert_eq!(a.capacitive_load_multiplier, b.capacitive_load_multiplier);
+        assert_eq!(a.leakage_power_unit, b.leakage_power_unit);
+        assert_eq!(a.templates, b.templates);
+        assert_eq!(a.template_axes, b.template_axes);
+        assert_eq!(a.attributes, b.attributes);
+        assert_eq!(a.operating_conditions, b.operating_conditions);
+        assert_eq!(a.source_len, b.source_len);
+        assert_eq!(a.source_hash, b.source_hash);
+        assert_eq!(a.cell_spans, b.cell_spans);
+        assert_eq!(format!("{:?}", a.bus_types), format!("{:?}", b.bus_types));
+        assert_eq!(
+            format!("{:?}", a.driver_waveforms),
+            format!("{:?}", b.driver_waveforms)
+        );
+        assert_eq!(format!("{:?}", a.units), format!("{:?}", b.units));
+        assert_eq!(a.cells.len(), b.cells.len());
+        for (ca, cb) in a.cells.iter().zip(b.cells.iter()) {
+            assert_eq!(format!("{ca:?}"), format!("{cb:?}"));
+        }
+    }
+
+    #[test]
+    fn parallel_parse_matches_sequential_across_modes() {
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = ThreadLimitGuard;
+
+        let text = build_large_test_library(200);
+        assert!(text.len() > PARALLEL_MIN_BYTES);
+
+        let dir =
+            std::env::temp_dir().join(format!("open_eda_parallel_lib_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain_path = dir.join("test.lib");
+        let gz_path = dir.join("test.lib.gz");
+        std::fs::write(&plain_path, text.as_bytes()).unwrap();
+        write_source_text(gz_path.to_str().unwrap(), &text).unwrap();
+
+        let plain_str = plain_path.to_str().unwrap();
+        let gz_str = gz_path.to_str().unwrap();
+
+        let filter: HashSet<String> = ["EMPTY", "CELL_0005", "CELL_0150", "CELL_0199"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        for (path, cell_filter, skip_tables) in [
+            (plain_str, None, false),
+            (plain_str, Some(filter.clone()), false),
+            (plain_str, None, true),
+            (plain_str, Some(filter.clone()), true),
+            (gz_str, None, false),
+        ] {
+            crate::threads::set_threads(Some(1)).unwrap();
+            let seq = parse_file_document(path, cell_filter.clone(), skip_tables).unwrap();
+
+            crate::threads::set_threads(Some(4)).unwrap();
+            let par = parse_file_document(path, cell_filter, skip_tables).unwrap();
+
+            assert_documents_equal(&seq, &par);
+
+            // Verify surgical writer produces identical edited output.
+            let edit = AttrEdit {
+                cell: "CELL_0005".to_string(),
+                pin: None,
+                container: None,
+                key: "area".to_string(),
+                value: "42.5".to_string(),
+            };
+            seq.edits.lock().unwrap().push(edit.clone());
+            par.edits.lock().unwrap().push(edit);
+            assert_eq!(
+                seq.render_source_text().unwrap(),
+                par.render_source_text().unwrap()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_parse_reports_errors_with_matching_positions() {
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = ThreadLimitGuard;
+
+        let base = build_large_test_library(150);
+        assert!(base.len() > PARALLEL_MIN_BYTES);
+
+        let dir =
+            std::env::temp_dir().join(format!("open_eda_parallel_lib_err_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Spurious closing brace followed by orphaned cell (ASAP7-style defect)
+        let stray_close = base.replacen("cell (CELL_0100)", "}\n  cell (CELL_0100)", 1);
+        // 2. Syntax error inside a cell body (missing ':' or '(')
+        let bad_cell = base.replacen("area : 26.000;", "area 26.000;", 1);
+        // 3. Unterminated quoted string inside a cell body
+        let bad_string = base.replacen("related_pin : \"A\";", "related_pin : \"A;", 1);
+
+        for (idx, content) in [stray_close, bad_cell, bad_string].into_iter().enumerate() {
+            let path = dir.join(format!("err_{idx}.lib"));
+            std::fs::write(&path, content.as_bytes()).unwrap();
+            let path_str = path.to_str().unwrap();
+
+            crate::threads::set_threads(Some(1)).unwrap();
+            let seq_err = parse_file_document(path_str, None, false)
+                .unwrap_err()
+                .to_string();
+
+            crate::threads::set_threads(Some(4)).unwrap();
+            let par_err = parse_file_document(path_str, None, false)
+                .unwrap_err()
+                .to_string();
+
+            assert_eq!(seq_err, par_err, "error mismatch for case {idx}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _native
+from ._native import get_threads, set_threads
 from .comparison import (
     ArcKey,
     AxisRoleMismatch,
@@ -1432,6 +1433,10 @@ def parse_file(
 ) -> LibertyDocument:
     """Parse a Liberty file into a :class:`LibertyDocument`.
 
+    Large files parse cell bodies in parallel across the shared native thread
+    pool within the :func:`set_threads` CPU limit (``set_threads(1)`` runs
+    strictly single-threaded).
+
     Args:
         path: ``.lib`` or ``.lib.gz`` path.
         cells: Optional cell-name whitelist. Unselected cell bodies are skipped
@@ -1481,5 +1486,7 @@ __all__ = [
     "UnitMismatch",
     "WaveformMismatch",
     "compare",
+    "get_threads",
     "parse_file",
+    "set_threads",
 ]
