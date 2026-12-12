@@ -97,8 +97,11 @@ pub struct Document {
     pub time_unit: Option<String>,
     /// Second arg of `capacitive_load_unit (1, ff)` -> "ff".
     pub capacitive_load_unit: Option<String>,
-    /// template name -> [variable_1, variable_2, variable_3] from
-    /// `lu_table_template` / `power_lut_template` / `output_current_template`.
+    /// template name -> [variable_1, variable_2, variable_3] from the
+    /// `*_lut_template` / `*_table_template` groups (`lu_table_template`,
+    /// `power_lut_template`, `output_current_template`, `ocv_table_template`,
+    /// `iv_table_template`, `propagation_lut_template`, `em_lut_template`,
+    /// `compact_lut_template`).
     pub templates: Vec<(String, [Option<String>; 3])>,
     template_axes: Vec<[Vec<f64>; 3]>,
     /// Ordered library-group simple/complex attributes (technology, delay_model,
@@ -147,7 +150,14 @@ pub struct CellData {
     pub bus_types: Vec<BusTypeData>,
     pub attributes: Vec<(String, String)>,
     pub dynamic_currents: Vec<DynamicCurrentData>,
+    /// Every `ff`/`ff_bank` group in file order. Multi-bit flops declare
+    /// one per bit (or one bank); a cell may carry several.
+    pub ffs: Vec<FfData>,
+    /// Every `latch`/`latch_bank` group in file order.
+    pub latches: Vec<LatchData>,
+    /// The first `ff` group, kept for existing callers; see `ffs`.
     pub ff: Option<FfData>,
+    /// The first `latch` group, kept for existing callers; see `latches`.
     pub latch: Option<LatchData>,
     pub leakage_powers: Vec<LeakagePowerData>,
     pub pg_pins: Vec<PgPinData>,
@@ -172,17 +182,24 @@ pub struct LeakagePowerData {
 }
 
 /// A flip-flop (`ff` / `ff_bank`) group. The two header args are the
-/// state-variable names (e.g. `IQ, IQN`); the rest are boolean expressions.
+/// state-variable names (e.g. `IQ, IQN`); a third header arg on `ff_bank`
+/// is the bank width. The rest are boolean expressions.
 #[derive(Debug, Clone, Default)]
 pub struct FfData {
     pub variable1: Option<String>,
     pub variable2: Option<String>,
+    /// Bank width from `ff_bank (IQ, IQN, 4)`; `None` for a plain `ff`.
+    pub bank_width: Option<usize>,
     pub next_state: Option<String>,
     pub clocked_on: Option<String>,
     pub clocked_on_also: Option<String>,
     pub clear: Option<String>,
     pub preset: Option<String>,
+    pub clear_preset_var1: Option<String>,
+    pub clear_preset_var2: Option<String>,
     pub power_down_function: Option<String>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
 }
 
 /// A latch (`latch` / `latch_bank`) group.
@@ -190,10 +207,18 @@ pub struct FfData {
 pub struct LatchData {
     pub variable1: Option<String>,
     pub variable2: Option<String>,
+    /// Bank width from `latch_bank (IQ, IQN, 4)`; `None` for a plain `latch`.
+    pub bank_width: Option<usize>,
     pub enable: Option<String>,
+    pub enable_also: Option<String>,
     pub data_in: Option<String>,
     pub clear: Option<String>,
     pub preset: Option<String>,
+    pub clear_preset_var1: Option<String>,
+    pub clear_preset_var2: Option<String>,
+    pub power_down_function: Option<String>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
 }
 
 /// CCS power (`dynamic_current`): per-condition power/ground current waveforms.
@@ -229,6 +254,10 @@ pub struct PinData {
     pub power_down_function: Option<String>,
     pub timing_arcs: Vec<TimingArcData>,
     pub internal_powers: Vec<InternalPowerData>,
+    /// Pin-level CCSN stages (`ccsn_*_stage` groups directly on the pin).
+    pub ccsn_stages: Vec<CcsnStageData>,
+    /// Tables nested in a pin-level `receiver_capacitance () { ... }` group.
+    pub receiver_capacitances: Vec<TimingTableData>,
     pub attributes: Vec<(String, String)>,
     pub units: UnitContext,
 }
@@ -238,7 +267,13 @@ pub struct InternalPowerData {
     pub related_pin: Option<String>,
     pub related_pg_pin: Option<String>,
     pub when: Option<String>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
     pub tables: Vec<TimingTableData>,
+    /// LVF sigma/moment tables (`ocv_sigma_*`, `ocv_mean_shift_*`,
+    /// `ocv_std_dev_*`, `ocv_skewness_*`), kept out of `tables` so nominal
+    /// lookups and exports do not see them.
+    pub sigma_tables: Vec<TimingTableData>,
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +442,8 @@ pub struct TimingArcData {
     pub when: Option<String>,
     pub sdf_cond: Option<String>,
     pub timing_sense: Option<String>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
     pub tables: Vec<TimingTableData>,
     /// LVF `ocv_sigma_*` tables, in file order. Kept separate from `tables`
     /// so nominal lookups and exports do not see them.
@@ -584,7 +621,7 @@ pub fn sequential_flags(path: &str) -> Result<Vec<(String, bool)>, ParseLoadErro
         .into_iter()
         .filter_map(|cell| {
             seen.insert(cell.name.clone())
-                .then(|| (cell.name, cell.ff.is_some() || cell.latch.is_some()))
+                .then(|| (cell.name, !cell.ffs.is_empty() || !cell.latches.is_empty()))
         })
         .collect())
 }
@@ -2649,7 +2686,14 @@ impl<'a> Parser<'a> {
                             let attrs = self.parse_operating_conditions_body()?;
                             units.operating_conditions.push((oc_name, attrs));
                         }
-                        "lu_table_template" | "power_lut_template" | "output_current_template" => {
+                        "lu_table_template"
+                        | "power_lut_template"
+                        | "output_current_template"
+                        | "ocv_table_template"
+                        | "iv_table_template"
+                        | "propagation_lut_template"
+                        | "em_lut_template"
+                        | "compact_lut_template" => {
                             let tmpl_name = args.first().cloned().unwrap_or_default();
                             let (vars, axes) = self.parse_template_body()?;
                             units.templates.push((tmpl_name, vars));
@@ -2705,8 +2749,8 @@ impl<'a> Parser<'a> {
         let mut bundles = Vec::new();
         let mut attributes = Vec::new();
         let mut dynamic_currents = Vec::new();
-        let mut ff = None;
-        let mut latch = None;
+        let mut ffs = Vec::new();
+        let mut latches = Vec::new();
         let mut memory = false;
         let mut leakage_powers = Vec::new();
         let mut pg_pins = Vec::new();
@@ -2763,15 +2807,17 @@ impl<'a> Parser<'a> {
                                 self.parse_dynamic_current_body()?,
                             );
                         }
-                        // `ff_bank`/`latch_bank` reuse the same parser; the extra
-                        // bit-width arg is ignored. `statetable` is a tabular
-                        // state-transition group, not a boolean expression, so
-                        // it stays skipped.
+                        // `ff_bank`/`latch_bank` reuse the same parser; the
+                        // third header arg is the bank width. Every group is
+                        // kept in file order (multi-bit flops declare one
+                        // per bit): `ff`/`latch` below mirror the first.
+                        // `statetable` is a tabular state-transition group,
+                        // not a boolean expression, so it stays skipped.
                         "ff" | "ff_bank" => {
-                            ff = Some(self.parse_ff_body(&args)?);
+                            ffs.push(self.parse_ff_body(&args)?);
                         }
                         "latch" | "latch_bank" => {
-                            latch = Some(self.parse_latch_body(&args)?);
+                            latches.push(self.parse_latch_body(&args)?);
                         }
                         "memory" => {
                             memory = true;
@@ -2825,8 +2871,10 @@ impl<'a> Parser<'a> {
             bus_types,
             attributes,
             dynamic_currents,
-            ff,
-            latch,
+            ff: ffs.first().cloned(),
+            latch: latches.first().cloned(),
+            ffs,
+            latches,
             leakage_powers,
             pg_pins,
             units: UnitContext::default(),
@@ -2884,31 +2932,45 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse an `ff` / `ff_bank` body. `args` are the header arguments; the
-    /// first two are the state-variable names.
+    /// first two are the state-variable names and a third (on `ff_bank`) is
+    /// the bank width.
     pub fn parse_ff_body(&mut self, args: &[String]) -> Result<FfData, ParseError> {
         let mut ff = FfData {
             variable1: args.first().cloned(),
             variable2: args.get(1).cloned(),
+            bank_width: args
+                .get(2)
+                .and_then(|value| value.trim().parse::<usize>().ok()),
             ..FfData::default()
         };
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
-                let _args = self.read_args(&item_name)?;
+                let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        ff.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
                 }
-                self.consume_symbol(b';')?;
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
                 match item_name.as_str() {
-                    "next_state" => ff.next_state = Some(value),
-                    "clocked_on" => ff.clocked_on = Some(value),
-                    "clocked_on_also" => ff.clocked_on_also = Some(value),
-                    "clear" => ff.clear = Some(value),
-                    "preset" => ff.preset = Some(value),
-                    "power_down_function" => ff.power_down_function = Some(value),
+                    "next_state" => ff.next_state = Some(value.clone()),
+                    "clocked_on" => ff.clocked_on = Some(value.clone()),
+                    "clocked_on_also" => ff.clocked_on_also = Some(value.clone()),
+                    "clear" => ff.clear = Some(value.clone()),
+                    "preset" => ff.preset = Some(value.clone()),
+                    "clear_preset_var1" => ff.clear_preset_var1 = Some(value.clone()),
+                    "clear_preset_var2" => ff.clear_preset_var2 = Some(value.clone()),
+                    "power_down_function" => ff.power_down_function = Some(value.clone()),
                     _ => {}
+                }
+                if !self.project_cells {
+                    ff.attributes.push((item_name, value));
                 }
             } else {
                 return Err(self.error_here("expected '(' or ':' in ff group"));
@@ -2917,29 +2979,46 @@ impl<'a> Parser<'a> {
         Ok(ff)
     }
 
-    /// Parse a `latch` / `latch_bank` body.
+    /// Parse a `latch` / `latch_bank` body. `args` are the header arguments;
+    /// the first two are the state-variable names and a third (on
+    /// `latch_bank`) is the bank width.
     pub fn parse_latch_body(&mut self, args: &[String]) -> Result<LatchData, ParseError> {
         let mut latch = LatchData {
             variable1: args.first().cloned(),
             variable2: args.get(1).cloned(),
+            bank_width: args
+                .get(2)
+                .and_then(|value| value.trim().parse::<usize>().ok()),
             ..LatchData::default()
         };
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
-                let _args = self.read_args(&item_name)?;
+                let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        latch.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
                 }
-                self.consume_symbol(b';')?;
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
                 match item_name.as_str() {
-                    "enable" => latch.enable = Some(value),
-                    "data_in" => latch.data_in = Some(value),
-                    "clear" => latch.clear = Some(value),
-                    "preset" => latch.preset = Some(value),
+                    "enable" => latch.enable = Some(value.clone()),
+                    "enable_also" => latch.enable_also = Some(value.clone()),
+                    "data_in" => latch.data_in = Some(value.clone()),
+                    "clear" => latch.clear = Some(value.clone()),
+                    "preset" => latch.preset = Some(value.clone()),
+                    "clear_preset_var1" => latch.clear_preset_var1 = Some(value.clone()),
+                    "clear_preset_var2" => latch.clear_preset_var2 = Some(value.clone()),
+                    "power_down_function" => latch.power_down_function = Some(value.clone()),
                     _ => {}
+                }
+                if !self.project_cells {
+                    latch.attributes.push((item_name, value));
                 }
             } else {
                 return Err(self.error_here("expected '(' or ':' in latch group"));
@@ -3077,24 +3156,39 @@ impl<'a> Parser<'a> {
         let mut power_down_function = None;
         let mut timing_arcs = Vec::new();
         let mut internal_powers = Vec::new();
+        let mut ccsn_stages = Vec::new();
+        let mut receiver_capacitances = Vec::new();
         let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
                 let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
-                    match item_name.as_str() {
-                        "timing" => keep_nested(
+                    if item_name == "timing" {
+                        keep_nested(
                             self.project_cells,
                             &mut timing_arcs,
                             self.parse_timing_body()?,
-                        ),
-                        "internal_power" => keep_nested(
+                        );
+                    } else if item_name == "internal_power" {
+                        keep_nested(
                             self.project_cells,
                             &mut internal_powers,
                             self.parse_internal_power_body()?,
-                        ),
-                        _ => self.skip_group_body()?,
+                        );
+                    } else if is_ccsn_stage_group(&item_name) {
+                        keep_nested(
+                            self.project_cells,
+                            &mut ccsn_stages,
+                            self.parse_ccsn_stage_body(item_name)?,
+                        );
+                    } else if item_name == "receiver_capacitance" {
+                        let mut nested = self.parse_receiver_capacitance_body()?;
+                        if !self.project_cells {
+                            receiver_capacitances.append(&mut nested);
+                        }
+                    } else {
+                        self.skip_group_body()?;
                     }
                     self.consume_symbol(b';')?;
                 } else {
@@ -3126,6 +3220,8 @@ impl<'a> Parser<'a> {
             power_down_function,
             timing_arcs,
             internal_powers,
+            ccsn_stages,
+            receiver_capacitances,
             attributes,
             units: UnitContext::default(),
         })
@@ -3135,7 +3231,9 @@ impl<'a> Parser<'a> {
         let mut related_pin = None;
         let mut related_pg_pin = None;
         let mut when = None;
+        let mut attributes = Vec::new();
         let mut tables = Vec::new();
+        let mut sigma_tables = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
@@ -3148,21 +3246,36 @@ impl<'a> Parser<'a> {
                             let template = args.first().cloned();
                             tables.push(self.parse_timing_table_body(item_name, template)?);
                         }
+                    } else if is_sigma_table_group(&item_name) {
+                        if self.skip_tables {
+                            self.skip_group_body_fast()?;
+                        } else {
+                            let template = args.first().cloned();
+                            let mut table = self.parse_timing_table_body(item_name, template)?;
+                            if table.sigma_type.is_none() {
+                                table.sigma_type = Some("early_and_late".to_string());
+                            }
+                            sigma_tables.push(table);
+                        }
                     } else {
                         self.skip_group_body()?;
                     }
                     self.consume_symbol(b';')?;
                 } else {
+                    if !self.project_cells {
+                        attributes.push((item_name, args.join(", ")));
+                    }
                     self.consume_symbol(b';')?;
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
                 match item_name.as_str() {
-                    "related_pin" => related_pin = Some(value),
-                    "related_pg_pin" => related_pg_pin = Some(value),
-                    "when" => when = Some(value),
+                    "related_pin" => related_pin = Some(value.clone()),
+                    "related_pg_pin" => related_pg_pin = Some(value.clone()),
+                    "when" => when = Some(value.clone()),
                     _ => {}
                 }
+                keep_nested(self.project_cells, &mut attributes, (item_name, value));
             } else {
                 return Err(self.error_here("expected '(' or ':' after internal_power item name"));
             }
@@ -3171,7 +3284,9 @@ impl<'a> Parser<'a> {
             related_pin,
             related_pg_pin,
             when,
+            attributes,
             tables,
+            sigma_tables,
         })
     }
 
@@ -3236,6 +3351,8 @@ impl<'a> Parser<'a> {
                             power_down_function: None,
                             timing_arcs: Vec::new(),
                             internal_powers: Vec::new(),
+                            ccsn_stages: Vec::new(),
+                            receiver_capacitances: Vec::new(),
                             attributes: Vec::new(),
                             units: UnitContext::default(),
                         }));
@@ -3448,12 +3565,54 @@ impl<'a> Parser<'a> {
         Ok((vars, axes))
     }
 
+    /// Parse a `receiver_capacitance () { ... }` wrapper body: the nested
+    /// `receiver_capacitance1/2_rise/fall` tables, in file order. Unknown
+    /// nested groups and simple attributes are skipped; with `skip_tables`
+    /// the table bodies are byte-skipped and the result is empty.
+    pub fn parse_receiver_capacitance_body(&mut self) -> Result<Vec<TimingTableData>, ParseError> {
+        let mut tables = Vec::new();
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    let is_receiver_table = matches!(
+                        item_name.as_str(),
+                        "receiver_capacitance1_rise"
+                            | "receiver_capacitance1_fall"
+                            | "receiver_capacitance2_rise"
+                            | "receiver_capacitance2_fall"
+                    );
+                    if is_receiver_table {
+                        if self.skip_tables {
+                            self.skip_group_body_fast()?;
+                        } else {
+                            let template = args.first().cloned();
+                            tables.push(self.parse_timing_table_body(item_name, template)?);
+                        }
+                    } else {
+                        self.skip_group_body()?;
+                    }
+                    self.consume_symbol(b';')?;
+                } else {
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let _ = self.read_simple_attribute_value()?;
+            } else {
+                return Err(self.error_here("expected '(' or ':' in receiver_capacitance group"));
+            }
+        }
+        Ok(tables)
+    }
+
     pub fn parse_timing_body(&mut self) -> Result<TimingArcData, ParseError> {
         let mut related_pin = None;
         let mut timing_type = None;
         let mut when = None;
         let mut sdf_cond = None;
         let mut timing_sense = None;
+        let mut attributes = Vec::new();
         let mut tables = Vec::new();
         let mut sigma_tables = Vec::new();
         let mut ccsn_stages = Vec::new();
@@ -3479,6 +3638,11 @@ impl<'a> Parser<'a> {
                             }
                             sigma_tables.push(table);
                         }
+                    } else if item_name == "receiver_capacitance" {
+                        // The four receiver tables ride inside a wrapper in
+                        // some libraries; they join the arc's nominal tables.
+                        let mut nested = self.parse_receiver_capacitance_body()?;
+                        tables.append(&mut nested);
                     } else if is_timing_table_group(&item_name) {
                         if self.skip_tables {
                             self.skip_group_body_fast()?;
@@ -3491,18 +3655,22 @@ impl<'a> Parser<'a> {
                     }
                     self.consume_symbol(b';')?;
                 } else {
+                    if !self.project_cells {
+                        attributes.push((item_name, args.join(", ")));
+                    }
                     self.consume_symbol(b';')?;
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
                 match item_name.as_str() {
-                    "related_pin" => related_pin = Some(value),
-                    "timing_type" => timing_type = Some(value),
-                    "when" => when = Some(value),
-                    "sdf_cond" => sdf_cond = Some(value),
-                    "timing_sense" => timing_sense = Some(value),
+                    "related_pin" => related_pin = Some(value.clone()),
+                    "timing_type" => timing_type = Some(value.clone()),
+                    "when" => when = Some(value.clone()),
+                    "sdf_cond" => sdf_cond = Some(value.clone()),
+                    "timing_sense" => timing_sense = Some(value.clone()),
                     _ => {}
                 }
+                keep_nested(self.project_cells, &mut attributes, (item_name, value));
             } else {
                 return Err(self.error_here("expected '(' or ':' after timing item name"));
             }
@@ -3513,6 +3681,7 @@ impl<'a> Parser<'a> {
             when,
             sdf_cond,
             timing_sense,
+            attributes,
             tables,
             sigma_tables,
             ccsn_stages,
@@ -3879,10 +4048,15 @@ pub(crate) fn indexed_value(base: &str, index: Option<&str>) -> String {
     }
 }
 
-/// LVF sigma tables are named `ocv_sigma_*` (cell delay, transition,
-/// constraint, and future variants). They share the timing-table body.
+/// LVF sigma and moment tables are named `ocv_sigma_*`,
+/// `ocv_mean_shift_*`, `ocv_std_dev_*`, or `ocv_skewness_*` (cell delay,
+/// transition, constraint, power, and future variants). They share the
+/// timing-table body and live in `sigma_tables`, never in nominal `tables`.
 pub(crate) fn is_sigma_table_group(name: &str) -> bool {
     name.starts_with("ocv_sigma_")
+        || name.starts_with("ocv_mean_shift_")
+        || name.starts_with("ocv_std_dev_")
+        || name.starts_with("ocv_skewness_")
 }
 
 pub(crate) fn is_timing_table_group(name: &str) -> bool {
@@ -4880,6 +5054,29 @@ fn resolve_table_templates(
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
 ) {
+    fn resolve_stages(
+        stages: &mut [CcsnStageData],
+        templates: &[(String, [Option<String>; 3])],
+        template_axes: &[[Vec<f64>; 3]],
+    ) {
+        for stage in stages {
+            if let Some(table) = stage.dc_current.as_mut() {
+                resolve_table_templates_in(std::slice::from_mut(table), templates, template_axes);
+            }
+            resolve_table_templates_in(&mut stage.output_voltage_rise, templates, template_axes);
+            resolve_table_templates_in(&mut stage.output_voltage_fall, templates, template_axes);
+        }
+    }
+    fn resolve_powers(
+        powers: &mut [InternalPowerData],
+        templates: &[(String, [Option<String>; 3])],
+        template_axes: &[[Vec<f64>; 3]],
+    ) {
+        for group in powers {
+            resolve_table_templates_in(&mut group.tables, templates, template_axes);
+            resolve_table_templates_in(&mut group.sigma_tables, templates, template_axes);
+        }
+    }
     fn resolve_arcs(
         arcs: &mut [TimingArcData],
         templates: &[(String, [Option<String>; 3])],
@@ -4888,25 +5085,7 @@ fn resolve_table_templates(
         for arc in arcs {
             resolve_table_templates_in(&mut arc.tables, templates, template_axes);
             resolve_table_templates_in(&mut arc.sigma_tables, templates, template_axes);
-            for stage in &mut arc.ccsn_stages {
-                if let Some(table) = stage.dc_current.as_mut() {
-                    resolve_table_templates_in(
-                        std::slice::from_mut(table),
-                        templates,
-                        template_axes,
-                    );
-                }
-                resolve_table_templates_in(
-                    &mut stage.output_voltage_rise,
-                    templates,
-                    template_axes,
-                );
-                resolve_table_templates_in(
-                    &mut stage.output_voltage_fall,
-                    templates,
-                    template_axes,
-                );
-            }
+            resolve_stages(&mut arc.ccsn_stages, templates, template_axes);
         }
     }
     fn resolve_pins(
@@ -4916,9 +5095,9 @@ fn resolve_table_templates(
     ) {
         for pin in pins {
             resolve_arcs(&mut pin.timing_arcs, templates, template_axes);
-            for group in &mut pin.internal_powers {
-                resolve_table_templates_in(&mut group.tables, templates, template_axes);
-            }
+            resolve_powers(&mut pin.internal_powers, templates, template_axes);
+            resolve_stages(&mut pin.ccsn_stages, templates, template_axes);
+            resolve_table_templates_in(&mut pin.receiver_capacitances, templates, template_axes);
         }
     }
     for cell in cells {
@@ -4926,16 +5105,12 @@ fn resolve_table_templates(
         for bus in &mut cell.buses {
             resolve_arcs(&mut bus.timing_arcs, templates, template_axes);
             resolve_pins(&mut bus.pins, templates, template_axes);
-            for group in &mut bus.internal_powers {
-                resolve_table_templates_in(&mut group.tables, templates, template_axes);
-            }
+            resolve_powers(&mut bus.internal_powers, templates, template_axes);
         }
         for bundle in &mut cell.bundles {
             resolve_arcs(&mut bundle.timing_arcs, templates, template_axes);
             resolve_pins(&mut bundle.pins, templates, template_axes);
-            for group in &mut bundle.internal_powers {
-                resolve_table_templates_in(&mut group.tables, templates, template_axes);
-            }
+            resolve_powers(&mut bundle.internal_powers, templates, template_axes);
         }
         for dynamic in &mut cell.dynamic_currents {
             for group in &mut dynamic.switching_groups {
@@ -5236,7 +5411,7 @@ impl LibraryIndex {
             .ok_or_else(|| CellLookupError::Empty(name.to_string()))?;
         Ok(CellAttributes {
             name: cell.name.clone(),
-            is_sequential: cell.ff.is_some() || cell.latch.is_some(),
+            is_sequential: !cell.ffs.is_empty() || !cell.latches.is_empty(),
             attributes: cell.attributes,
         })
     }
@@ -5708,6 +5883,8 @@ mod bus_bundle_tests {
             power_down_function: None,
             timing_arcs: Vec::new(),
             internal_powers: Vec::new(),
+            ccsn_stages: Vec::new(),
+            receiver_capacitances: Vec::new(),
             attributes: Vec::new(),
             units: UnitContext::default(),
         }
@@ -5872,6 +6049,269 @@ mod bus_bundle_tests {
         );
         assert_eq!(cell.bundles[0].pins[0].direction.as_deref(), Some("input"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_bit_ff_and_latch_lists_keep_every_group() {
+        let doc = parse_str(
+            r#"library (t) {
+  cell (FF2) {
+    pin (D0) { direction : input; }
+    pin (Q0) { direction : output; }
+    ff (IQ0, IQN0) {
+      next_state : D0;
+      clocked_on : CK0;
+      clear_preset_var1 : "CLR";
+      custom_ff_attr : hello;
+    }
+    ff_bank (IQ1, IQN1, 4) {
+      next_state : D1;
+      clocked_on : CK1;
+      clocked_on_also : CK0;
+    }
+    latch (LQ, LQN) {
+      enable : CK1;
+      enable_also : CK0;
+      data_in : D0;
+      power_down_function : PD;
+    }
+    latch_bank (LQ2, LQN2, 2) {
+      enable : CK0;
+    }
+  }
+  cell (COMB) {
+    pin (A) { direction : input; }
+  }
+}
+"#,
+        );
+        let cell = &doc.cells[0];
+        assert_eq!(cell.ffs.len(), 2);
+        // Back-compat singular fields mirror the first group.
+        assert_eq!(
+            cell.ff.as_ref().map(|ff| ff.variable1.as_deref()),
+            Some(Some("IQ0"))
+        );
+        assert_eq!(cell.ffs[0].bank_width, None);
+        assert_eq!(cell.ffs[1].bank_width, Some(4));
+        assert_eq!(cell.ffs[1].clocked_on.as_deref(), Some("CK1"));
+        assert_eq!(cell.ffs[1].clocked_on_also.as_deref(), Some("CK0"));
+        assert_eq!(cell.ffs[0].clear_preset_var1.as_deref(), Some("CLR"));
+        assert_eq!(
+            cell.ff.as_ref().unwrap().clear_preset_var1.as_deref(),
+            Some("CLR")
+        );
+        assert_eq!(
+            attribute_value(&cell.ffs[0].attributes, "custom_ff_attr").as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            attribute_value(&cell.ffs[0].attributes, "clocked_on").as_deref(),
+            Some("CK0")
+        );
+        assert_eq!(cell.latches.len(), 2);
+        assert_eq!(
+            cell.latch.as_ref().map(|l| l.variable1.as_deref()),
+            Some(Some("LQ"))
+        );
+        assert_eq!(cell.latches[0].enable_also.as_deref(), Some("CK0"));
+        assert_eq!(cell.latches[0].power_down_function.as_deref(), Some("PD"));
+        assert_eq!(cell.latches[1].bank_width, Some(2));
+        assert_eq!(
+            attribute_value(&cell.latches[0].attributes, "enable_also").as_deref(),
+            Some("CK0")
+        );
+        assert!(doc.cells[1].ffs.is_empty() && doc.cells[1].latches.is_empty());
+        assert!(doc.cells[1].ff.is_none() && doc.cells[1].latch.is_none());
+    }
+
+    #[test]
+    fn sequential_flags_see_later_ff_and_latch_groups() {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "open_eda_seqflags_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seq.lib");
+        std::fs::write(
+            &path,
+            r#"library (t) {
+  cell (FF2) {
+    ff (A, B) { clocked_on : CK; }
+    ff (C, D) { clocked_on : CK; }
+  }
+  cell (LAT) {
+    latch (A, B) { enable : CK; }
+    latch (C, D) { enable : CK; }
+  }
+  cell (COMB) { pin (A) { direction : input; } }
+}
+"#,
+        )
+        .unwrap();
+        let flags = sequential_flags(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            flags,
+            vec![
+                ("FF2".to_string(), true),
+                ("LAT".to_string(), true),
+                ("COMB".to_string(), false),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timing_and_power_attributes_sigma_and_receiver_tables() {
+        let doc = parse_str(
+            r#"library (t) {
+  lu_table_template (delay_t) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.1, 0.2");
+    index_2 ("1.0, 2.0");
+  }
+  power_lut_template (pwr_t) {
+    variable_1 : input_transition_time;
+    index_1 ("0.1, 0.2");
+  }
+  ocv_table_template (ocv_t) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.1, 0.2");
+    index_2 ("1.0, 2.0");
+  }
+  cell (BUF) {
+    pin (A) { direction : input; }
+    pin (Z) {
+      direction : output;
+      timing () {
+        related_pin : "A";
+        mode : fast;
+        equal_or_opposite_output : ZN;
+        cell_rise (delay_t) { values ("1.0, 2.0", "3.0, 4.0"); }
+        ocv_sigma_cell_rise (ocv_t) { values ("0.1, 0.2", "0.3, 0.4"); }
+        ocv_std_dev_cell_rise (ocv_t) {
+          sigma_type : early;
+          values ("0.5, 0.6", "0.7, 0.8");
+        }
+        receiver_capacitance () {
+          receiver_capacitance2_fall (delay_t) { values ("0.05, 0.06", "0.07, 0.08"); }
+        }
+      }
+      internal_power () {
+        related_pin : "A";
+        mode : fast;
+        rise_power (pwr_t) { values ("1.0, 2.0"); }
+        ocv_sigma_rise_power (pwr_t) {
+          sigma_type : early;
+          values ("0.1, 0.2");
+        }
+        ocv_sigma_rise_power (pwr_t) {
+          sigma_type : late;
+          values ("0.3, 0.4");
+        }
+        ocv_mean_shift_rise_power (pwr_t) { values ("0.9, 1.0"); }
+        ocv_skewness_rise_power (pwr_t) { values ("1.1, 1.2"); }
+      }
+    }
+    pin (Q) {
+      direction : output;
+      ccsn_first_stage () {
+        is_inverting : true;
+        dc_current (delay_t) {
+          index_1 ("0.0, 1.0");
+          index_2 ("0.0, 1.0");
+          values ("0.1, 0.2", "0.3, 0.4");
+        }
+      }
+      receiver_capacitance () {
+        receiver_capacitance1_rise (delay_t) {
+          values ("0.01, 0.02", "0.03, 0.04");
+        }
+      }
+    }
+  }
+}
+"#,
+        );
+        // The extra template keyword registers like the classic three.
+        assert!(doc.templates.iter().any(|(name, _)| name == "ocv_t"));
+        assert_eq!(
+            doc.templates.iter().find(|(n, _)| n == "ocv_t").unwrap().1[0].as_deref(),
+            Some("input_net_transition")
+        );
+
+        let cell = &doc.cells[0];
+        let arc = &cell.pins[1].timing_arcs[0];
+        assert_eq!(
+            attribute_value(&arc.attributes, "mode").as_deref(),
+            Some("fast")
+        );
+        assert_eq!(
+            attribute_value(&arc.attributes, "equal_or_opposite_output").as_deref(),
+            Some("ZN")
+        );
+        assert_eq!(
+            attribute_value(&arc.attributes, "related_pin").as_deref(),
+            Some("A")
+        );
+        let nominal: Vec<&str> = arc.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(nominal, vec!["cell_rise", "receiver_capacitance2_fall"]);
+        let sigma: Vec<&str> = arc.sigma_tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(sigma, vec!["ocv_sigma_cell_rise", "ocv_std_dev_cell_rise"]);
+        assert_eq!(
+            arc.sigma_tables[0].sigma_type.as_deref(),
+            Some("early_and_late")
+        );
+        assert_eq!(arc.sigma_tables[1].sigma_type.as_deref(), Some("early"));
+        // The sigma template resolved on the moment tables too.
+        assert_eq!(
+            arc.sigma_tables[0].axis_vars[0].as_deref(),
+            Some("input_net_transition")
+        );
+
+        let power = &cell.pins[1].internal_powers[0];
+        assert_eq!(
+            attribute_value(&power.attributes, "mode").as_deref(),
+            Some("fast")
+        );
+        let nominal: Vec<&str> = power.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(nominal, vec!["rise_power"]);
+        let sigma: Vec<&str> = power.sigma_tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            sigma,
+            vec![
+                "ocv_sigma_rise_power",
+                "ocv_sigma_rise_power",
+                "ocv_mean_shift_rise_power",
+                "ocv_skewness_rise_power",
+            ]
+        );
+        assert_eq!(power.sigma_tables[0].sigma_type.as_deref(), Some("early"));
+        assert_eq!(power.sigma_tables[1].sigma_type.as_deref(), Some("late"));
+        assert_eq!(
+            power.sigma_tables[2].sigma_type.as_deref(),
+            Some("early_and_late")
+        );
+
+        let q = &cell.pins[2];
+        assert_eq!(q.ccsn_stages.len(), 1);
+        assert_eq!(q.ccsn_stages[0].name, "ccsn_first_stage");
+        assert_eq!(q.ccsn_stages[0].is_inverting.as_deref(), Some("true"));
+        let dc = q.ccsn_stages[0].dc_current.as_ref().unwrap();
+        assert_eq!(dc.values, vec![0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(q.receiver_capacitances.len(), 1);
+        assert_eq!(
+            q.receiver_capacitances[0].name,
+            "receiver_capacitance1_rise"
+        );
+        assert_eq!(
+            q.receiver_capacitances[0].axis_vars[0].as_deref(),
+            Some("input_net_transition")
+        );
     }
 }
 

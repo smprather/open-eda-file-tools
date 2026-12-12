@@ -196,8 +196,9 @@ The timing dataframe uses long-form rows with columns such as:
 ## LVF Sigma Tables
 
 Liberty Variation Format (LVF) libraries put per-arc 1-sigma spread tables
-inside `timing()` as `ocv_sigma_*` groups. They are exposed separately from
-the nominal tables:
+inside `timing()` as `ocv_sigma_*` groups, and higher-moment tables as
+`ocv_mean_shift_*`, `ocv_std_dev_*`, and `ocv_skewness_*`. They are exposed
+separately from the nominal tables:
 
 ```python
 arc.tables()        # nominal only: ["cell_rise", ...]
@@ -216,6 +217,16 @@ tables use the same axes, template resolution, flat row-major `values`,
 `lookup()`, and interpolation as nominal tables. They are not included in
 `tables()`, `timing_tables()`, or `to_polars()`.
 
+The same moment groups inside `internal_power()` are exposed on the power
+group with the same separation, `list[TimingTable]` listing, and
+disambiguation rules as `TimingArc`.
+
+```python
+power.tables()        # nominal: ["rise_power", ...]
+power.sigma_tables()  # list[TimingTable] (ocv_sigma_*, ocv_mean_shift_*, ...)
+power.sigma_table("ocv_sigma_rise_power", sigma_type="early")
+```
+
 ## Scalar Attributes And Units
 
 The document, the cell, the pin, the bus and the bundle expose their simple
@@ -232,7 +243,11 @@ bundle.get("capacitance")             # -> str | None
 
 The bus *type* is the one exception: `bus_type.attributes()` returns a
 `dict[str, str]` rather than a list of pairs, and `bus_type.get(key)` looks
-a key up in it.
+a key up in it. Timing arcs, internal-power groups and ff/latch groups
+expose the same `attributes()` / `get(key)` pair for their own simple and
+complex attributes; on a timing arc or power group the convenience
+properties `related_bus_pins`, `mode` and `equal_or_opposite_output` read
+the like-named attributes.
 
 Typed accessors return numbers instead, in the unit the library declares:
 
@@ -304,6 +319,30 @@ formats with that style; it returns `[]` when the bus has no `bus_type` or
 the type is undefined. Resolution happens at parse time, so it works the
 same for a sequential parse, a parallel parse, and a cell fetched from a
 `LibraryIndex`.
+
+## Multi-Bit State, Pin CCSN, And More Templates
+
+A multi-bit flop declares one `ff` group per bit (or one `ff_bank`), and
+`cell.ffs()` returns every group in file order; `cell.ff()` still returns
+the first, for existing callers. `ff_bank (IQ, IQN, 4)` reports
+`bank_width == 4` (`None` on a plain `ff`). The same holds for
+`cell.latches()` / `cell.latch()`, with `enable_also` and
+`power_down_function` on latch groups and `clear_preset_var1` /
+`clear_preset_var2` on both. Sequential detection (`is_seq`,
+`sequential_flags`, cell attributes, clock roles) considers every group,
+so a second-bit clock pin counts even when only the second `ff` names it.
+
+CCSN stages may also sit directly on a pin: `pin.ccsn_stages()` returns
+them with the same accessors as arc stages. A pin-level
+`receiver_capacitance () { ... }` wrapper's tables are returned by
+`pin.receiver_capacitances()`; the same wrapper inside `timing()` appends
+its four `receiver_capacitance*` tables to the arc's nominal tables, so
+`arc.tables()`, `timing_tables()` and `to_polars()` include them.
+
+Beyond the classic three, `ocv_table_template`, `iv_table_template`,
+`propagation_lut_template`, `em_lut_template` and `compact_lut_template`
+groups register in `doc.templates()` exactly like `lu_table_template`,
+including late declaration after the cells.
 
 ## Minimum Clock Pulse Width
 
@@ -590,6 +629,36 @@ cell.cell_leakage_power_watts
 cell.cell_footprint
 cell.dont_touch
 cell.dont_use
+cell.ff()                             # first ff group (compat)
+cell.latch()                          # first latch group (compat)
+cell.ffs()                            # every ff/ff_bank group
+cell.latches()                        # every latch/latch_bank group
+
+ff.variable1
+ff.bank_width                         # None for a plain ff
+ff.next_state
+ff.clocked_on
+ff.clocked_on_also
+ff.clear
+ff.preset
+ff.clear_preset_var1
+ff.clear_preset_var2
+ff.power_down_function
+ff.attributes()
+ff.get(key)
+
+latch.variable1
+latch.bank_width
+latch.enable
+latch.enable_also
+latch.data_in
+latch.clear
+latch.preset
+latch.clear_preset_var1
+latch.clear_preset_var2
+latch.power_down_function
+latch.attributes()
+latch.get(key)
 
 bus.name
 bus.direction
@@ -646,6 +715,8 @@ pin.direction
 pin.function
 pin.timing_arcs(related_pin=None, timing_type=None, when=None)
 pin.internal_power()
+pin.ccsn_stages()                     # CCSN stages on the pin itself
+pin.receiver_capacitances()           # pin-level receiver_capacitance tables
 pin.get(key)
 pin.set_attribute(key, value)
 pin.capacitance
@@ -665,11 +736,24 @@ pin.min_pulse_width()               # both forms of the minimum pulse width
 arc.related_pin
 arc.timing_type
 arc.when
+arc.attributes()
+arc.get(key)
+arc.related_bus_pins
+arc.mode
+arc.equal_or_opposite_output
 arc.tables()                        # nominal tables only
 arc.table(name)
 arc.sigma_tables()                  # LVF ocv_sigma_* tables
 arc.sigma_table(name, sigma_type=None)
 arc.ccsn_stages()                   # CCS-noise stage data (CCSN libs)
+
+power.attributes()
+power.get(key)
+power.related_bus_pins
+power.mode
+power.equal_or_opposite_output
+power.sigma_tables()                # LVF sigma/moment TimingTable list
+power.sigma_table(name, sigma_type=None)
 
 table.name
 table.sigma_type                    # None for nominal tables

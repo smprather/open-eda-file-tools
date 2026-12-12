@@ -20,6 +20,7 @@ the input format or backend still use the filename to select the parser.
 | Lazy random-access cell lookup on huge `.lib` | `liberty_tools.LibraryIndex.open(path)` | `.cell(name)` parses one cell on demand | `LibraryIndex` |
 | Extract timing or switching-energy tables to Polars | `doc.to_polars(kind="timing" \| "power", **filters)` | `when="..."` uses Boolean implication | `polars.DataFrame` |
 | Read LVF per-arc sigma tables | `arc.sigma_tables()` / `arc.sigma_table(name, sigma_type=...)` | Separate from nominal tables; defaults to `early_and_late` | `list[lt.TimingTable]` / `lt.TimingTable` |
+| Read LVF power sigma/moment tables | `power.sigma_tables()` / `power.sigma_table(name, sigma_type=...)` | Same separation and early/late disambiguation as timing | `list[lt.TimingTable]` / `lt.TimingTable` |
 | Compare two Liberty libraries | `liberty_tools.compare(a, b, ...)` | Aligns grids by axis role, never guesses | `Comparison` |
 | Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
@@ -198,6 +199,8 @@ cell.dont_use -> str | None
 cell.dynamic_currents() -> list[lt.DynamicCurrent]
 cell.ff() -> lt.Ff | None
 cell.latch() -> lt.Latch | None
+cell.ffs() -> list[lt.Ff]
+cell.latches() -> list[lt.Latch]
 cell.leakage_powers() -> list[lt.LeakagePower]
 cell.pg_pins() -> list[lt.PgPin]
 
@@ -229,6 +232,8 @@ pin.min_pulse_width_low_seconds -> float | None
 pin.min_pulse_width() -> lt.MinPulseWidth | None
 pin.timing_arcs(related_pin=None, timing_type=None, when=None) -> list[lt.TimingArc]
 pin.internal_power(related_pin=None, related_pg_pin=None, when=None) -> list[lt.InternalPower]
+pin.ccsn_stages() -> list[lt.CcsnStage]
+pin.receiver_capacitances() -> list[lt.TimingTable]
 pin.function_expr() -> lt.BooleanExpression | None
 pin.three_state_expr() -> lt.BooleanExpression | None
 pin.power_down_function_expr() -> lt.BooleanExpression | None
@@ -311,13 +316,74 @@ arc.timing_type -> str | None
 arc.when -> str | None
 arc.sdf_cond -> str | None
 arc.timing_sense -> str | None
+arc.attributes() -> list[tuple[str, str]]
+arc.get(key: str) -> str | None
+arc.related_bus_pins -> str | None
+arc.mode -> str | None
+arc.equal_or_opposite_output -> str | None
 arc.tables() -> list[str]                     # nominal tables only
 arc.table(name: str) -> lt.TimingTable
-arc.sigma_tables() -> list[lt.TimingTable]    # LVF ocv_sigma_* groups
+arc.sigma_tables() -> list[lt.TimingTable]    # LVF ocv_sigma_* / moment groups
 arc.sigma_table(name: str, sigma_type: str | None = None) -> lt.TimingTable
 arc.when_expr() -> lt.BooleanExpression | None
 arc.sdf_cond_expr() -> lt.BooleanExpression | None
 arc.ccsn_stages() -> list[lt.CcsnStage]
+
+# InternalPower properties & methods:
+power.related_pin -> str | None
+power.related_pg_pin -> str | None
+power.when -> str | None
+power.attributes() -> list[tuple[str, str]]
+power.get(key: str) -> str | None
+power.related_bus_pins -> str | None
+power.mode -> str | None
+power.equal_or_opposite_output -> str | None
+power.tables() -> list[str]
+power.table(name: str) -> lt.TimingTable
+power.sigma_tables() -> list[lt.TimingTable]
+power.sigma_table(name: str, sigma_type: str | None = None) -> lt.TimingTable
+power.when_expr() -> lt.BooleanExpression | None
+
+# Ff & Latch properties & methods:
+ff.variable1 -> str | None
+ff.variable2 -> str | None
+ff.bank_width -> int | None
+ff.next_state -> str | None
+ff.clocked_on -> str | None
+ff.clocked_on_also -> str | None
+ff.clear -> str | None
+ff.preset -> str | None
+ff.clear_preset_var1 -> str | None
+ff.clear_preset_var2 -> str | None
+ff.power_down_function -> str | None
+ff.attributes() -> list[tuple[str, str]]
+ff.get(key: str) -> str | None
+ff.next_state_expr() -> lt.BooleanExpression | None
+ff.clocked_on_expr() -> lt.BooleanExpression | None
+ff.clocked_on_also_expr() -> lt.BooleanExpression | None
+ff.clear_expr() -> lt.BooleanExpression | None
+ff.preset_expr() -> lt.BooleanExpression | None
+ff.power_down_function_expr() -> lt.BooleanExpression | None
+
+latch.variable1 -> str | None
+latch.variable2 -> str | None
+latch.bank_width -> int | None
+latch.enable -> str | None
+latch.enable_also -> str | None
+latch.data_in -> str | None
+latch.clear -> str | None
+latch.preset -> str | None
+latch.clear_preset_var1 -> str | None
+latch.clear_preset_var2 -> str | None
+latch.power_down_function -> str | None
+latch.attributes() -> list[tuple[str, str]]
+latch.get(key: str) -> str | None
+latch.enable_expr() -> lt.BooleanExpression | None
+latch.enable_also_expr() -> lt.BooleanExpression | None
+latch.power_down_function_expr() -> lt.BooleanExpression | None
+latch.data_in_expr() -> lt.BooleanExpression | None
+latch.clear_expr() -> lt.BooleanExpression | None
+latch.preset_expr() -> lt.BooleanExpression | None
 
 table.name -> str
 table.sigma_type -> str | None                # None for nominal tables

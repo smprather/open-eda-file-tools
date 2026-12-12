@@ -99,15 +99,16 @@ def cell_clock_role(cell) -> CellClockRole:
     for pin_name, direction, get in entries:
         add(pin_name, direction, get)
 
-    ff = cell.ff()
-    latch = cell.latch()
-    sequential = ff is not None or latch is not None
+    ffs = cell.ffs()
+    latches = cell.latches()
+    sequential = bool(ffs or latches)
     state_clocks: list[str] = []
-    if ff is not None:
+    for ff in ffs:
         state_clocks += _expression_pins(ff.clocked_on, inputs)
         state_clocks += _expression_pins(ff.clocked_on_also, inputs)
-    if latch is not None:
+    for latch in latches:
         state_clocks += _expression_pins(latch.enable, inputs)
+        state_clocks += _expression_pins(latch.enable_also, inputs)
     clock_inputs = [pin for pin in flagged["clock"] if pin in inputs]
 
     if cell.get("clock_gating_integrated_cell") is not None:

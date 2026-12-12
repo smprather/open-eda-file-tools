@@ -119,6 +119,8 @@ fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
                 power_down_function: bus.power_down_function.clone(),
                 timing_arcs: Vec::new(),
                 internal_powers: Vec::new(),
+                ccsn_stages: Vec::new(),
+                receiver_capacitances: Vec::new(),
                 attributes: bus.attributes.clone(),
                 units: bus.units,
             });
@@ -134,6 +136,8 @@ fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
                 power_down_function: bundle.power_down_function.clone(),
                 timing_arcs: Vec::new(),
                 internal_powers: Vec::new(),
+                ccsn_stages: Vec::new(),
+                receiver_capacitances: Vec::new(),
                 attributes: bundle.attributes.clone(),
                 units: bundle.units,
             });
@@ -157,18 +161,22 @@ fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
         .filter(|pin| pin.direction.as_deref() == Some("output"))
         .collect();
     let clock_inputs = flagged_pins(&inputs, "clock");
-    let ff = cell.ff.as_ref();
-    let latch = cell.latch.as_ref();
-    let sequential = ff.is_some() || latch.is_some();
-    let state_clocks: Vec<_> = [
-        ff.and_then(|ff| ff.clocked_on.as_deref()),
-        ff.and_then(|ff| ff.clocked_on_also.as_deref()),
-        latch.and_then(|latch| latch.enable.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .flat_map(|expression| expression_pins(expression, &inputs))
-    .collect();
+    let sequential = !cell.ffs.is_empty() || !cell.latches.is_empty();
+    // Every state element contributes its clocks, in declaration order:
+    // each ff's clocked_on then clocked_on_also, then each latch's enable
+    // then enable_also.
+    let state_clocks: Vec<_> = cell
+        .ffs
+        .iter()
+        .flat_map(|ff| [ff.clocked_on.as_deref(), ff.clocked_on_also.as_deref()])
+        .chain(
+            cell.latches
+                .iter()
+                .flat_map(|latch| [latch.enable.as_deref(), latch.enable_also.as_deref()]),
+        )
+        .flatten()
+        .flat_map(|expression| expression_pins(expression, &inputs))
+        .collect();
 
     if cell
         .attributes

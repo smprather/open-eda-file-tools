@@ -267,6 +267,8 @@ struct Ff {
     #[pyo3(get)]
     variable2: Option<String>,
     #[pyo3(get)]
+    bank_width: Option<usize>,
+    #[pyo3(get)]
     next_state: Option<String>,
     #[pyo3(get)]
     clocked_on: Option<String>,
@@ -277,19 +279,28 @@ struct Ff {
     #[pyo3(get)]
     preset: Option<String>,
     #[pyo3(get)]
+    clear_preset_var1: Option<String>,
+    #[pyo3(get)]
+    clear_preset_var2: Option<String>,
+    #[pyo3(get)]
     power_down_function: Option<String>,
+    attributes: Vec<(String, String)>,
 }
 impl From<FfData> for Ff {
     fn from(value: FfData) -> Self {
         Self {
             variable1: value.variable1,
             variable2: value.variable2,
+            bank_width: value.bank_width,
             next_state: value.next_state,
             clocked_on: value.clocked_on,
             clocked_on_also: value.clocked_on_also,
             clear: value.clear,
             preset: value.preset,
+            clear_preset_var1: value.clear_preset_var1,
+            clear_preset_var2: value.clear_preset_var2,
             power_down_function: value.power_down_function,
+            attributes: value.attributes,
         }
     }
 }
@@ -313,6 +324,15 @@ impl Ff {
     fn power_down_function_expr(&self) -> PyResult<Option<BooleanExpression>> {
         expr_of(&self.power_down_function)
     }
+    /// Ordered `(name, value)` attributes of the ff group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+
+    /// Value of an ff attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
 }
 #[pyclass(from_py_object)]
 #[derive(Clone)]
@@ -322,23 +342,40 @@ struct Latch {
     #[pyo3(get)]
     variable2: Option<String>,
     #[pyo3(get)]
+    bank_width: Option<usize>,
+    #[pyo3(get)]
     enable: Option<String>,
+    #[pyo3(get)]
+    enable_also: Option<String>,
     #[pyo3(get)]
     data_in: Option<String>,
     #[pyo3(get)]
     clear: Option<String>,
     #[pyo3(get)]
     preset: Option<String>,
+    #[pyo3(get)]
+    clear_preset_var1: Option<String>,
+    #[pyo3(get)]
+    clear_preset_var2: Option<String>,
+    #[pyo3(get)]
+    power_down_function: Option<String>,
+    attributes: Vec<(String, String)>,
 }
 impl From<LatchData> for Latch {
     fn from(value: LatchData) -> Self {
         Self {
             variable1: value.variable1,
             variable2: value.variable2,
+            bank_width: value.bank_width,
             enable: value.enable,
+            enable_also: value.enable_also,
             data_in: value.data_in,
             clear: value.clear,
             preset: value.preset,
+            clear_preset_var1: value.clear_preset_var1,
+            clear_preset_var2: value.clear_preset_var2,
+            power_down_function: value.power_down_function,
+            attributes: value.attributes,
         }
     }
 }
@@ -355,6 +392,21 @@ impl Latch {
     }
     fn preset_expr(&self) -> PyResult<Option<BooleanExpression>> {
         expr_of(&self.preset)
+    }
+    fn enable_also_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.enable_also)
+    }
+    fn power_down_function_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.power_down_function)
+    }
+    /// Ordered `(name, value)` attributes of the latch group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+
+    /// Value of a latch attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
     }
 }
 impl From<Shared<CellData>> for Cell {
@@ -952,6 +1004,16 @@ impl Cell {
         self.latch.clone().map(Latch::from)
     }
 
+    /// Every `ff`/`ff_bank` group of the cell, in file order.
+    fn ffs(&self) -> Vec<Ff> {
+        self.data.ffs.iter().cloned().map(Ff::from).collect()
+    }
+
+    /// Every `latch`/`latch_bank` group of the cell, in file order.
+    fn latches(&self) -> Vec<Latch> {
+        self.data.latches.iter().cloned().map(Latch::from).collect()
+    }
+
     /// `leakage_power` groups (state-dependent / default static leakage).
     fn leakage_powers(&self) -> Vec<LeakagePower> {
         self.leakage_powers
@@ -1136,6 +1198,22 @@ impl Pin {
             .map(|(index, _)| self.data.child(|data| &data.internal_powers, index))
             .map(InternalPower::from)
             .collect())
+    }
+
+    /// CCSN stages declared directly on this pin, in file order.
+    fn ccsn_stages(&self) -> Vec<CcsnStage> {
+        self.data
+            .children(|data| &data.ccsn_stages)
+            .map(CcsnStage::from)
+            .collect()
+    }
+
+    /// Tables nested in a pin-level `receiver_capacitance () { ... }` group.
+    fn receiver_capacitances(&self) -> Vec<TimingTable> {
+        self.data
+            .children(|data| &data.receiver_capacitances)
+            .map(TimingTable::from)
+            .collect()
     }
 
     /// Ordered `(name, value)` simple/complex attributes of the pin group.
@@ -1335,6 +1413,100 @@ impl InternalPower {
             .map(|index| self.data.child(|data| &data.tables, index))
             .map(TimingTable::from)
             .ok_or_else(|| PyKeyError::new_err(format!("unknown power table {name:?}")))
+    }
+
+    /// Ordered `(name, value)` internal-power attributes.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+
+    /// Value of an internal-power attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
+
+    /// `related_bus_pins`, if declared on the group.
+    #[getter]
+    fn related_bus_pins(&self) -> Option<String> {
+        self.get("related_bus_pins")
+    }
+
+    /// `mode`, if declared on the group.
+    #[getter]
+    fn mode(&self) -> Option<String> {
+        self.get("mode")
+    }
+
+    /// `equal_or_opposite_output`, if declared on the group.
+    #[getter]
+    fn equal_or_opposite_output(&self) -> Option<String> {
+        self.get("equal_or_opposite_output")
+    }
+
+    /// LVF sigma/moment tables of this power group, in source order.
+    fn sigma_tables(&self) -> Vec<TimingTable> {
+        self.data
+            .children(|data| &data.sigma_tables)
+            .map(TimingTable::from)
+            .collect()
+    }
+
+    /// The power LVF table `name`, optionally narrowed by `sigma_type`.
+    ///
+    /// Early and late tables share a name, so without `sigma_type` a name
+    /// matching more than one table raises `ValueError`; pass
+    /// `sigma_type="early"` or `"late"` to select one side. A table with
+    /// no declared `sigma_type` counts as `early_and_late` (the parser
+    /// fills that default). Mirrors `TimingArc::sigma_table`.
+    #[pyo3(signature = (name, sigma_type=None))]
+    fn sigma_table(&self, name: &str, sigma_type: Option<&str>) -> PyResult<TimingTable> {
+        let indices: Vec<usize> = self
+            .sigma_tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| {
+                table.name == name
+                    && sigma_type.is_none_or(|wanted| {
+                        table
+                            .sigma_type
+                            .as_deref()
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        match indices.as_slice() {
+            [] => {
+                let available = self
+                    .sigma_tables
+                    .iter()
+                    .map(|table| {
+                        format!(
+                            "{}:{}",
+                            table.name,
+                            table.sigma_type.as_deref().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(PyKeyError::new_err(format!(
+                    "unknown power sigma table {name:?} (available: {available})"
+                )))
+            }
+            [index] => Ok(TimingTable::from(
+                self.data.child(|data| &data.sigma_tables, *index),
+            )),
+            _ => {
+                let types = indices
+                    .iter()
+                    .filter_map(|&index| self.sigma_tables[index].sigma_type.as_deref())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(PyValueError::new_err(format!(
+                    "power table {name:?} has multiple sigma types ({types}); pass sigma_type="
+                )))
+            }
+        }
     }
 
     /// The `when` condition as a parsed `BooleanExpression` (None if absent).
@@ -1890,6 +2062,34 @@ impl TimingArc {
     /// The `when` condition as a parsed `BooleanExpression` (None if absent).
     fn when_expr(&self) -> PyResult<Option<BooleanExpression>> {
         expr_of(&self.when)
+    }
+
+    /// Ordered `(name, value)` timing attributes.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+
+    /// Value of a timing attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
+
+    /// `related_bus_pins`, if declared on the timing group.
+    #[getter]
+    fn related_bus_pins(&self) -> Option<String> {
+        self.get("related_bus_pins")
+    }
+
+    /// `mode`, if declared on the timing group.
+    #[getter]
+    fn mode(&self) -> Option<String> {
+        self.get("mode")
+    }
+
+    /// `equal_or_opposite_output`, if declared on the timing group.
+    #[getter]
+    fn equal_or_opposite_output(&self) -> Option<String> {
+        self.get("equal_or_opposite_output")
     }
 
     /// The `sdf_cond` condition as a parsed `BooleanExpression` (None if absent).

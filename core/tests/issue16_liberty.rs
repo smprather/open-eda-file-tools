@@ -228,6 +228,44 @@ fn bus_and_bundle_clock_pins_make_a_macro_an_endpoint() {
 }
 
 #[test]
+fn every_ff_and_latch_group_contributes_its_clocks() {
+    let dir = TestDir::new();
+    let path = dir.write(
+        "multiff.lib",
+        r#"
+        cell (FF2) {
+            pin (D0) { direction : input; }
+            pin (D1) { direction : input; }
+            pin (CK0) { direction : input; }
+            pin (CK1) { direction : input; }
+            pin (Q0) { direction : output; }
+            pin (Q1) { direction : output; }
+            ff (IQ0, IQN0) {
+                next_state : D0;
+                clocked_on : CK0;
+            }
+            ff_bank (IQ1, IQN1, 4) {
+                next_state : D1;
+                clocked_on_also : CK1;
+            }
+            latch (LQ, LQN) {
+                enable : CK0;
+                enable_also : CK1;
+                data_in : D0;
+            }
+        }
+        "#,
+    );
+    let roles = cell_clock_roles_for_cells(&[path], &wanted(&["FF2"])).unwrap();
+    let role = &roles["FF2"];
+    // CK1 reaches the role only through the second ff's clocked_on_also
+    // (and the latch's enable_also); either alone would suffice.
+    assert_eq!(role.clock_pins, ["CK0", "CK1"]);
+    assert!(role.sequential && role.endpoint);
+    assert!(!role.clock_gate);
+}
+
+#[test]
 fn real_memory_group_marks_an_endpoint_without_a_declared_clock() {
     let dir = TestDir::new();
     let path = dir.write(

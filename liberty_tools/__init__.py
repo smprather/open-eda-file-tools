@@ -470,14 +470,22 @@ class Cell:
         return [DynamicCurrent(dc) for dc in self._native.dynamic_currents()]
 
     def ff(self) -> Ff | None:
-        """The flip-flop (``ff`` / ``ff_bank``) group, if the cell is sequential."""
+        """The first flip-flop (``ff`` / ``ff_bank``) group, if present."""
         native = self._native.ff()
         return Ff(native) if native is not None else None
 
     def latch(self) -> Latch | None:
-        """The latch (``latch`` / ``latch_bank``) group, if present."""
+        """The first latch (``latch`` / ``latch_bank``) group, if present."""
         native = self._native.latch()
         return Latch(native) if native is not None else None
+
+    def ffs(self) -> list[Ff]:
+        """Every ``ff``/``ff_bank`` group of the cell, in file order."""
+        return [Ff(ff) for ff in self._native.ffs()]
+
+    def latches(self) -> list[Latch]:
+        """Every ``latch``/``latch_bank`` group of the cell, in file order."""
+        return [Latch(latch) for latch in self._native.latches()]
 
     def leakage_powers(self) -> list[LeakagePower]:
         """``leakage_power`` groups (state-dependent / default static leakage)."""
@@ -577,6 +585,16 @@ class Pin:
                 related_pg_pin=related_pg_pin,
                 when=when,
             )
+        ]
+
+    def ccsn_stages(self) -> list[CcsnStage]:
+        """CCSN stages declared directly on this pin, in file order."""
+        return [CcsnStage(stage) for stage in self._native.ccsn_stages()]
+
+    def receiver_capacitances(self) -> list[TimingTable]:
+        """Tables nested in a pin-level ``receiver_capacitance`` group."""
+        return [
+            TimingTable(table) for table in self._native.receiver_capacitances()
         ]
 
     def attributes(self) -> list[tuple[str, str]]:
@@ -1135,6 +1153,29 @@ class TimingArc:
     def timing_sense(self) -> str | None:
         return self._native.timing_sense
 
+    def attributes(self) -> list[tuple[str, str]]:
+        """Ordered ``(name, value)`` simple/complex timing attributes."""
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        """Value of a timing attribute, or ``None`` if it is absent."""
+        return self._native.get(key)
+
+    @property
+    def related_bus_pins(self) -> str | None:
+        """``related_bus_pins``, if declared on the timing group."""
+        return self._native.related_bus_pins
+
+    @property
+    def mode(self) -> str | None:
+        """``mode``, if declared on the timing group."""
+        return self._native.mode
+
+    @property
+    def equal_or_opposite_output(self) -> str | None:
+        """``equal_or_opposite_output``, if declared on the timing group."""
+        return self._native.equal_or_opposite_output
+
     def when_expr(self) -> BooleanExpression | None:
         """The ``when`` condition as a parsed :class:`BooleanExpression` (None if absent)."""
         return _wrap_expr(self._native.when_expr())
@@ -1248,6 +1289,29 @@ class InternalPower:
         """The ``when`` condition as a parsed :class:`BooleanExpression` (None if absent)."""
         return _wrap_expr(self._native.when_expr())
 
+    def attributes(self) -> list[tuple[str, str]]:
+        """Ordered ``(name, value)`` simple/complex internal-power attributes."""
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        """Value of an internal-power attribute, or ``None`` if absent."""
+        return self._native.get(key)
+
+    @property
+    def related_bus_pins(self) -> str | None:
+        """``related_bus_pins``, if declared on the group."""
+        return self._native.related_bus_pins
+
+    @property
+    def mode(self) -> str | None:
+        """``mode``, if declared on the group."""
+        return self._native.mode
+
+    @property
+    def equal_or_opposite_output(self) -> str | None:
+        """``equal_or_opposite_output``, if declared on the group."""
+        return self._native.equal_or_opposite_output
+
     def tables(self) -> list[str]:
         return self._native.tables()
 
@@ -1256,6 +1320,28 @@ class InternalPower:
 
     def table(self, name: str) -> TimingTable:
         return TimingTable(self._native.table(name))
+
+    def sigma_tables(self) -> list[TimingTable]:
+        """LVF sigma/moment power tables of this group, in source order.
+
+        Each table carries :attr:`TimingTable.sigma_type` (``"early"``,
+        ``"late"`` or ``"early_and_late"``). Sigma tables are kept out of
+        :meth:`tables` so nominal lookups and exports are unchanged.
+        """
+        return [TimingTable(table) for table in self._native.sigma_tables()]
+
+    def sigma_table(
+        self, name: str, sigma_type: str | None = None
+    ) -> TimingTable:
+        """One LVF sigma/moment power table by name.
+
+        Early and late groups share a name, so an ambiguous lookup raises
+        ``ValueError`` instead of returning an arbitrary group; pass
+        ``sigma_type="early"`` or ``"late"`` to select one side. A table
+        with no declared ``sigma_type`` counts as ``"early_and_late"``.
+        Unknown names raise ``KeyError``.
+        """
+        return TimingTable(self._native.sigma_table(name, sigma_type))
 
 
 class DynamicCurrent:
@@ -1380,6 +1466,11 @@ class Ff:
         return self._native.variable2
 
     @property
+    def bank_width(self) -> int | None:
+        """Bank width from ``ff_bank``, or ``None`` for a plain ``ff``."""
+        return self._native.bank_width
+
+    @property
     def next_state(self) -> str | None:
         return self._native.next_state
 
@@ -1400,8 +1491,26 @@ class Ff:
         return self._native.preset
 
     @property
+    def clear_preset_var1(self) -> str | None:
+        """``clear_preset_var1`` expression text, if declared."""
+        return self._native.clear_preset_var1
+
+    @property
+    def clear_preset_var2(self) -> str | None:
+        """``clear_preset_var2`` expression text, if declared."""
+        return self._native.clear_preset_var2
+
+    @property
     def power_down_function(self) -> str | None:
         return self._native.power_down_function
+
+    def attributes(self) -> list[tuple[str, str]]:
+        """Ordered ``(name, value)`` attributes of the ff group."""
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        """Value of an ff attribute, or ``None`` if absent."""
+        return self._native.get(key)
 
     def next_state_expr(self) -> BooleanExpression | None:
         return _wrap_expr(self._native.next_state_expr())
@@ -1437,8 +1546,18 @@ class Latch:
         return self._native.variable2
 
     @property
+    def bank_width(self) -> int | None:
+        """Bank width from ``latch_bank``, or ``None`` for a plain ``latch``."""
+        return self._native.bank_width
+
+    @property
     def enable(self) -> str | None:
         return self._native.enable
+
+    @property
+    def enable_also(self) -> str | None:
+        """``enable_also`` expression text, if declared."""
+        return self._native.enable_also
 
     @property
     def data_in(self) -> str | None:
@@ -1452,8 +1571,39 @@ class Latch:
     def preset(self) -> str | None:
         return self._native.preset
 
+    @property
+    def clear_preset_var1(self) -> str | None:
+        """``clear_preset_var1`` expression text, if declared."""
+        return self._native.clear_preset_var1
+
+    @property
+    def clear_preset_var2(self) -> str | None:
+        """``clear_preset_var2`` expression text, if declared."""
+        return self._native.clear_preset_var2
+
+    @property
+    def power_down_function(self) -> str | None:
+        """``power_down_function`` expression text, if declared."""
+        return self._native.power_down_function
+
+    def attributes(self) -> list[tuple[str, str]]:
+        """Ordered ``(name, value)`` attributes of the latch group."""
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        """Value of a latch attribute, or ``None`` if absent."""
+        return self._native.get(key)
+
     def enable_expr(self) -> BooleanExpression | None:
         return _wrap_expr(self._native.enable_expr())
+
+    def enable_also_expr(self) -> BooleanExpression | None:
+        """The ``enable_also`` condition as a parsed :class:`BooleanExpression`."""
+        return _wrap_expr(self._native.enable_also_expr())
+
+    def power_down_function_expr(self) -> BooleanExpression | None:
+        """The ``power_down_function`` as a parsed :class:`BooleanExpression`."""
+        return _wrap_expr(self._native.power_down_function_expr())
 
     def data_in_expr(self) -> BooleanExpression | None:
         return _wrap_expr(self._native.data_in_expr())
