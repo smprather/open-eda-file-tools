@@ -218,20 +218,21 @@ tables use the same axes, template resolution, flat row-major `values`,
 
 ## Scalar Attributes And Units
 
-The document, the cell and the pin expose their simple and complex
-attributes as `(name, value)` string pairs, and the same `get()` accessor
-works on all three:
+The document, the cell, the pin, the bus and the bundle expose their simple
+and complex attributes as `(name, value)` string pairs, and the same `get()`
+accessor works on all of them:
 
 ```python
 doc.get("default_max_transition")     # -> str | None
 cell.get("cell_leakage_power")        # -> str | None
 pin.get("capacitance")                # -> str | None
+bus.get("capacitance")                # -> str | None
+bundle.get("capacitance")             # -> str | None
 ```
 
-Buses and bundles have no attributes of their own — they carry a name, a
-direction, a function and their member pins. The bus *type* is the one
-exception: `bus_type.attributes()` returns a `dict[str, str]` rather than a
-list of pairs, and `bus_type.get(key)` looks a key up in it.
+The bus *type* is the one exception: `bus_type.attributes()` returns a
+`dict[str, str]` rather than a list of pairs, and `bus_type.get(key)` looks
+a key up in it.
 
 Typed accessors return numbers instead, in the unit the library declares:
 
@@ -257,6 +258,52 @@ doc.current_unit           # "1mA"
 doc.leakage_power_unit     # "1pW"
 doc.energy_unit_joules()   # the SI scale of internal_power energy values
 ```
+
+## Buses, Bundles, And Bus Types
+
+A bus or bundle carries the same scalar accessors as a pin (`capacitance`,
+`rise_capacitance`, `fall_capacitance`, `max_transition`, `max_capacitance`,
+`min_capacitance`, each with its SI-suffixed form), plus `three_state` /
+`power_down_function` and their `*_expr()` accessors. An `internal_power`
+group declared on the bus or bundle itself is returned by
+`bus.internal_power()` / `bundle.internal_power()` with the same filters as
+`pin.internal_power()`, and its tables appear in
+`internal_power_tables()` / `to_polars(kind="power")` under the bus or bundle
+name in the `pin` column.
+
+A child pin inherits `direction`, `three_state` and `power_down_function`
+from its bus or bundle when it does not declare its own; an explicit value
+on the pin always wins. Inheritance is applied after the whole container
+body is read, so `direction` may follow `members(...)` or the pin groups.
+`members` accepts comma-separated, space-separated, and one quoted
+comma-separated string: `members ("A, B, C")` yields `["A", "B", "C"]` with
+no trailing commas. A bus's `members(...)` also creates its member pins.
+
+`bus.pin(name)` and `bundle.pin(name)` match an exact pin name first. When
+a pin is declared as a slice, `D[7:0]`, a lookup for `D[3]` returns that
+slice pin; an index outside every slice raises `KeyError`.
+
+The shared-body list syntax is expanded at parse time: `pin (A, B, C) { ... }`
+(in a cell, a bus, or a bundle) and `pg_pin (VDD1, VDD2) { ... }` parse the
+body once and clone it under each name.
+
+Bus types come from library-level `type (...)` groups (`doc.bus_types()` /
+`doc.bus_type(name)`, and the same pair on `LibraryIndex`) and from
+cell-local `type (...)` groups inside a cell (`cell.bus_types()` /
+`cell.bus_type(name)`). A `BusType` exposes typed properties — `base_type`,
+`data_type`, `bit_width`, `bit_from`, `bit_to`, `downto` — beside
+`attributes()` and `get(key)`. `bus_type.bit_names(bus_name, style)` formats
+the type's indices with a naming style: an explicit `bit_from`..`bit_to`
+range wins, otherwise `bit_width` counts down from the top when `downto` is
+true and up from zero otherwise.
+
+`doc.bus_naming_style` is the library's `bus_naming_style` format string,
+defaulting to `"%s[%d]"`. `bus.bit_names()` resolves the bus's `bus_type`
+against the cell-local definitions first, then the library-level ones, and
+formats with that style; it returns `[]` when the bus has no `bus_type` or
+the type is undefined. Resolution happens at parse time, so it works the
+same for a sequential parse, a parallel parse, and a cell fetched from a
+`LibraryIndex`.
 
 ## Minimum Clock Pulse Width
 
@@ -319,11 +366,17 @@ The writer rules:
 
 - Only the **last edit of an attribute** counts: setting the same attribute
   twice writes the value of the second call.
-- The writer patches **the cell or the pin the caller addressed**. A pin
-  name that matches more than one group of the cell, and that carries no
-  container information, makes the **write fail** (`ValueError`) instead of
-  patching an arbitrary one; reach the pin through its bus or bundle
+- The writer patches **the cell, pin, bus or bundle the caller addressed**.
+  A pin name that matches more than one group of the cell, and that carries
+  no container information, makes the **write fail** (`ValueError`) instead
+  of patching an arbitrary one; reach the pin through its bus or bundle
   (`doc.cell("c").bus("B").pin("P")`) to say which one you mean.
+  `bus.set_attribute(...)` / `bundle.set_attribute(...)` patch directly
+  inside the `bus (...)` / `bundle (...)` group, never in a nested pin
+  group, and raise `RuntimeError` on a handle with no owning document. A
+  pin created by a `pin (A, B) { ... }` list shares the first pin's source
+  group: editing the first name patches that group, and editing a later
+  name fails the write (`ValueError`) rather than guessing.
 - An attribute value is written **unquoted only when it matches
   `^[A-Za-z0-9_+.\-]+$`**; every other value is written as a quoted string
   with `\` and `"` escaped, so that the file parses back to exactly the
@@ -331,6 +384,9 @@ The writer rules:
 - `set_attribute()` on a **pin** updates the typed pin fields immediately:
   `direction`, `function`, `three_state` and `power_down_function` (and the
   `*_expr()` accessors built on them) see the new value without a re-parse.
+  The same holds on a **bus** (`direction`, `function`, `three_state`,
+  `power_down_function`, `bus_type`) and a **bundle** (the same minus
+  `bus_type`, plus `members`).
 
 ## Comparing Two Libraries
 
@@ -510,6 +566,7 @@ doc.nom_voltage
 doc.nom_temperature
 doc.capacitive_load_unit
 doc.capacitive_load_multiplier
+doc.bus_naming_style
 doc.leakage_power_unit
 doc.energy_unit_joules()
 doc.to_string()                     # the Liberty text, with edits applied
@@ -523,6 +580,8 @@ cell.buses()
 cell.bus(name)
 cell.bundles()
 cell.bundle(name)
+cell.bus_types()                      # this cell's own type definitions
+cell.bus_type(name)
 cell.get(key)
 cell.set_attribute(key, value)
 cell.set_area(value)
@@ -535,19 +594,52 @@ cell.dont_use
 bus.name
 bus.direction
 bus.function
+bus.three_state
+bus.power_down_function
 bus.bus_type
+bus.bit_names()                       # resolved from bus_type + naming style
 bus.pins()
-bus.pin(name)
+bus.pin(name)                         # slice lookup: D[3] finds D[7:0]
+bus.timing_arcs(...)
+bus.internal_power(related_pin=None, related_pg_pin=None, when=None)
+bus.get(key)
+bus.set_attribute(key, value)         # patches the bus group itself
+bus.capacitance
+bus.capacitance_farads
+bus.rise_capacitance
+bus.fall_capacitance
+bus.max_transition
+bus.max_transition_seconds
+bus.max_capacitance
+bus.min_capacitance
 
 bundle.name
 bundle.direction
 bundle.function
+bundle.three_state
+bundle.power_down_function
 bundle.members
 bundle.pins()
 bundle.pin(name)
+bundle.timing_arcs(...)
+bundle.internal_power(related_pin=None, related_pg_pin=None, when=None)
+bundle.get(key)
+bundle.set_attribute(key, value)      # patches the bundle group itself
+bundle.capacitance
+bundle.max_transition
 
 doc.bus_types()
 doc.bus_type(name)
+bus_type.name
+bus_type.base_type
+bus_type.data_type
+bus_type.bit_width
+bus_type.bit_from
+bus_type.bit_to
+bus_type.downto
+bus_type.bit_names(bus_name, bus_naming_style="%s[%d]")
+bus_type.attributes()                 # dict[str, str]
+bus_type.get(key)
 
 pin.name
 pin.direction
@@ -560,6 +652,10 @@ pin.capacitance
 pin.capacitance_farads
 pin.rise_capacitance
 pin.fall_capacitance
+pin.max_capacitance
+pin.max_capacitance_farads
+pin.min_capacitance
+pin.min_capacitance_farads
 pin.max_transition
 pin.max_transition_seconds
 pin.min_pulse_width_high

@@ -21,17 +21,41 @@ use table_interpolation::InterpolationGrid;
 
 use open_eda_file_tools_core::liberty;
 use open_eda_file_tools_core::liberty::*;
-type PinTarget = Option<(String, Option<(ContainerKind, String)>)>;
+
+/// What an attribute edit addresses inside its cell: the cell group itself,
+/// one pin (optionally inside a bus/bundle), or a bus/bundle group itself.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum EditTarget {
+    Cell,
+    Pin {
+        pin: String,
+        container: Option<(ContainerKind, String)>,
+    },
+    Container {
+        kind: ContainerKind,
+        name: String,
+    },
+}
 
 #[derive(Default)]
 struct PendingEdits {
     ordered: Vec<AttrEdit>,
-    by_cell: HashMap<String, HashMap<PinTarget, Vec<usize>>>,
+    by_cell: HashMap<String, HashMap<EditTarget, Vec<usize>>>,
 }
 
 impl PendingEdits {
     fn push(&mut self, edit: AttrEdit) {
-        let target = edit.pin.clone().map(|name| (name, edit.container.clone()));
+        let target = match (&edit.pin, &edit.container) {
+            (None, None) => EditTarget::Cell,
+            (None, Some((kind, name))) => EditTarget::Container {
+                kind: *kind,
+                name: name.clone(),
+            },
+            (Some(pin), container) => EditTarget::Pin {
+                pin: pin.clone(),
+                container: container.clone(),
+            },
+        };
         self.by_cell
             .entry(edit.cell.clone())
             .or_default()
@@ -44,7 +68,7 @@ impl PendingEdits {
     fn for_target(
         &self,
         cell: &str,
-        target: &PinTarget,
+        target: &EditTarget,
     ) -> impl Iterator<Item = &AttrEdit> + use<'_> {
         self.by_cell
             .get(cell)
@@ -135,6 +159,17 @@ struct InternalPower {
 #[derive(Clone)]
 struct Bus {
     data: Shared<BusData>,
+    #[pyo3(get)]
+    direction: Option<String>,
+    #[pyo3(get)]
+    function: Option<String>,
+    #[pyo3(get)]
+    three_state: Option<String>,
+    #[pyo3(get)]
+    power_down_function: Option<String>,
+    #[pyo3(get)]
+    bus_type: Option<String>,
+    attributes: Vec<(String, String)>,
     edits: Option<Arc<Mutex<PendingEdits>>>,
     cell_name: Option<String>,
 }
@@ -142,15 +177,24 @@ struct Bus {
 #[derive(Clone)]
 struct Bundle {
     data: Shared<BundleData>,
+    #[pyo3(get)]
+    direction: Option<String>,
+    #[pyo3(get)]
+    function: Option<String>,
+    #[pyo3(get)]
+    three_state: Option<String>,
+    #[pyo3(get)]
+    power_down_function: Option<String>,
+    #[pyo3(get)]
+    members: Vec<String>,
+    attributes: Vec<(String, String)>,
     edits: Option<Arc<Mutex<PendingEdits>>>,
     cell_name: Option<String>,
 }
 #[pyclass(from_py_object)]
 #[derive(Clone)]
 struct BusType {
-    #[pyo3(get)]
-    name: String,
-    attributes: Vec<(String, String)>,
+    data: BusTypeData,
 }
 #[pyclass(from_py_object)]
 #[derive(Clone)]
@@ -370,6 +414,12 @@ impl Deref for InternalPower {
 impl From<Shared<BusData>> for Bus {
     fn from(data: Shared<BusData>) -> Self {
         Self {
+            direction: data.direction.clone(),
+            function: data.function.clone(),
+            three_state: data.three_state.clone(),
+            power_down_function: data.power_down_function.clone(),
+            bus_type: data.bus_type.clone(),
+            attributes: data.attributes.clone(),
             data,
             edits: None,
             cell_name: None,
@@ -387,6 +437,12 @@ impl Deref for Bus {
 impl From<Shared<BundleData>> for Bundle {
     fn from(data: Shared<BundleData>) -> Self {
         Self {
+            direction: data.direction.clone(),
+            function: data.function.clone(),
+            three_state: data.three_state.clone(),
+            power_down_function: data.power_down_function.clone(),
+            members: data.members.clone(),
+            attributes: data.attributes.clone(),
             data,
             edits: None,
             cell_name: None,
@@ -403,10 +459,7 @@ impl Deref for Bundle {
 }
 impl From<BusTypeData> for BusType {
     fn from(value: BusTypeData) -> Self {
-        Self {
-            name: value.name,
-            attributes: value.attributes,
-        }
+        Self { data: value }
     }
 }
 impl From<Shared<TimingArcData>> for TimingArc {
@@ -468,6 +521,15 @@ impl Document {
             .cloned()
             .map(BusType::from)
             .ok_or_else(|| PyKeyError::new_err(format!("unknown bus type {name:?}")))
+    }
+
+    /// The `bus_naming_style` format string (e.g. `"%s[%d]"`), defaulting to
+    /// `"%s[%d]"` when the library declares none.
+    #[getter]
+    fn bus_naming_style(&self) -> String {
+        self.get("bus_naming_style")
+            .filter(|style| !style.is_empty())
+            .unwrap_or_else(|| "%s[%d]".to_string())
     }
 
     fn cell(&self, name: &str) -> PyResult<Cell> {
@@ -765,9 +827,32 @@ impl Cell {
                 let mut bus = Bus::from(data);
                 bus.edits = self.edits.clone();
                 bus.cell_name = Some(self.name.clone());
+                bus.apply_edits();
                 bus
             })
             .ok_or_else(|| PyKeyError::new_err(format!("unknown bus {name:?}")))
+    }
+
+    /// Names of this cell's own `type` bus definitions, in file order.
+    fn bus_types(&self) -> Vec<String> {
+        self.data
+            .bus_types
+            .iter()
+            .map(|bus_type| bus_type.name.clone())
+            .collect()
+    }
+
+    /// This cell's `type` bus definition named `name`. Raises `KeyError` if
+    /// the cell declares none by that name (library-level types are on the
+    /// document).
+    fn bus_type(&self, name: &str) -> PyResult<BusType> {
+        self.data
+            .bus_types
+            .iter()
+            .find(|bus_type| bus_type.name == name)
+            .cloned()
+            .map(BusType::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown bus type {name:?}")))
     }
 
     fn bundles(&self) -> Vec<String> {
@@ -786,6 +871,7 @@ impl Cell {
                 let mut bundle = Bundle::from(data);
                 bundle.edits = self.edits.clone();
                 bundle.cell_name = Some(self.name.clone());
+                bundle.apply_edits();
                 bundle
             })
             .ok_or_else(|| PyKeyError::new_err(format!("unknown bundle {name:?}")))
@@ -1114,6 +1200,36 @@ impl Pin {
         Some(value * self.units.capacitance?)
     }
 
+    /// `max_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn max_capacitance(&self) -> Option<f64> {
+        self.get("max_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `max_capacitance` in farads.
+    #[getter]
+    fn max_capacitance_farads(&self) -> Option<f64> {
+        let value = self.max_capacitance()?;
+        Some(value * self.units.capacitance?)
+    }
+
+    /// `min_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn min_capacitance(&self) -> Option<f64> {
+        self.get("min_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `min_capacitance` in farads.
+    #[getter]
+    fn min_capacitance_farads(&self) -> Option<f64> {
+        let value = self.min_capacitance()?;
+        Some(value * self.units.capacitance?)
+    }
+
     /// `max_transition` in the library time unit.
     #[getter]
     fn max_transition(&self) -> Option<f64> {
@@ -1233,29 +1349,20 @@ impl Bus {
         self.data.name.clone()
     }
 
-    #[getter]
-    fn direction(&self) -> Option<String> {
-        self.data.direction.clone()
-    }
-
-    #[getter]
-    fn function(&self) -> Option<String> {
-        self.data.function.clone()
-    }
-
-    #[getter]
-    fn bus_type(&self) -> Option<String> {
-        self.data.bus_type.clone()
-    }
-
     fn pins(&self) -> Vec<String> {
         self.pins.iter().map(|pin| pin.name.clone()).collect()
     }
 
+    /// Bit names resolved from this bus's `bus_type` (cell-local definition
+    /// first, then library-level), formatted with the library's
+    /// `bus_naming_style`. Empty when the bus has no `bus_type` or it is
+    /// undefined.
+    fn bit_names(&self) -> Vec<String> {
+        self.data.resolved_bit_names.clone()
+    }
+
     fn pin(&self, name: &str) -> PyResult<Pin> {
-        self.pins
-            .iter()
-            .position(|pin| pin.name == name)
+        pin_index_for_name(&self.data.pins, name)
             .map(|index| self.data.child(|data| &data.pins, index))
             .map(|data| {
                 let mut pin = Pin::from(data);
@@ -1288,6 +1395,141 @@ impl Bus {
     fn function_expr(&self) -> PyResult<Option<BooleanExpression>> {
         expr_of(&self.function)
     }
+
+    /// The bus `three_state` condition as a parsed `BooleanExpression`.
+    fn three_state_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.three_state)
+    }
+
+    /// The bus `power_down_function` as a parsed `BooleanExpression`.
+    fn power_down_function_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.power_down_function)
+    }
+
+    /// Ordered `(name, value)` simple/complex attributes of the bus group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+
+    /// Value of a bus attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
+
+    /// Set (or add) a bus attribute. The change is recorded on the owning
+    /// document and applied by `Document.write` / `Document.to_string`,
+    /// patched inside the `bus (...)` group itself.
+    fn set_attribute(&mut self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let text = attribute_value_text(value)?;
+        self.set_attribute_text(key, &text)
+    }
+
+    #[pyo3(signature = (related_pin=None, related_pg_pin=None, when=None))]
+    fn internal_power(
+        &self,
+        related_pin: Option<&str>,
+        related_pg_pin: Option<&str>,
+        when: Option<&str>,
+    ) -> PyResult<Vec<InternalPower>> {
+        let when_filter = WhenFilter::new(when).map_err(PyValueError::new_err)?;
+        Ok(self
+            .data
+            .internal_powers
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| {
+                matches_opt_opt(related_pin, group.related_pin.as_deref())
+                    && matches_opt_opt(related_pg_pin, group.related_pg_pin.as_deref())
+                    && when_filter.matches(group.when.as_deref())
+            })
+            .map(|(index, _)| self.data.child(|data| &data.internal_powers, index))
+            .map(InternalPower::from)
+            .collect())
+    }
+
+    /// `capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn capacitance(&self) -> Option<f64> {
+        self.get("capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `capacitance` in farads.
+    #[getter]
+    fn capacitance_farads(&self) -> Option<f64> {
+        Some(self.capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `rise_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn rise_capacitance(&self) -> Option<f64> {
+        self.get("rise_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `rise_capacitance` in farads.
+    #[getter]
+    fn rise_capacitance_farads(&self) -> Option<f64> {
+        Some(self.rise_capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `fall_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn fall_capacitance(&self) -> Option<f64> {
+        self.get("fall_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `fall_capacitance` in farads.
+    #[getter]
+    fn fall_capacitance_farads(&self) -> Option<f64> {
+        Some(self.fall_capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `max_transition` in the library time unit.
+    #[getter]
+    fn max_transition(&self) -> Option<f64> {
+        self.get("max_transition")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `max_transition` in seconds.
+    #[getter]
+    fn max_transition_seconds(&self) -> Option<f64> {
+        Some(self.max_transition()? * self.data.units.time?)
+    }
+
+    /// `max_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn max_capacitance(&self) -> Option<f64> {
+        self.get("max_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `max_capacitance` in farads.
+    #[getter]
+    fn max_capacitance_farads(&self) -> Option<f64> {
+        Some(self.max_capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `min_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn min_capacitance(&self) -> Option<f64> {
+        self.get("min_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `min_capacitance` in farads.
+    #[getter]
+    fn min_capacitance_farads(&self) -> Option<f64> {
+        Some(self.min_capacitance()? * self.data.units.capacitance?)
+    }
 }
 #[pymethods]
 impl Bundle {
@@ -1296,29 +1538,12 @@ impl Bundle {
         self.data.name.clone()
     }
 
-    #[getter]
-    fn direction(&self) -> Option<String> {
-        self.data.direction.clone()
-    }
-
-    #[getter]
-    fn function(&self) -> Option<String> {
-        self.data.function.clone()
-    }
-
-    #[getter]
-    fn members(&self) -> Vec<String> {
-        self.data.members.clone()
-    }
-
     fn pins(&self) -> Vec<String> {
         self.pins.iter().map(|pin| pin.name.clone()).collect()
     }
 
     fn pin(&self, name: &str) -> PyResult<Pin> {
-        self.pins
-            .iter()
-            .position(|pin| pin.name == name)
+        pin_index_for_name(&self.data.pins, name)
             .map(|index| self.data.child(|data| &data.pins, index))
             .map(|data| {
                 let mut pin = Pin::from(data);
@@ -1351,19 +1576,203 @@ impl Bundle {
     fn function_expr(&self) -> PyResult<Option<BooleanExpression>> {
         expr_of(&self.function)
     }
+
+    /// The bundle `three_state` condition as a parsed `BooleanExpression`.
+    fn three_state_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.three_state)
+    }
+
+    /// The bundle `power_down_function` as a parsed `BooleanExpression`.
+    fn power_down_function_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.power_down_function)
+    }
+
+    /// Ordered `(name, value)` simple/complex attributes of the bundle group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+
+    /// Value of a bundle attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
+
+    /// Set (or add) a bundle attribute. The change is recorded on the owning
+    /// document and applied by `Document.write` / `Document.to_string`,
+    /// patched inside the `bundle (...)` group itself.
+    fn set_attribute(&mut self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let text = attribute_value_text(value)?;
+        self.set_attribute_text(key, &text)
+    }
+
+    #[pyo3(signature = (related_pin=None, related_pg_pin=None, when=None))]
+    fn internal_power(
+        &self,
+        related_pin: Option<&str>,
+        related_pg_pin: Option<&str>,
+        when: Option<&str>,
+    ) -> PyResult<Vec<InternalPower>> {
+        let when_filter = WhenFilter::new(when).map_err(PyValueError::new_err)?;
+        Ok(self
+            .data
+            .internal_powers
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| {
+                matches_opt_opt(related_pin, group.related_pin.as_deref())
+                    && matches_opt_opt(related_pg_pin, group.related_pg_pin.as_deref())
+                    && when_filter.matches(group.when.as_deref())
+            })
+            .map(|(index, _)| self.data.child(|data| &data.internal_powers, index))
+            .map(InternalPower::from)
+            .collect())
+    }
+
+    /// `capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn capacitance(&self) -> Option<f64> {
+        self.get("capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `capacitance` in farads.
+    #[getter]
+    fn capacitance_farads(&self) -> Option<f64> {
+        Some(self.capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `rise_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn rise_capacitance(&self) -> Option<f64> {
+        self.get("rise_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `rise_capacitance` in farads.
+    #[getter]
+    fn rise_capacitance_farads(&self) -> Option<f64> {
+        Some(self.rise_capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `fall_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn fall_capacitance(&self) -> Option<f64> {
+        self.get("fall_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `fall_capacitance` in farads.
+    #[getter]
+    fn fall_capacitance_farads(&self) -> Option<f64> {
+        Some(self.fall_capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `max_transition` in the library time unit.
+    #[getter]
+    fn max_transition(&self) -> Option<f64> {
+        self.get("max_transition")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `max_transition` in seconds.
+    #[getter]
+    fn max_transition_seconds(&self) -> Option<f64> {
+        Some(self.max_transition()? * self.data.units.time?)
+    }
+
+    /// `max_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn max_capacitance(&self) -> Option<f64> {
+        self.get("max_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `max_capacitance` in farads.
+    #[getter]
+    fn max_capacitance_farads(&self) -> Option<f64> {
+        Some(self.max_capacitance()? * self.data.units.capacitance?)
+    }
+
+    /// `min_capacitance` in the library capacitive-load unit.
+    #[getter]
+    fn min_capacitance(&self) -> Option<f64> {
+        self.get("min_capacitance")
+            .as_deref()
+            .and_then(parse_first_number)
+    }
+
+    /// `min_capacitance` in farads.
+    #[getter]
+    fn min_capacitance_farads(&self) -> Option<f64> {
+        Some(self.min_capacitance()? * self.data.units.capacitance?)
+    }
 }
 #[pymethods]
 impl BusType {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+
+    /// The `base_type` attribute (`array`, `group`, …), if declared.
+    #[getter]
+    fn base_type(&self) -> Option<String> {
+        self.data.base_type().map(str::to_string)
+    }
+
+    /// The `data_type` attribute (`bit`, …), if declared.
+    #[getter]
+    fn data_type(&self) -> Option<String> {
+        self.data.data_type().map(str::to_string)
+    }
+
+    /// The `bit_width` attribute, if declared.
+    #[getter]
+    fn bit_width(&self) -> Option<usize> {
+        self.data.bit_width()
+    }
+
+    /// The `bit_from` attribute, if declared.
+    #[getter]
+    fn bit_from(&self) -> Option<i64> {
+        self.data.bit_from()
+    }
+
+    /// The `bit_to` attribute, if declared.
+    #[getter]
+    fn bit_to(&self) -> Option<i64> {
+        self.data.bit_to()
+    }
+
+    /// The `downto` attribute (`true`/`false`), if declared.
+    #[getter]
+    fn downto(&self) -> Option<bool> {
+        self.data.downto()
+    }
+
+    /// This type's bit names for a bus called `bus_name`, each index
+    /// formatted with `bus_naming_style` (`%s` = bus name, `%d` = index).
+    #[pyo3(signature = (bus_name, bus_naming_style="%s[%d]"))]
+    fn bit_names(&self, bus_name: &str, bus_naming_style: &str) -> Vec<String> {
+        self.data.bit_names(bus_name, bus_naming_style)
+    }
+
     fn attributes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let attrs = PyDict::new(py);
-        for (key, value) in &self.attributes {
+        for (key, value) in &self.data.attributes {
             attrs.set_item(key, value)?;
         }
         Ok(attrs)
     }
 
     fn get(&self, key: &str) -> Option<String> {
-        self.attributes
+        self.data
+            .attributes
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.clone())
@@ -2040,12 +2449,20 @@ impl Document {
                 .iter()
                 .map(pin_groups)
                 .chain(cell.buses.iter().flat_map(|bus| {
-                    std::iter::once((bus.name.as_str(), bus.timing_arcs.as_slice(), &[][..]))
-                        .chain(bus.pins.iter().map(pin_groups))
+                    std::iter::once((
+                        bus.name.as_str(),
+                        bus.timing_arcs.as_slice(),
+                        bus.internal_powers.as_slice(),
+                    ))
+                    .chain(bus.pins.iter().map(pin_groups))
                 }))
                 .chain(cell.bundles.iter().flat_map(|bundle| {
-                    std::iter::once((bundle.name.as_str(), bundle.timing_arcs.as_slice(), &[][..]))
-                        .chain(bundle.pins.iter().map(pin_groups))
+                    std::iter::once((
+                        bundle.name.as_str(),
+                        bundle.timing_arcs.as_slice(),
+                        bundle.internal_powers.as_slice(),
+                    ))
+                    .chain(bundle.pins.iter().map(pin_groups))
                 }));
             for (pin, arcs, powers) in owners {
                 if !matches_opt(filters.pin, pin) {
@@ -2319,6 +2736,19 @@ impl LibraryIndex {
             .map(TimingTable::from)
             .collect()
     }
+    fn bus_types(&self) -> Vec<String> {
+        self.inner.bus_types()
+    }
+    fn bus_type(&self, name: &str) -> PyResult<BusType> {
+        self.inner
+            .bus_type(name)
+            .map(BusType::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown bus type {name:?}")))
+    }
+    #[getter]
+    fn bus_naming_style(&self) -> String {
+        self.inner.bus_naming_style()
+    }
 }
 
 impl From<liberty::Document> for Document {
@@ -2415,7 +2845,7 @@ impl Cell {
         let Ok(edits) = edits.lock() else {
             return;
         };
-        for edit in edits.for_target(&self.name, &None) {
+        for edit in edits.for_target(&self.name, &EditTarget::Cell) {
             set_attribute_in(&mut self.attributes, &edit.key, &edit.value);
             if edit.key == "area" {
                 self.area = parse_first_number(&edit.value);
@@ -2482,7 +2912,10 @@ impl Pin {
         let Some(cell) = &self.cell_name else {
             return;
         };
-        let target = Some((self.name.clone(), self.container.clone()));
+        let target = EditTarget::Pin {
+            pin: self.name.clone(),
+            container: self.container.clone(),
+        };
         for edit in edits.for_target(cell, &target) {
             set_attribute_in(&mut self.attributes, &edit.key, &edit.value);
             self.mirror_typed_field(&edit.key, &edit.value);
@@ -2517,6 +2950,158 @@ impl Pin {
             cell,
             pin: Some(self.name.clone()),
             container: self.container.clone(),
+            key: key.to_string(),
+            value: text.to_string(),
+        });
+        Ok(())
+    }
+}
+impl Bus {
+    /// Mirror an attribute change into the typed fields the getters read,
+    /// so `direction`, `function`, `three_state`, `power_down_function`
+    /// and `bus_type` (and their `*_expr` accessors) see the edit at once.
+    fn mirror_typed_field(&mut self, key: &str, value: &str) {
+        let value = Some(value.to_string());
+        match key {
+            "direction" => self.direction = value,
+            "function" => self.function = value,
+            "three_state" => self.three_state = value,
+            "power_down_function" => self.power_down_function = value,
+            "bus_type" => self.bus_type = value,
+            _ => {}
+        }
+    }
+
+    /// Apply the edits already recorded for this bus to a fresh copy.
+    fn apply_edits(&mut self) {
+        let Some(edits) = self.edits.clone() else {
+            return;
+        };
+        let Ok(edits) = edits.lock() else {
+            return;
+        };
+        let Some(cell) = &self.cell_name else {
+            return;
+        };
+        let target = EditTarget::Container {
+            kind: ContainerKind::Bus,
+            name: self.data.name.clone(),
+        };
+        let bus_attributes: Vec<(String, String)> = edits
+            .for_target(cell, &target)
+            .map(|edit| (edit.key.clone(), edit.value.clone()))
+            .collect();
+        drop(edits);
+        for (key, value) in &bus_attributes {
+            set_attribute_in(&mut self.attributes, key, value);
+            self.mirror_typed_field(key, value);
+        }
+    }
+
+    /// Apply an attribute change to the in-memory model and record it on
+    /// the owning document's edit log, addressed to the bus group itself.
+    fn set_attribute_text(&mut self, key: &str, text: &str) -> PyResult<()> {
+        let Some(edits) = self.edits.clone() else {
+            return Err(PyRuntimeError::new_err(format!(
+                "bus {:?} is not attached to a document; attribute edits cannot be \
+                 written back",
+                self.data.name
+            )));
+        };
+        let Some(cell) = self.cell_name.clone() else {
+            return Err(PyRuntimeError::new_err(format!(
+                "bus {:?} is not attached to a document; attribute edits cannot be \
+                 written back",
+                self.data.name
+            )));
+        };
+        set_attribute_in(&mut self.attributes, key, text);
+        self.mirror_typed_field(key, text);
+        let mut edits = edits
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("document edit log is poisoned"))?;
+        edits.push(AttrEdit {
+            cell,
+            pin: None,
+            container: Some((ContainerKind::Bus, self.data.name.clone())),
+            key: key.to_string(),
+            value: text.to_string(),
+        });
+        Ok(())
+    }
+}
+impl Bundle {
+    /// Mirror an attribute change into the typed fields the getters read.
+    fn mirror_typed_field(&mut self, key: &str, value: &str) {
+        match key {
+            "direction" => self.direction = Some(value.to_string()),
+            "function" => self.function = Some(value.to_string()),
+            "three_state" => self.three_state = Some(value.to_string()),
+            "power_down_function" => self.power_down_function = Some(value.to_string()),
+            "members" => {
+                self.members = value
+                    .split(|ch: char| ch == ',' || ch.is_whitespace())
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply the edits already recorded for this bundle to a fresh copy.
+    fn apply_edits(&mut self) {
+        let Some(edits) = self.edits.clone() else {
+            return;
+        };
+        let Ok(edits) = edits.lock() else {
+            return;
+        };
+        let Some(cell) = &self.cell_name else {
+            return;
+        };
+        let target = EditTarget::Container {
+            kind: ContainerKind::Bundle,
+            name: self.data.name.clone(),
+        };
+        let bundle_attributes: Vec<(String, String)> = edits
+            .for_target(cell, &target)
+            .map(|edit| (edit.key.clone(), edit.value.clone()))
+            .collect();
+        drop(edits);
+        for (key, value) in &bundle_attributes {
+            set_attribute_in(&mut self.attributes, key, value);
+            self.mirror_typed_field(key, value);
+        }
+    }
+
+    /// Apply an attribute change to the in-memory model and record it on
+    /// the owning document's edit log, addressed to the bundle group itself.
+    fn set_attribute_text(&mut self, key: &str, text: &str) -> PyResult<()> {
+        let Some(edits) = self.edits.clone() else {
+            return Err(PyRuntimeError::new_err(format!(
+                "bundle {:?} is not attached to a document; attribute edits cannot be \
+                 written back",
+                self.data.name
+            )));
+        };
+        let Some(cell) = self.cell_name.clone() else {
+            return Err(PyRuntimeError::new_err(format!(
+                "bundle {:?} is not attached to a document; attribute edits cannot be \
+                 written back",
+                self.data.name
+            )));
+        };
+        set_attribute_in(&mut self.attributes, key, text);
+        self.mirror_typed_field(key, text);
+        let mut edits = edits
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("document edit log is poisoned"))?;
+        edits.push(AttrEdit {
+            cell,
+            pin: None,
+            container: Some((ContainerKind::Bundle, self.data.name.clone())),
             key: key.to_string(),
             value: text.to_string(),
         });

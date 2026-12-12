@@ -52,7 +52,13 @@ def _expression_pins(expression: str | None, pins: Sequence[str]) -> list[str]:
 
 
 def cell_clock_role(cell) -> CellClockRole:
-    """Derive the clock role of one ``liberty_tools`` cell."""
+    """Derive the clock role of one ``liberty_tools`` cell.
+
+    Pins nested in buses and bundles count alongside top-level pins (with
+    the direction they inherited from their container). A bus or bundle
+    with no nested pin groups contributes itself, under its own name and
+    with its own direction/attributes.
+    """
     inputs: list[str] = []
     outputs: list[str] = []
     flagged: dict[str, list[str]] = {
@@ -62,16 +68,36 @@ def cell_clock_role(cell) -> CellClockRole:
         "clock_gate_test_pin": [],
         "clock_gate_out_pin": [],
     }
+
+    def add(name: str, direction: str | None, get) -> None:
+        if direction == "input":
+            inputs.append(name)
+        elif direction == "output":
+            outputs.append(name)
+        for attribute, names in flagged.items():
+            if _is_true(get(attribute)):
+                names.append(name)
+
+    # (name, direction, attribute getter) for every pin-like entry, in
+    # declaration order: top-level pins, bus pins, bundle pins.
+    entries = []
     for pin_name in cell.pins():
         pin = cell.pin(pin_name)
-        direction = pin.direction
-        if direction == "input":
-            inputs.append(pin_name)
-        elif direction == "output":
-            outputs.append(pin_name)
-        for attribute, names in flagged.items():
-            if _is_true(pin.get(attribute)):
-                names.append(pin_name)
+        entries.append((pin_name, pin.direction, pin.get))
+    for container_names, container_of in (
+        (cell.buses(), cell.bus),
+        (cell.bundles(), cell.bundle),
+    ):
+        for container_name in container_names:
+            container = container_of(container_name)
+            if container.pins():
+                for pin_name in container.pins():
+                    pin = container.pin(pin_name)
+                    entries.append((pin_name, pin.direction, pin.get))
+            else:
+                entries.append((container_name, container.direction, container.get))
+    for pin_name, direction, get in entries:
+        add(pin_name, direction, get)
 
     ff = cell.ff()
     latch = cell.latch()

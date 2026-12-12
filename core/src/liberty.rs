@@ -141,6 +141,10 @@ pub struct CellData {
     pub pins: Vec<PinData>,
     pub buses: Vec<BusData>,
     pub bundles: Vec<BundleData>,
+    /// Cell-local `type (...)` bus definitions, in file order. A bus in this
+    /// cell resolves its `bus_type` against these before the library-level
+    /// definitions.
+    pub bus_types: Vec<BusTypeData>,
     pub attributes: Vec<(String, String)>,
     pub dynamic_currents: Vec<DynamicCurrentData>,
     pub ff: Option<FfData>,
@@ -242,9 +246,19 @@ pub struct BusData {
     pub name: String,
     pub direction: Option<String>,
     pub function: Option<String>,
+    pub three_state: Option<String>,
+    pub power_down_function: Option<String>,
     pub bus_type: Option<String>,
     pub pins: Vec<PinData>,
     pub timing_arcs: Vec<TimingArcData>,
+    pub internal_powers: Vec<InternalPowerData>,
+    pub attributes: Vec<(String, String)>,
+    pub units: UnitContext,
+    /// Bit names resolved from `bus_type` at parse time (the cell-local
+    /// definition first, then the library-level one), formatted with the
+    /// library's `bus_naming_style`. Empty when the bus declares no
+    /// `bus_type` or the type is undefined.
+    pub resolved_bit_names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,9 +266,14 @@ pub struct BundleData {
     pub name: String,
     pub direction: Option<String>,
     pub function: Option<String>,
+    pub three_state: Option<String>,
+    pub power_down_function: Option<String>,
     pub members: Vec<String>,
     pub pins: Vec<PinData>,
     pub timing_arcs: Vec<TimingArcData>,
+    pub internal_powers: Vec<InternalPowerData>,
+    pub attributes: Vec<(String, String)>,
+    pub units: UnitContext,
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +281,123 @@ pub struct BundleData {
 pub struct BusTypeData {
     pub name: String,
     pub attributes: Vec<(String, String)>,
+}
+
+/// Cap on the number of bit indices a `type` definition can expand to, so a
+/// malformed library cannot claim an unbounded bus width.
+const MAX_BUS_BITS: usize = 65536;
+
+impl BusTypeData {
+    fn attribute(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The `base_type` attribute (`array`, `group`, …), if declared.
+    pub fn base_type(&self) -> Option<&str> {
+        self.attribute("base_type")
+    }
+
+    /// The `data_type` attribute (`bit`, …), if declared.
+    pub fn data_type(&self) -> Option<&str> {
+        self.attribute("data_type")
+    }
+
+    /// The `bit_width` attribute, if declared and a non-negative integer.
+    pub fn bit_width(&self) -> Option<usize> {
+        self.attribute("bit_width")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .and_then(|value| usize::try_from(value).ok())
+    }
+
+    /// The `bit_from` attribute, if declared.
+    pub fn bit_from(&self) -> Option<i64> {
+        self.attribute("bit_from")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+    }
+
+    /// The `bit_to` attribute, if declared.
+    pub fn bit_to(&self) -> Option<i64> {
+        self.attribute("bit_to")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+    }
+
+    /// The `downto` attribute (`true`/`false`, case-insensitive), if declared.
+    pub fn downto(&self) -> Option<bool> {
+        match self.attribute("downto") {
+            Some(value) if value.trim().eq_ignore_ascii_case("true") => Some(true),
+            Some(value) if value.trim().eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The bit indices of this bus type. An explicit `bit_from`..=`bit_to`
+    /// range wins; otherwise `bit_width` counts from the top (`downto`) or
+    /// from zero. The result is capped at [MAX_BUS_BITS] entries.
+    pub fn bit_indices(&self) -> Vec<i64> {
+        if let (Some(from), Some(to)) = (self.bit_from(), self.bit_to()) {
+            let step: i64 = if from > to { -1 } else { 1 };
+            let mut indices = Vec::new();
+            let mut current = from;
+            loop {
+                indices.push(current);
+                if current == to || indices.len() >= MAX_BUS_BITS {
+                    break;
+                }
+                current += step;
+            }
+            return indices;
+        }
+        if let Some(width) = self.bit_width() {
+            let count = width.min(MAX_BUS_BITS);
+            if self.downto() == Some(true) {
+                return (0..count)
+                    .map(|offset| (count - 1 - offset) as i64)
+                    .collect();
+            }
+            return (0..count).map(|offset| offset as i64).collect();
+        }
+        Vec::new()
+    }
+
+    /// The bit names of a bus of this type: each index formatted with
+    /// `style` (default `"%s[%d]"`), `%s` replaced by `bus_name` and `%d`
+    /// by the decimal index.
+    pub fn bit_names(&self, bus_name: &str, style: &str) -> Vec<String> {
+        let style = if style.is_empty() { "%s[%d]" } else { style };
+        self.bit_indices()
+            .into_iter()
+            .map(|index| format_bit_name(style, bus_name, index))
+            .collect()
+    }
+}
+
+/// Format one bit name: `%s` becomes `bus_name`, `%d` the decimal index, in a
+/// single pass so a bus name containing `%d` cannot be rewritten.
+pub(crate) fn format_bit_name(style: &str, bus_name: &str, index: i64) -> String {
+    let mut out = String::with_capacity(style.len() + bus_name.len() + 4);
+    let mut chars = style.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.peek() {
+                Some('s') => {
+                    chars.next();
+                    out.push_str(bus_name);
+                    continue;
+                }
+                Some('d') => {
+                    chars.next();
+                    out.push_str(&index.to_string());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -381,6 +517,9 @@ fn parse_slice_document(
             )?);
         }
         document.cells = cells;
+        let style = document.bus_naming_style();
+        let library_bus_types = document.bus_types.clone();
+        resolve_bus_types(&mut document.cells, &library_bus_types, &style);
         return Ok(document);
     }
 
@@ -411,6 +550,9 @@ fn parse_slice_document(
     }
     document.cells = cells;
     document.source_hash = source_hash;
+    let style = document.bus_naming_style();
+    let library_bus_types = document.bus_types.clone();
+    resolve_bus_types(&mut document.cells, &library_bus_types, &style);
     Ok(document)
 }
 
@@ -1438,6 +1580,8 @@ impl LibraryIndex {
                 &self.header.templates,
                 &self.header.template_axes,
             );
+            let style = self.header.bus_naming_style();
+            resolve_bus_types(std::slice::from_mut(cell), &self.header.bus_types, &style);
         }
         doc.cells
             .into_iter()
@@ -2238,6 +2382,49 @@ fn keep_nested<T>(project_cells: bool, target: &mut Vec<T>, item: T) {
     }
 }
 
+/// Fill a bus/bundle child pin's `direction`, `three_state` and
+/// `power_down_function` from the container when the pin does not declare
+/// its own. Runs after the whole container body is read, so the container's
+/// attributes may appear after the pins (or after `members(...)`). An
+/// inherited value is also recorded in the pin's attributes when absent, so
+/// `get()` agrees with the typed field.
+fn inherit_bus_pin_fields(
+    pins: &mut [PinData],
+    direction: &Option<String>,
+    three_state: &Option<String>,
+    power_down_function: &Option<String>,
+) {
+    for pin in pins {
+        if pin.direction.is_none()
+            && let Some(value) = direction
+        {
+            pin.direction = Some(value.clone());
+            if attribute_value(&pin.attributes, "direction").is_none() {
+                pin.attributes
+                    .push(("direction".to_string(), value.clone()));
+            }
+        }
+        if pin.three_state.is_none()
+            && let Some(value) = three_state
+        {
+            pin.three_state = Some(value.clone());
+            if attribute_value(&pin.attributes, "three_state").is_none() {
+                pin.attributes
+                    .push(("three_state".to_string(), value.clone()));
+            }
+        }
+        if pin.power_down_function.is_none()
+            && let Some(value) = power_down_function
+        {
+            pin.power_down_function = Some(value.clone());
+            if attribute_value(&pin.attributes, "power_down_function").is_none() {
+                pin.attributes
+                    .push(("power_down_function".to_string(), value.clone()));
+            }
+        }
+    }
+}
+
 impl<'a> Parser<'a> {
     pub fn new(
         reader: Box<dyn Read + 'a>,
@@ -2368,6 +2555,11 @@ impl<'a> Parser<'a> {
         );
         apply_units(&mut cells, unit_context);
         resolve_table_templates(&mut cells, &units.templates, &units.template_axes);
+        resolve_bus_types(
+            &mut cells,
+            &bus_types,
+            &bus_naming_style_of(&units.attributes),
+        );
         resolve_table_templates_in(
             &mut units.driver_waveforms,
             &units.templates,
@@ -2518,6 +2710,7 @@ impl<'a> Parser<'a> {
         let mut memory = false;
         let mut leakage_powers = Vec::new();
         let mut pg_pins = Vec::new();
+        let mut bus_types = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
@@ -2525,10 +2718,28 @@ impl<'a> Parser<'a> {
                 if self.consume_symbol(b'{')? {
                     match item_name.as_str() {
                         "pin" => {
+                            // `pin (A, B, C) { ... }` shares one body across
+                            // every name; parse it once, then clone only for
+                            // extra names beyond the first.
+                            let first =
+                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?;
+                            if !self.project_cells {
+                                let base = pins.len();
+                                pins.push(first);
+                                for extra in args.iter().skip(1) {
+                                    let mut clone = pins[base].clone();
+                                    clone.name = extra.clone();
+                                    pins.push(clone);
+                                }
+                            }
+                        }
+                        "type" => {
                             keep_nested(
                                 self.project_cells,
-                                &mut pins,
-                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?,
+                                &mut bus_types,
+                                self.parse_bus_type_body(
+                                    args.first().cloned().unwrap_or_default(),
+                                )?,
                             );
                         }
                         "bus" => {
@@ -2574,11 +2785,17 @@ impl<'a> Parser<'a> {
                             );
                         }
                         "pg_pin" => {
-                            keep_nested(
-                                self.project_cells,
-                                &mut pg_pins,
-                                self.parse_pg_pin_body(args.first().cloned().unwrap_or_default())?,
-                            );
+                            let first =
+                                self.parse_pg_pin_body(args.first().cloned().unwrap_or_default())?;
+                            if !self.project_cells {
+                                let base = pg_pins.len();
+                                pg_pins.push(first);
+                                for extra in args.iter().skip(1) {
+                                    let mut clone = pg_pins[base].clone();
+                                    clone.name = extra.clone();
+                                    pg_pins.push(clone);
+                                }
+                            }
                         }
                         _ => {
                             self.skip_group_body()?;
@@ -2605,6 +2822,7 @@ impl<'a> Parser<'a> {
             pins,
             buses,
             bundles,
+            bus_types,
             attributes,
             dynamic_currents,
             ff,
@@ -2960,9 +3178,13 @@ impl<'a> Parser<'a> {
     pub fn parse_bus_body(&mut self, name: String) -> Result<BusData, ParseError> {
         let mut direction = None;
         let mut function = None;
+        let mut three_state = None;
+        let mut power_down_function = None;
         let mut bus_type = None;
         let mut pins = Vec::new();
         let mut timing_arcs = Vec::new();
+        let mut internal_powers = Vec::new();
+        let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
@@ -2970,17 +3192,30 @@ impl<'a> Parser<'a> {
                 if self.consume_symbol(b'{')? {
                     match item_name.as_str() {
                         "pin" => {
-                            keep_nested(
-                                self.project_cells,
-                                &mut pins,
-                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?,
-                            );
+                            let first =
+                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?;
+                            if !self.project_cells {
+                                let base = pins.len();
+                                pins.push(first);
+                                for extra in args.iter().skip(1) {
+                                    let mut clone = pins[base].clone();
+                                    clone.name = extra.clone();
+                                    pins.push(clone);
+                                }
+                            }
                         }
                         "timing" => {
                             keep_nested(
                                 self.project_cells,
                                 &mut timing_arcs,
                                 self.parse_timing_body()?,
+                            );
+                        }
+                        "internal_power" => {
+                            keep_nested(
+                                self.project_cells,
+                                &mut internal_powers,
+                                self.parse_internal_power_body()?,
                             );
                         }
                         _ => {
@@ -2990,9 +3225,12 @@ impl<'a> Parser<'a> {
                     self.consume_symbol(b';')?;
                 } else {
                     if item_name == "members" {
+                        // The member pins inherit from the bus after the
+                        // whole body is read, so `direction` need not come
+                        // before `members(...)`.
                         pins.extend(members_from_args(&args).into_iter().map(|name| PinData {
                             name,
-                            direction: direction.clone(),
+                            direction: None,
                             function: None,
                             three_state: None,
                             power_down_function: None,
@@ -3002,36 +3240,53 @@ impl<'a> Parser<'a> {
                             units: UnitContext::default(),
                         }));
                     }
+                    if !self.project_cells {
+                        attributes.push((item_name, args.join(", ")));
+                    }
                     self.consume_symbol(b';')?;
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
                 match item_name.as_str() {
-                    "direction" => direction = Some(value),
-                    "function" => function = Some(value),
-                    "bus_type" => bus_type = Some(value),
+                    "direction" => direction = Some(value.clone()),
+                    "function" => function = Some(value.clone()),
+                    "three_state" => three_state = Some(value.clone()),
+                    "power_down_function" => power_down_function = Some(value.clone()),
+                    "bus_type" => bus_type = Some(value.clone()),
                     _ => {}
                 }
+                keep_nested(self.project_cells, &mut attributes, (item_name, value));
             } else {
                 return Err(self.error_here("expected '(' or ':' after bus item name"));
             }
         }
+        inherit_bus_pin_fields(&mut pins, &direction, &three_state, &power_down_function);
         Ok(BusData {
             name,
             direction,
             function,
+            three_state,
+            power_down_function,
             bus_type,
             pins,
             timing_arcs,
+            internal_powers,
+            attributes,
+            units: UnitContext::default(),
+            resolved_bit_names: Vec::new(),
         })
     }
 
     pub fn parse_bundle_body(&mut self, name: String) -> Result<BundleData, ParseError> {
         let mut direction = None;
         let mut function = None;
+        let mut three_state = None;
+        let mut power_down_function = None;
         let mut members = Vec::new();
         let mut pins = Vec::new();
         let mut timing_arcs = Vec::new();
+        let mut internal_powers = Vec::new();
+        let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b'(')? {
@@ -3039,17 +3294,30 @@ impl<'a> Parser<'a> {
                 if self.consume_symbol(b'{')? {
                     match item_name.as_str() {
                         "pin" => {
-                            keep_nested(
-                                self.project_cells,
-                                &mut pins,
-                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?,
-                            );
+                            let first =
+                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?;
+                            if !self.project_cells {
+                                let base = pins.len();
+                                pins.push(first);
+                                for extra in args.iter().skip(1) {
+                                    let mut clone = pins[base].clone();
+                                    clone.name = extra.clone();
+                                    pins.push(clone);
+                                }
+                            }
                         }
                         "timing" => {
                             keep_nested(
                                 self.project_cells,
                                 &mut timing_arcs,
                                 self.parse_timing_body()?,
+                            );
+                        }
+                        "internal_power" => {
+                            keep_nested(
+                                self.project_cells,
+                                &mut internal_powers,
+                                self.parse_internal_power_body()?,
                             );
                         }
                         _ => {
@@ -3061,26 +3329,38 @@ impl<'a> Parser<'a> {
                     if item_name == "members" {
                         members = members_from_args(&args);
                     }
+                    if !self.project_cells {
+                        attributes.push((item_name, args.join(", ")));
+                    }
                     self.consume_symbol(b';')?;
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
                 match item_name.as_str() {
-                    "direction" => direction = Some(value),
-                    "function" => function = Some(value),
+                    "direction" => direction = Some(value.clone()),
+                    "function" => function = Some(value.clone()),
+                    "three_state" => three_state = Some(value.clone()),
+                    "power_down_function" => power_down_function = Some(value.clone()),
                     _ => {}
                 }
+                keep_nested(self.project_cells, &mut attributes, (item_name, value));
             } else {
                 return Err(self.error_here("expected '(' or ':' after bundle item name"));
             }
         }
+        inherit_bus_pin_fields(&mut pins, &direction, &three_state, &power_down_function);
         Ok(BundleData {
             name,
             direction,
             function,
+            three_state,
+            power_down_function,
             members,
             pins,
             timing_arcs,
+            internal_powers,
+            attributes,
+            units: UnitContext::default(),
         })
     }
 
@@ -3089,12 +3369,16 @@ impl<'a> Parser<'a> {
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
             if self.consume_symbol(b':')? {
-                attributes.push((item_name, self.read_simple_attribute_value()?));
+                let value = self.read_simple_attribute_value()?;
+                keep_nested(self.project_cells, &mut attributes, (item_name, value));
             } else if self.consume_symbol(b'(')? {
-                let _args = self.read_args(&item_name)?;
+                let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     self.skip_group_body()?;
                 } else {
+                    if !self.project_cells {
+                        attributes.push((item_name, args.join(", ")));
+                    }
                     self.consume_symbol(b';')?;
                 }
             } else {
@@ -3434,9 +3718,18 @@ impl<'a> Parser<'a> {
 
     pub fn read_args(&mut self, name: &str) -> Result<Vec<String>, ParseError> {
         let mut args = Vec::new();
+        // These lists accept space-separated names as well as comma-separated
+        // ones (`members (A B)`, `pin (A, B)`, …); a comma is still consumed
+        // when present.
         let allow_spaces = matches!(
             name,
-            "input_switching_condition" | "output_switching_condition"
+            "input_switching_condition"
+                | "output_switching_condition"
+                | "members"
+                | "pin"
+                | "pg_pin"
+                | "bus"
+                | "bundle"
         );
         while !self.consume_symbol(b')')? {
             args.push(self.read_value()?);
@@ -3454,14 +3747,20 @@ impl<'a> Parser<'a> {
 
     pub fn read_value(&mut self) -> Result<String, ParseError> {
         let base = self.take_word()?;
-        let index = if self.consume_symbol(b'[')? {
-            let sel = self.take_word()?;
+        if !self.consume_symbol(b'[')? {
+            return Ok(base);
+        }
+        let first = self.take_word()?;
+        // A slice name `D[7:0]` carries both bounds inside the brackets.
+        let index = if self.consume_symbol(b':')? {
+            let second = self.take_word()?;
             self.expect_symbol(b']')?;
-            Some(sel)
+            format!("{first}:{second}")
         } else {
-            None
+            self.expect_symbol(b']')?;
+            first
         };
-        Ok(indexed_value(&base, index.as_deref()))
+        Ok(indexed_value(&base, Some(&index)))
     }
 
     pub fn read_simple_attribute_value(&mut self) -> Result<String, ParseError> {
@@ -3800,6 +4099,12 @@ impl Document {
         self.driver_waveforms.clone()
     }
 
+    /// The library `bus_naming_style` format string (e.g. `"%s[%d]"`), or
+    /// `"%s[%d]"` when the library declares none.
+    pub fn bus_naming_style(&self) -> String {
+        bus_naming_style_of(&self.attributes)
+    }
+
     /// The operating condition used for the `nom_*` accessors: the group named
     /// by the library attribute `default_operating_conditions`, else the group
     /// named "default", else the first group.
@@ -4002,7 +4307,23 @@ pub(crate) fn group_argument(tokens: &[Token], first: usize) -> Option<String> {
     };
     let index = match tokens.get(first + 1).map(|token| &token.kind) {
         Some(TokenKind::Symbol(b'[')) => match tokens.get(first + 2).map(|token| &token.kind) {
-            Some(TokenKind::Word(index)) => Some(index.clone()),
+            Some(TokenKind::Word(index)) => {
+                // A slice argument `D[7:0]` carries its second bound after a
+                // ':' token; reassemble it so the full name can resolve.
+                let second = match tokens.get(first + 3).map(|token| &token.kind) {
+                    Some(TokenKind::Symbol(b':')) => {
+                        match tokens.get(first + 4).map(|token| &token.kind) {
+                            Some(TokenKind::Word(second)) => Some(second.clone()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                Some(match second {
+                    Some(second) => format!("{index}:{second}"),
+                    None => index.clone(),
+                })
+            }
             _ => None,
         },
         _ => None,
@@ -4237,6 +4558,26 @@ pub(crate) fn resolve_pin_group(
     }
 }
 
+/// The `bus`/`bundle` group an edit targets when the edit addresses the
+/// container itself (`pin: None` with a container): the first group of that
+/// keyword and name, matching how a repeated name resolves elsewhere.
+pub(crate) fn resolve_container_group(
+    groups: &[SourceGroup],
+    cell_name: &str,
+    kind: ContainerKind,
+    name: &str,
+) -> Result<usize, String> {
+    groups
+        .iter()
+        .position(|group| group.keyword == kind.keyword() && group.arg.as_deref() == Some(name))
+        .ok_or_else(|| {
+            format!(
+                "cell {cell_name:?} has no {} {name:?} to edit",
+                kind.keyword()
+            )
+        })
+}
+
 /// Where the candidate pin groups live, for the ambiguity message: the
 /// innermost group that contains them (`bus (A)`, `bundle (B)`, …).
 pub(crate) fn describe_pin_locations(groups: &[SourceGroup], candidates: &[usize]) -> String {
@@ -4287,7 +4628,16 @@ pub(crate) fn patch_cell_text(
 
     for (order, edit) in edits.iter().enumerate() {
         let target_group = match &edit.pin {
-            None => cell_group,
+            // No pin: a cell-level edit, or — with a container — an edit of
+            // the bus/bundle group itself, patched directly inside it and
+            // never in a nested pin group.
+            None => match &edit.container {
+                None => cell_group,
+                Some((kind, container_name)) => {
+                    resolve_container_group(&groups, cell_name, *kind, container_name)
+                        .map_err(WriteError::Invalid)?
+                }
+            },
             Some(pin) => resolve_pin_group(&groups, cell_name, pin, edit.container.as_ref())
                 .map_err(WriteError::Invalid)?,
         };
@@ -4403,16 +4753,96 @@ pub(crate) fn apply_units(cells: &mut [CellData], ctx: UnitContext) {
             pin.units = ctx;
         }
         for bus in &mut cell.buses {
+            bus.units = ctx;
             for pin in &mut bus.pins {
                 pin.units = ctx;
             }
         }
         for bundle in &mut cell.bundles {
+            bundle.units = ctx;
             for pin in &mut bundle.pins {
                 pin.units = ctx;
             }
         }
     }
+}
+
+/// The library `bus_naming_style` format string, defaulting to `"%s[%d]"`.
+pub(crate) fn bus_naming_style_of(attributes: &[(String, String)]) -> String {
+    attribute_value(attributes, "bus_naming_style")
+        .filter(|style| !style.is_empty())
+        .unwrap_or_else(|| "%s[%d]".to_string())
+}
+
+/// Resolve every bus's bit names from its `bus_type`: the cell-local `type`
+/// definitions win over the library-level ones, and `style` is the library's
+/// `bus_naming_style`. A bus with no `bus_type`, or an undefined one, keeps
+/// an empty list. Runs as a post-pass (like `apply_units` and template
+/// resolution) so `type` groups declared after the cells still resolve, and
+/// so the indexed single-cell parse resolves exactly like a full parse.
+pub(crate) fn resolve_bus_types(
+    cells: &mut [CellData],
+    library_bus_types: &[BusTypeData],
+    style: &str,
+) {
+    for cell in cells {
+        let cell_types = &cell.bus_types;
+        for bus in &mut cell.buses {
+            bus.resolved_bit_names.clear();
+            let Some(type_name) = bus.bus_type.as_deref() else {
+                continue;
+            };
+            let definition = cell_types
+                .iter()
+                .find(|definition| definition.name == type_name)
+                .or_else(|| {
+                    library_bus_types
+                        .iter()
+                        .find(|definition| definition.name == type_name)
+                });
+            if let Some(definition) = definition {
+                bus.resolved_bit_names = definition.bit_names(&bus.name, style);
+            }
+        }
+    }
+}
+
+/// A pin name of the form `BASE[IDX]` split into base and integer index.
+pub(crate) fn parse_indexed_name(name: &str) -> Option<(&str, i64)> {
+    let open = name.find('[')?;
+    let inner = name.get(open + 1..)?.strip_suffix(']')?;
+    let index = inner.trim().parse::<i64>().ok()?;
+    Some((name.get(..open)?, index))
+}
+
+/// A pin name of the form `BASE[HI:LO]` (either order) split into base and
+/// the two bounds.
+pub(crate) fn parse_slice_name(name: &str) -> Option<(&str, i64, i64)> {
+    let open = name.find('[')?;
+    let inner = name.get(open + 1..)?.strip_suffix(']')?;
+    let (first, second) = inner.split_once(':')?;
+    Some((
+        name.get(..open)?,
+        first.trim().parse::<i64>().ok()?,
+        second.trim().parse::<i64>().ok()?,
+    ))
+}
+
+/// Index of the pin `name` in `pins`: an exact name match always wins;
+/// otherwise a `BASE[IDX]` query matches a slice pin `BASE[HI:LO]` (either
+/// bound order) whose inclusive range contains `IDX`.
+#[doc(hidden)]
+pub fn pin_index_for_name(pins: &[PinData], name: &str) -> Option<usize> {
+    if let Some(index) = pins.iter().position(|pin| pin.name == name) {
+        return Some(index);
+    }
+    let (base, wanted) = parse_indexed_name(name)?;
+    pins.iter().position(|pin| {
+        let Some((pin_base, first, second)) = parse_slice_name(&pin.name) else {
+            return false;
+        };
+        pin_base == base && wanted >= first.min(second) && wanted <= first.max(second)
+    })
 }
 
 /// Resolve roles and inherited coordinates, including CCS vector sub-tables.
@@ -4496,10 +4926,16 @@ fn resolve_table_templates(
         for bus in &mut cell.buses {
             resolve_arcs(&mut bus.timing_arcs, templates, template_axes);
             resolve_pins(&mut bus.pins, templates, template_axes);
+            for group in &mut bus.internal_powers {
+                resolve_table_templates_in(&mut group.tables, templates, template_axes);
+            }
         }
         for bundle in &mut cell.bundles {
             resolve_arcs(&mut bundle.timing_arcs, templates, template_axes);
             resolve_pins(&mut bundle.pins, templates, template_axes);
+            for group in &mut bundle.internal_powers {
+                resolve_table_templates_in(&mut group.tables, templates, template_axes);
+            }
         }
         for dynamic in &mut cell.dynamic_currents {
             for group in &mut dynamic.switching_groups {
@@ -4532,7 +4968,7 @@ pub(crate) fn parse_float_args(values: &[String]) -> Vec<f64> {
 
 pub(crate) fn members_from_args(args: &[String]) -> Vec<String> {
     args.iter()
-        .flat_map(|arg| arg.split_whitespace())
+        .flat_map(|arg| arg.split(|ch: char| ch == ',' || ch.is_whitespace()))
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(ToOwned::to_owned)
@@ -4847,6 +5283,30 @@ impl LibraryIndex {
     pub fn driver_waveforms(&self) -> Vec<TimingTableData> {
         self.header.driver_waveforms()
     }
+
+    /// Names of the library-level `type` bus definitions, in file order.
+    pub fn bus_types(&self) -> Vec<String> {
+        self.header
+            .bus_types
+            .iter()
+            .map(|definition| definition.name.clone())
+            .collect()
+    }
+
+    /// The library-level `type` bus definition named `name`, if any.
+    pub fn bus_type(&self, name: &str) -> Option<BusTypeData> {
+        self.header
+            .bus_types
+            .iter()
+            .find(|definition| definition.name == name)
+            .cloned()
+    }
+
+    /// The library `bus_naming_style` format string (see
+    /// [Document::bus_naming_style]).
+    pub fn bus_naming_style(&self) -> String {
+        self.header.bus_naming_style()
+    }
 }
 
 impl Document {
@@ -4985,6 +5445,433 @@ mod lexer_read_tests {
                 (el.line, el.column, el.message)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bus_bundle_tests {
+    use super::*;
+
+    fn parse_str(text: &str) -> Document {
+        Parser::from_slice(text.as_bytes(), None, false)
+            .unwrap()
+            .parse_document()
+            .unwrap()
+    }
+
+    fn bus_type(attrs: &[(&str, &str)]) -> BusTypeData {
+        BusTypeData {
+            name: "t".to_string(),
+            attributes: attrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn bus_type_bit_indices_and_names() {
+        let descending = bus_type(&[
+            ("base_type", "array"),
+            ("data_type", "bit"),
+            ("bit_width", "2"),
+            ("bit_from", "1"),
+            ("bit_to", "0"),
+            ("downto", "true"),
+        ]);
+        assert_eq!(descending.base_type(), Some("array"));
+        assert_eq!(descending.data_type(), Some("bit"));
+        assert_eq!(descending.bit_width(), Some(2));
+        assert_eq!(descending.bit_from(), Some(1));
+        assert_eq!(descending.bit_to(), Some(0));
+        assert_eq!(descending.downto(), Some(true));
+        assert_eq!(descending.bit_indices(), vec![1, 0]);
+        assert_eq!(descending.bit_names("A", "%s[%d]"), vec!["A[1]", "A[0]"]);
+        assert_eq!(descending.bit_names("A", ""), vec!["A[1]", "A[0]"]);
+        assert_eq!(descending.bit_names("A", "%s_%d"), vec!["A_1", "A_0"]);
+
+        let upto = bus_type(&[("bit_width", "3"), ("downto", "FALSE")]);
+        assert_eq!(upto.downto(), Some(false));
+        assert_eq!(upto.bit_indices(), vec![0, 1, 2]);
+
+        let downto_width = bus_type(&[("bit_width", "4"), ("downto", "True")]);
+        assert_eq!(downto_width.bit_indices(), vec![3, 2, 1, 0]);
+
+        let ascending = bus_type(&[("bit_from", "0"), ("bit_to", "2")]);
+        assert_eq!(ascending.bit_indices(), vec![0, 1, 2]);
+
+        let undetermined = bus_type(&[("base_type", "group")]);
+        assert!(undetermined.bit_indices().is_empty());
+        assert_eq!(undetermined.downto(), None);
+
+        let huge = bus_type(&[("bit_width", "70000")]);
+        assert_eq!(huge.bit_indices().len(), MAX_BUS_BITS);
+        let huge_range = bus_type(&[("bit_from", "0"), ("bit_to", "70000")]);
+        assert_eq!(huge_range.bit_indices().len(), MAX_BUS_BITS);
+    }
+
+    #[test]
+    fn bus_and_bundle_carry_attributes_units_and_internal_power() {
+        let doc = parse_str(
+            r#"library (t) {
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  time_unit : "1ns";
+  capacitive_load_unit (1, ff);
+  power_lut_template (pwr) {
+    variable_1 : input_transition_time;
+    index_1 ("0.1, 0.2");
+  }
+  cell (RAM) {
+    bus (A) {
+      direction : input;
+      three_state : "EN";
+      power_down_function : "PD";
+      capacitance : 0.01;
+      rise_capacitance_range (0.55, 0.74);
+      internal_power () {
+        related_pin : "CLK";
+        rise_power (pwr) { values ("1.0, 2.0"); }
+      }
+      pin (A[0]) { direction : input; }
+    }
+    bundle (CTRL) {
+      direction : input;
+      power_down_function : "PD2";
+      internal_power () {
+        rise_power (pwr) { values ("3.0, 4.0"); }
+      }
+      pin (CS) { direction : input; }
+    }
+  }
+}
+"#,
+        );
+        let cell = &doc.cells[0];
+        let bus = &cell.buses[0];
+        assert_eq!(bus.three_state.as_deref(), Some("EN"));
+        assert_eq!(bus.power_down_function.as_deref(), Some("PD"));
+        assert_eq!(
+            attribute_value(&bus.attributes, "capacitance").as_deref(),
+            Some("0.01")
+        );
+        assert_eq!(
+            attribute_value(&bus.attributes, "rise_capacitance_range").as_deref(),
+            Some("0.55, 0.74")
+        );
+        assert_eq!(bus.units.capacitance, Some(1e-15));
+        assert_eq!(bus.units.time, Some(1e-9));
+        assert_eq!(bus.internal_powers.len(), 1);
+        assert_eq!(bus.internal_powers[0].related_pin.as_deref(), Some("CLK"));
+        // Template roles resolve on bus internal power too.
+        assert_eq!(
+            bus.internal_powers[0].tables[0].axis_vars[0].as_deref(),
+            Some("input_transition_time")
+        );
+
+        let bundle = &cell.bundles[0];
+        assert_eq!(bundle.power_down_function.as_deref(), Some("PD2"));
+        assert_eq!(bundle.units.capacitance, Some(1e-15));
+        assert_eq!(bundle.internal_powers.len(), 1);
+        assert_eq!(
+            bundle.internal_powers[0].tables[0].axis_vars[0].as_deref(),
+            Some("input_transition_time")
+        );
+    }
+
+    #[test]
+    fn cell_local_types_and_naming_style_resolve_bit_names() {
+        let doc = parse_str(
+            r#"library (t) {
+  bus_naming_style : "%s_%d";
+  type (addr_t) {
+    base_type : array;
+    data_type : bit;
+    bit_width : 2;
+    bit_from : 1;
+    bit_to : 0;
+  }
+  cell (RAM) {
+    type (local_t) {
+      base_type : array;
+      data_type : bit;
+      bit_width : 4;
+      downto : true;
+    }
+    bus (A) {
+      bus_type : addr_t;
+      direction : input;
+      pin (A[0]) { direction : input; }
+    }
+    bus (D) {
+      bus_type : local_t;
+      direction : output;
+    }
+    bus (U) {
+      bus_type : missing_t;
+      direction : input;
+    }
+    bus (N) {
+      direction : input;
+    }
+  }
+}
+"#,
+        );
+        assert_eq!(doc.bus_naming_style(), "%s_%d");
+        let cell = &doc.cells[0];
+        assert_eq!(cell.bus_types.len(), 1);
+        assert_eq!(cell.bus_types[0].name, "local_t");
+        assert_eq!(cell.buses[0].resolved_bit_names, vec!["A_1", "A_0"]);
+        assert_eq!(
+            cell.buses[1].resolved_bit_names,
+            vec!["D_3", "D_2", "D_1", "D_0"]
+        );
+        assert!(cell.buses[2].resolved_bit_names.is_empty());
+        assert!(cell.buses[3].resolved_bit_names.is_empty());
+
+        // Without a declared style the default applies.
+        let plain = parse_str(
+            r#"library (t) {
+  type (w_t) { bit_width : 2; }
+  cell (C) { bus (W) { bus_type : w_t; direction : input; } }
+}
+"#,
+        );
+        assert_eq!(plain.bus_naming_style(), "%s[%d]");
+        assert_eq!(
+            plain.cells[0].buses[0].resolved_bit_names,
+            vec!["W[0]", "W[1]"]
+        );
+    }
+
+    #[test]
+    fn child_pins_inherit_after_members_and_explicit_values_win() {
+        let doc = parse_str(
+            r#"library (t) {
+  cell (RAM) {
+    bus (M) {
+      members ("Q0, Q1, Q2");
+      direction : input;
+      three_state : "EN";
+      power_down_function : "PD";
+      pin (Y) { }
+      pin (Z) { direction : output; }
+    }
+    bundle (CTRL) {
+      pin (CS) { }
+      members ("CS, WE, OE");
+      direction : input;
+      three_state : "T";
+    }
+  }
+}
+"#,
+        );
+        let cell = &doc.cells[0];
+        let bus = &cell.buses[0];
+        let names: Vec<&str> = bus.pins.iter().map(|pin| pin.name.as_str()).collect();
+        assert_eq!(names, vec!["Q0", "Q1", "Q2", "Y", "Z"]);
+        for pin in &bus.pins[..4] {
+            assert_eq!(pin.direction.as_deref(), Some("input"), "{}", pin.name);
+            assert_eq!(pin.three_state.as_deref(), Some("EN"), "{}", pin.name);
+            assert_eq!(
+                pin.power_down_function.as_deref(),
+                Some("PD"),
+                "{}",
+                pin.name
+            );
+            assert_eq!(
+                attribute_value(&pin.attributes, "direction").as_deref(),
+                Some("input"),
+                "{}",
+                pin.name
+            );
+        }
+        // The explicit direction wins; the missing fields still inherit.
+        let z = &bus.pins[4];
+        assert_eq!(z.direction.as_deref(), Some("output"));
+        assert_eq!(z.three_state.as_deref(), Some("EN"));
+
+        let bundle = &cell.bundles[0];
+        assert_eq!(bundle.members, vec!["CS", "WE", "OE"]);
+        assert_eq!(bundle.pins[0].direction.as_deref(), Some("input"));
+        assert_eq!(bundle.pins[0].three_state.as_deref(), Some("T"));
+    }
+
+    fn named_pin(name: &str) -> PinData {
+        PinData {
+            name: name.to_string(),
+            direction: None,
+            function: None,
+            three_state: None,
+            power_down_function: None,
+            timing_arcs: Vec::new(),
+            internal_powers: Vec::new(),
+            attributes: Vec::new(),
+            units: UnitContext::default(),
+        }
+    }
+
+    #[test]
+    fn slice_pin_lookup_prefers_exact_then_range() {
+        let pins = vec![named_pin("D[7:0]"), named_pin("D[3]"), named_pin("E[0:3]")];
+        // An exact name always wins over the slice that contains it.
+        assert_eq!(pin_index_for_name(&pins, "D[3]"), Some(1));
+        assert_eq!(pin_index_for_name(&pins, "D[7:0]"), Some(0));
+        assert_eq!(pin_index_for_name(&pins, "D[5]"), Some(0));
+        assert_eq!(pin_index_for_name(&pins, "D[0]"), Some(0));
+        assert_eq!(pin_index_for_name(&pins, "D[8]"), None);
+        assert_eq!(pin_index_for_name(&pins, "E[2]"), Some(2));
+        assert_eq!(pin_index_for_name(&pins, "E[4]"), None);
+        assert_eq!(pin_index_for_name(&pins, "X[1]"), None);
+        assert_eq!(pin_index_for_name(&pins, "E"), None);
+
+        // A slice pin declared in a bus parses as one pin with that name.
+        let doc = parse_str(
+            r#"library (t) {
+  cell (C) {
+    bus (D) {
+      direction : input;
+      pin (D[7:0]) { capacitance : 0.01; }
+    }
+  }
+}
+"#,
+        );
+        let bus = &doc.cells[0].buses[0];
+        assert_eq!(bus.pins.len(), 1);
+        assert_eq!(bus.pins[0].name, "D[7:0]");
+        assert_eq!(pin_index_for_name(&bus.pins, "D[3]"), Some(0));
+    }
+
+    #[test]
+    fn pin_lists_expand_to_one_pin_per_name() {
+        let doc = parse_str(
+            r#"library (t) {
+  cell (RAM) {
+    pin (P, Q) {
+      direction : input;
+      capacitance : 0.003;
+    }
+    pg_pin (VDD, VSS) { pg_type : primary_power; }
+    bus (A) {
+      pin (A[0], A[1]) { direction : input; }
+    }
+    bundle (CTRL) {
+      pin (CS, WE) { direction : input; }
+    }
+  }
+}
+"#,
+        );
+        let cell = &doc.cells[0];
+        let pin_names: Vec<&str> = cell.pins.iter().map(|pin| pin.name.as_str()).collect();
+        assert_eq!(pin_names, vec!["P", "Q"]);
+        assert_eq!(
+            attribute_value(&cell.pins[1].attributes, "capacitance").as_deref(),
+            Some("0.003")
+        );
+        let pg_names: Vec<&str> = cell.pg_pins.iter().map(|pin| pin.name.as_str()).collect();
+        assert_eq!(pg_names, vec!["VDD", "VSS"]);
+        assert_eq!(
+            cell.pg_pins[1].attributes,
+            vec![("pg_type".to_string(), "primary_power".to_string())]
+        );
+        let bus_pin_names: Vec<&str> = cell.buses[0]
+            .pins
+            .iter()
+            .map(|pin| pin.name.as_str())
+            .collect();
+        assert_eq!(bus_pin_names, vec!["A[0]", "A[1]"]);
+        let bundle_pin_names: Vec<&str> = cell.bundles[0]
+            .pins
+            .iter()
+            .map(|pin| pin.name.as_str())
+            .collect();
+        assert_eq!(bundle_pin_names, vec!["CS", "WE"]);
+    }
+
+    #[test]
+    fn bus_and_bundle_edits_patch_the_container_only() {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "open_eda_bus_writer_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.lib");
+        std::fs::write(
+            &path,
+            r#"library (w) {
+  cell (RAM) {
+    bus (A) {
+      direction : input;
+      capacitance : 0.01;
+      pin (A[0]) { direction : input; capacitance : 0.001; }
+    }
+    bundle (CTRL) {
+      direction : input;
+      pin (CS) { direction : input; }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let path_str = path.to_str().unwrap();
+        let doc = parse_file_document(path_str, None, false).unwrap();
+        let mut edits = doc.edits.lock().unwrap();
+        edits.push(AttrEdit {
+            cell: "RAM".to_string(),
+            pin: None,
+            container: Some((ContainerKind::Bus, "A".to_string())),
+            key: "direction".to_string(),
+            value: "output".to_string(),
+        });
+        edits.push(AttrEdit {
+            cell: "RAM".to_string(),
+            pin: None,
+            container: Some((ContainerKind::Bundle, "CTRL".to_string())),
+            key: "capacitance".to_string(),
+            value: "0.5".to_string(),
+        });
+        edits.push(AttrEdit {
+            cell: "RAM".to_string(),
+            pin: Some("A[0]".to_string()),
+            container: Some((ContainerKind::Bus, "A".to_string())),
+            key: "capacitance".to_string(),
+            value: "0.009".to_string(),
+        });
+        drop(edits);
+
+        let rendered = doc.render_source_text().unwrap();
+        // The bus edit lands on the bus direction line, before the pin
+        // group; the pin's own direction is untouched.
+        let bus_at = rendered.find("bus (A)").unwrap();
+        let pin_at = rendered.find("pin (A[0])").unwrap();
+        let bus_head = &rendered[bus_at..pin_at];
+        assert!(bus_head.contains("direction : output;"), "{bus_head}");
+        assert!(!bus_head.contains("direction : input;"), "{bus_head}");
+        assert!(rendered.contains("direction : input; capacitance : 0.009;"));
+        // The added bundle attribute lands inside the bundle group.
+        assert!(rendered.contains("capacitance : 0.5;"), "{rendered}");
+
+        std::fs::write(&path, &rendered).unwrap();
+        let written = parse_file_document(path_str, None, false).unwrap();
+        let cell = &written.cells[0];
+        assert_eq!(cell.buses[0].direction.as_deref(), Some("output"));
+        assert_eq!(
+            attribute_value(&cell.buses[0].pins[0].attributes, "capacitance").as_deref(),
+            Some("0.009")
+        );
+        assert_eq!(
+            attribute_value(&cell.bundles[0].attributes, "capacitance").as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(cell.bundles[0].pins[0].direction.as_deref(), Some("input"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -5193,6 +6080,106 @@ mod parallel_parse_tests {
 
             assert_eq!(seq_err, par_err, "error mismatch for case {idx}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_parse_matches_sequential_with_buses_bundles_and_types() {
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = ThreadLimitGuard;
+
+        // A >64 KiB library whose cells carry buses, bundles, cell-local
+        // types, bus internal power, pin lists and slice pins; the library
+        // type and the power template are declared after the cells.
+        let mut text = String::from(
+            "library (bus_par) {\n\
+             \x20\x20voltage_unit : \"1V\";\n\
+             \x20\x20current_unit : \"1mA\";\n\
+             \x20\x20time_unit : \"1ns\";\n\
+             \x20\x20capacitive_load_unit (1, ff);\n\
+             \x20\x20bus_naming_style : \"%s_%d\";\n",
+        );
+        for idx in 0..200 {
+            let _ = writeln!(
+                text,
+                "  cell (CELL_{idx:04}) {{\n\
+                 \x20\x20\x20\x20area : 1.0;\n\
+                 \x20\x20\x20\x20type (local_t) {{ base_type : array; data_type : bit; bit_width : 4; downto : true; }}\n\
+                 \x20\x20\x20\x20bus (A) {{\n\
+                 \x20\x20\x20\x20\x20\x20bus_type : addr_t;\n\
+                 \x20\x20\x20\x20\x20\x20direction : input;\n\
+                 \x20\x20\x20\x20\x20\x20three_state : \"EN\";\n\
+                 \x20\x20\x20\x20\x20\x20capacitance : 0.01;\n\
+                 \x20\x20\x20\x20\x20\x20internal_power () {{ related_pin : \"CLK\"; rise_power (pwr) {{ values (\"1.0, 2.0\"); }} }}\n\
+                 \x20\x20\x20\x20\x20\x20pin (A[0], A[1]) {{ }}\n\
+                 \x20\x20\x20\x20\x20\x20pin (D[7:0]) {{ }}\n\
+                 \x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20bus (L) {{ bus_type : local_t; direction : output; }}\n\
+                 \x20\x20\x20\x20bundle (CTRL) {{\n\
+                 \x20\x20\x20\x20\x20\x20members (\"CS, WE\");\n\
+                 \x20\x20\x20\x20\x20\x20direction : input;\n\
+                 \x20\x20\x20\x20\x20\x20pin (CS, WE) {{ }}\n\
+                 \x20\x20\x20\x20\x20\x20internal_power () {{ rise_power (pwr) {{ values (\"3.0, 4.0\"); }} }}\n\
+                 \x20\x20\x20\x20}}\n\
+                 \x20\x20\x20\x20pin (P, Q) {{ direction : input; }}\n\
+                 \x20\x20\x20\x20pg_pin (VDD, VSS) {{ pg_type : primary_power; }}\n\
+                 \x20\x20}}",
+            );
+        }
+        text.push_str(
+            "  type (addr_t) { base_type : array; data_type : bit; bit_width : 2; bit_from : 1; bit_to : 0; }\n\
+             \x20\x20power_lut_template (pwr) {\n\
+             \x20\x20\x20\x20variable_1 : input_transition_time;\n\
+             \x20\x20\x20\x20index_1 (\"0.1, 0.2\");\n\
+             \x20\x20}\n\
+             }\n",
+        );
+        assert!(
+            text.len() > PARALLEL_MIN_BYTES,
+            "library is {} bytes",
+            text.len()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("open_eda_bus_par_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bus.lib");
+        std::fs::write(&path, &text).unwrap();
+        let path_str = path.to_str().unwrap();
+
+        crate::threads::set_threads(Some(1)).unwrap();
+        let seq = parse_file_document(path_str, None, false).unwrap();
+        crate::threads::set_threads(Some(4)).unwrap();
+        let par = parse_file_document(path_str, None, false).unwrap();
+
+        assert_documents_equal(&seq, &par);
+        for doc in [&seq, &par] {
+            assert_eq!(doc.bus_naming_style(), "%s_%d");
+            let cell = &doc.cells[1];
+            assert_eq!(cell.buses[0].resolved_bit_names, vec!["A_1", "A_0"]);
+            assert_eq!(
+                cell.buses[1].resolved_bit_names,
+                vec!["L_3", "L_2", "L_1", "L_0"]
+            );
+            assert_eq!(cell.buses[0].internal_powers.len(), 1);
+            assert_eq!(
+                cell.buses[0].internal_powers[0].tables[0].axis_vars[0].as_deref(),
+                Some("input_transition_time")
+            );
+            assert_eq!(cell.bundles[0].internal_powers.len(), 1);
+            assert_eq!(cell.pins.len(), 2);
+            assert_eq!(cell.buses[0].pins[0].direction.as_deref(), Some("input"));
+        }
+
+        // skip_tables keeps the same structure on both paths.
+        crate::threads::set_threads(Some(1)).unwrap();
+        let seq = parse_file_document(path_str, None, true).unwrap();
+        crate::threads::set_threads(Some(4)).unwrap();
+        let par = parse_file_document(path_str, None, true).unwrap();
+        assert_documents_equal(&seq, &par);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

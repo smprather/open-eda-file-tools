@@ -97,6 +97,15 @@ class LibertyDocument:
         """Capacitance unit, e.g. ``"ff"`` from ``capacitive_load_unit (1, ff)``."""
         return self._native.capacitive_load_unit
 
+    @property
+    def bus_naming_style(self) -> str:
+        """The ``bus_naming_style`` format string (e.g. ``"%s[%d]"``).
+
+        Defaults to ``"%s[%d]"`` when the library declares none. `%s` in a
+        bus's bit names is replaced by the bus name and `%d` by the bit index.
+        """
+        return self._native.bus_naming_style
+
     def templates(self) -> dict[str, list[str | None]]:
         """Lookup-table templates: name -> ``[variable_1, variable_2, variable_3]``."""
         return self._native.templates()
@@ -161,7 +170,8 @@ class LibertyDocument:
         """The Liberty source text of this document.
 
         With no pending edits this is the original file, byte for byte. Edits
-        made through :meth:`Cell.set_attribute` / :meth:`Pin.set_attribute` are
+        made through :meth:`Cell.set_attribute` / :meth:`Pin.set_attribute` /
+        :meth:`Bus.set_attribute` / :meth:`Bundle.set_attribute` are
         applied to the affected cell groups; every other byte of the file is
         preserved (comments, spacing and groups this library does not model).
 
@@ -386,6 +396,14 @@ class Cell:
     def bundle(self, name: str) -> Bundle:
         """The :class:`Bundle` named ``name``. Raises ``KeyError`` if absent."""
         return Bundle(self._native.bundle(name))
+
+    def bus_types(self) -> list[str]:
+        """Names of this cell's own ``type`` bus definitions, in file order."""
+        return self._native.bus_types()
+
+    def bus_type(self, name: str) -> BusType:
+        """This cell's ``type`` definition ``name``. Raises ``KeyError`` if absent."""
+        return BusType(self._native.bus_type(name))
 
     def attributes(self) -> list[tuple[str, str]]:
         """Ordered ``(name, value)`` cell-level simple/complex attributes."""
@@ -615,6 +633,26 @@ class Pin:
         return self._native.fall_capacitance_farads
 
     @property
+    def max_capacitance(self) -> float | None:
+        """``max_capacitance`` in the library capacitive-load unit."""
+        return self._native.max_capacitance
+
+    @property
+    def max_capacitance_farads(self) -> float | None:
+        """``max_capacitance`` in farads."""
+        return self._native.max_capacitance_farads
+
+    @property
+    def min_capacitance(self) -> float | None:
+        """``min_capacitance`` in the library capacitive-load unit."""
+        return self._native.min_capacitance
+
+    @property
+    def min_capacitance_farads(self) -> float | None:
+        """``min_capacitance`` in farads."""
+        return self._native.min_capacitance_farads
+
+    @property
     def max_transition(self) -> float | None:
         """``max_transition`` in the library time unit."""
         return self._native.max_transition
@@ -706,13 +744,38 @@ class Bus:
         return _wrap_expr(self._native.function_expr())
 
     @property
+    def three_state(self) -> str | None:
+        """``three_state`` expression text, if declared on the bus."""
+        return self._native.three_state
+
+    def three_state_expr(self) -> BooleanExpression | None:
+        """The bus ``three_state`` as a parsed :class:`BooleanExpression`."""
+        return _wrap_expr(self._native.three_state_expr())
+
+    @property
+    def power_down_function(self) -> str | None:
+        """``power_down_function`` expression text, if declared on the bus."""
+        return self._native.power_down_function
+
+    def power_down_function_expr(self) -> BooleanExpression | None:
+        """The bus ``power_down_function`` as a parsed :class:`BooleanExpression`."""
+        return _wrap_expr(self._native.power_down_function_expr())
+
+    @property
     def bus_type(self) -> str | None:
         return self._native.bus_type
+
+    def bit_names(self) -> list[str]:
+        """Bit names resolved from ``bus_type`` via the library's
+        ``bus_naming_style``; empty when no type resolves."""
+        return self._native.bit_names()
 
     def pins(self) -> list[str]:
         return self._native.pins()
 
     def pin(self, name: str) -> Pin:
+        """The bus pin ``name``. An exact name wins; otherwise ``D[3]`` also
+        matches a slice pin ``D[7:0]`` whose range contains 3."""
         return Pin(self._native.pin(name))
 
     def timing_arcs(
@@ -730,6 +793,96 @@ class Bus:
                 when=when,
             )
         ]
+
+    def internal_power(
+        self,
+        *,
+        related_pin: str | None = None,
+        related_pg_pin: str | None = None,
+        when: str | None = None,
+    ) -> list[InternalPower]:
+        """``internal_power`` groups declared on the bus itself."""
+        return [
+            InternalPower(group)
+            for group in self._native.internal_power(
+                related_pin=related_pin,
+                related_pg_pin=related_pg_pin,
+                when=when,
+            )
+        ]
+
+    def attributes(self) -> list[tuple[str, str]]:
+        """Ordered ``(name, value)`` bus-level simple/complex attributes."""
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        """Value of a bus attribute, or ``None`` if it is absent."""
+        return self._native.get(key)
+
+    def set_attribute(self, key: str, value: str | float | int) -> None:
+        """Set (or add) a bus attribute, patched inside the ``bus`` group
+        by :meth:`LibertyDocument.write` / :meth:`LibertyDocument.to_string`."""
+        self._native.set_attribute(key, value)
+
+    @property
+    def capacitance(self) -> float | None:
+        """``capacitance`` in the library capacitive-load unit."""
+        return self._native.capacitance
+
+    @property
+    def capacitance_farads(self) -> float | None:
+        """``capacitance`` in farads."""
+        return self._native.capacitance_farads
+
+    @property
+    def rise_capacitance(self) -> float | None:
+        """``rise_capacitance`` in the library capacitive-load unit."""
+        return self._native.rise_capacitance
+
+    @property
+    def rise_capacitance_farads(self) -> float | None:
+        """``rise_capacitance`` in farads."""
+        return self._native.rise_capacitance_farads
+
+    @property
+    def fall_capacitance(self) -> float | None:
+        """``fall_capacitance`` in the library capacitive-load unit."""
+        return self._native.fall_capacitance
+
+    @property
+    def fall_capacitance_farads(self) -> float | None:
+        """``fall_capacitance`` in farads."""
+        return self._native.fall_capacitance_farads
+
+    @property
+    def max_transition(self) -> float | None:
+        """``max_transition`` in the library time unit."""
+        return self._native.max_transition
+
+    @property
+    def max_transition_seconds(self) -> float | None:
+        """``max_transition`` in seconds."""
+        return self._native.max_transition_seconds
+
+    @property
+    def max_capacitance(self) -> float | None:
+        """``max_capacitance`` in the library capacitive-load unit."""
+        return self._native.max_capacitance
+
+    @property
+    def max_capacitance_farads(self) -> float | None:
+        """``max_capacitance`` in farads."""
+        return self._native.max_capacitance_farads
+
+    @property
+    def min_capacitance(self) -> float | None:
+        """``min_capacitance`` in the library capacitive-load unit."""
+        return self._native.min_capacitance
+
+    @property
+    def min_capacitance_farads(self) -> float | None:
+        """``min_capacitance`` in farads."""
+        return self._native.min_capacitance_farads
 
 
 class Bundle:
@@ -755,6 +908,24 @@ class Bundle:
         return _wrap_expr(self._native.function_expr())
 
     @property
+    def three_state(self) -> str | None:
+        """``three_state`` expression text, if declared on the bundle."""
+        return self._native.three_state
+
+    def three_state_expr(self) -> BooleanExpression | None:
+        """The bundle ``three_state`` as a parsed :class:`BooleanExpression`."""
+        return _wrap_expr(self._native.three_state_expr())
+
+    @property
+    def power_down_function(self) -> str | None:
+        """``power_down_function`` expression text, if declared on the bundle."""
+        return self._native.power_down_function
+
+    def power_down_function_expr(self) -> BooleanExpression | None:
+        """The bundle ``power_down_function`` as a parsed :class:`BooleanExpression`."""
+        return _wrap_expr(self._native.power_down_function_expr())
+
+    @property
     def members(self) -> list[str]:
         return self._native.members
 
@@ -762,6 +933,8 @@ class Bundle:
         return self._native.pins()
 
     def pin(self, name: str) -> Pin:
+        """The bundle pin ``name``. An exact name wins; otherwise ``D[3]`` also
+        matches a slice pin ``D[7:0]`` whose range contains 3."""
         return Pin(self._native.pin(name))
 
     def timing_arcs(
@@ -780,9 +953,99 @@ class Bundle:
             )
         ]
 
+    def internal_power(
+        self,
+        *,
+        related_pin: str | None = None,
+        related_pg_pin: str | None = None,
+        when: str | None = None,
+    ) -> list[InternalPower]:
+        """``internal_power`` groups declared on the bundle itself."""
+        return [
+            InternalPower(group)
+            for group in self._native.internal_power(
+                related_pin=related_pin,
+                related_pg_pin=related_pg_pin,
+                when=when,
+            )
+        ]
+
+    def attributes(self) -> list[tuple[str, str]]:
+        """Ordered ``(name, value)`` bundle-level simple/complex attributes."""
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        """Value of a bundle attribute, or ``None`` if it is absent."""
+        return self._native.get(key)
+
+    def set_attribute(self, key: str, value: str | float | int) -> None:
+        """Set (or add) a bundle attribute, patched inside the ``bundle``
+        group by :meth:`LibertyDocument.write` / :meth:`LibertyDocument.to_string`."""
+        self._native.set_attribute(key, value)
+
+    @property
+    def capacitance(self) -> float | None:
+        """``capacitance`` in the library capacitive-load unit."""
+        return self._native.capacitance
+
+    @property
+    def capacitance_farads(self) -> float | None:
+        """``capacitance`` in farads."""
+        return self._native.capacitance_farads
+
+    @property
+    def rise_capacitance(self) -> float | None:
+        """``rise_capacitance`` in the library capacitive-load unit."""
+        return self._native.rise_capacitance
+
+    @property
+    def rise_capacitance_farads(self) -> float | None:
+        """``rise_capacitance`` in farads."""
+        return self._native.rise_capacitance_farads
+
+    @property
+    def fall_capacitance(self) -> float | None:
+        """``fall_capacitance`` in the library capacitive-load unit."""
+        return self._native.fall_capacitance
+
+    @property
+    def fall_capacitance_farads(self) -> float | None:
+        """``fall_capacitance`` in farads."""
+        return self._native.fall_capacitance_farads
+
+    @property
+    def max_transition(self) -> float | None:
+        """``max_transition`` in the library time unit."""
+        return self._native.max_transition
+
+    @property
+    def max_transition_seconds(self) -> float | None:
+        """``max_transition`` in seconds."""
+        return self._native.max_transition_seconds
+
+    @property
+    def max_capacitance(self) -> float | None:
+        """``max_capacitance`` in the library capacitive-load unit."""
+        return self._native.max_capacitance
+
+    @property
+    def max_capacitance_farads(self) -> float | None:
+        """``max_capacitance`` in farads."""
+        return self._native.max_capacitance_farads
+
+    @property
+    def min_capacitance(self) -> float | None:
+        """``min_capacitance`` in the library capacitive-load unit."""
+        return self._native.min_capacitance
+
+    @property
+    def min_capacitance_farads(self) -> float | None:
+        """``min_capacitance`` in farads."""
+        return self._native.min_capacitance_farads
+
 
 class BusType:
-    """A Liberty ``type`` bus definition."""
+    """A Liberty ``type`` bus definition (library-level or cell-local)."""
 
     def __init__(self, native: _native.BusType):
         self._native = native
@@ -790,6 +1053,48 @@ class BusType:
     @property
     def name(self) -> str:
         return self._native.name
+
+    @property
+    def base_type(self) -> str | None:
+        """The ``base_type`` attribute (``"array"``, ``"group"``, …)."""
+        return self._native.base_type
+
+    @property
+    def data_type(self) -> str | None:
+        """The ``data_type`` attribute (``"bit"``, …)."""
+        return self._native.data_type
+
+    @property
+    def bit_width(self) -> int | None:
+        """The ``bit_width`` attribute, if declared."""
+        return self._native.bit_width
+
+    @property
+    def bit_from(self) -> int | None:
+        """The ``bit_from`` attribute, if declared."""
+        return self._native.bit_from
+
+    @property
+    def bit_to(self) -> int | None:
+        """The ``bit_to`` attribute, if declared."""
+        return self._native.bit_to
+
+    @property
+    def downto(self) -> bool | None:
+        """The ``downto`` attribute as a boolean, if declared."""
+        return self._native.downto
+
+    def bit_names(
+        self, bus_name: str, bus_naming_style: str = "%s[%d]"
+    ) -> list[str]:
+        """Bit names for a bus called ``bus_name`` of this type.
+
+        Indices come from ``bit_from``..``bit_to`` when both are declared,
+        else from ``bit_width`` (counting down from the top when ``downto``
+        is true). Each is formatted with ``bus_naming_style``: ``%s`` is the
+        bus name and ``%d`` the decimal index.
+        """
+        return self._native.bit_names(bus_name, bus_naming_style)
 
     def attributes(self) -> dict[str, str]:
         return self._native.attributes()
@@ -1397,6 +1702,19 @@ class LibraryIndex:
     @property
     def capacitive_load_unit(self) -> str | None:
         return self._native.capacitive_load_unit
+
+    @property
+    def bus_naming_style(self) -> str:
+        """The ``bus_naming_style`` format string (default ``"%s[%d]"``)."""
+        return self._native.bus_naming_style
+
+    def bus_types(self) -> list[str]:
+        """Names of the library-level ``type`` bus definitions."""
+        return self._native.bus_types()
+
+    def bus_type(self, name: str) -> BusType:
+        """The library-level ``type`` definition ``name``."""
+        return BusType(self._native.bus_type(name))
 
     def energy_unit_joules(self) -> float | None:
         return self._native.energy_unit_joules()

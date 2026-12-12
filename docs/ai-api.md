@@ -139,6 +139,9 @@ index.cell(name: str) -> lt.Cell
 index.cell_source(name: str) -> str
 index.templates() -> dict[str, list[str | None]]
 index.attributes() -> list[tuple[str, str]]
+index.bus_naming_style -> str
+index.bus_types() -> list[str]
+index.bus_type(name: str) -> lt.BusType
 index.energy_unit_joules() -> float | None
 
 # Document properties & methods:
@@ -147,6 +150,7 @@ doc.voltage_unit -> str | None
 doc.current_unit -> str | None
 doc.time_unit -> str | None
 doc.capacitive_load_unit -> str | None
+doc.bus_naming_style -> str
 doc.capacitive_load_multiplier -> float | None
 doc.leakage_power_unit -> str | None
 doc.default_max_transition -> float | None
@@ -180,6 +184,8 @@ cell.buses() -> list[str]
 cell.bus(name: str) -> lt.Bus
 cell.bundles() -> list[str]
 cell.bundle(name: str) -> lt.Bundle
+cell.bus_types() -> list[str]
+cell.bus_type(name: str) -> lt.BusType
 cell.attributes() -> list[tuple[str, str]]
 cell.get(key: str) -> str | None
 cell.set_attribute(key: str, value: str | float | int) -> None
@@ -210,6 +216,10 @@ pin.rise_capacitance -> float | None
 pin.rise_capacitance_farads -> float | None
 pin.fall_capacitance -> float | None
 pin.fall_capacitance_farads -> float | None
+pin.max_capacitance -> float | None
+pin.max_capacitance_farads -> float | None
+pin.min_capacitance -> float | None
+pin.min_capacitance_farads -> float | None
 pin.max_transition -> float | None
 pin.max_transition_seconds -> float | None
 pin.min_pulse_width_high -> float | None
@@ -222,6 +232,78 @@ pin.internal_power(related_pin=None, related_pg_pin=None, when=None) -> list[lt.
 pin.function_expr() -> lt.BooleanExpression | None
 pin.three_state_expr() -> lt.BooleanExpression | None
 pin.power_down_function_expr() -> lt.BooleanExpression | None
+
+# Bus & Bundle properties & methods (same scalar set on both):
+bus.name -> str
+bus.direction -> str | None
+bus.function -> str | None
+bus.three_state -> str | None
+bus.power_down_function -> str | None
+bus.bus_type -> str | None
+bus.bit_names() -> list[str]
+bus.pins() -> list[str]
+bus.pin(name: str) -> lt.Pin
+bus.timing_arcs(related_pin=None, timing_type=None, when=None) -> list[lt.TimingArc]
+bus.internal_power(related_pin=None, related_pg_pin=None, when=None) -> list[lt.InternalPower]
+bus.attributes() -> list[tuple[str, str]]
+bus.get(key: str) -> str | None
+bus.set_attribute(key: str, value: str | float | int) -> None
+bus.capacitance -> float | None
+bus.capacitance_farads -> float | None
+bus.rise_capacitance -> float | None
+bus.rise_capacitance_farads -> float | None
+bus.fall_capacitance -> float | None
+bus.fall_capacitance_farads -> float | None
+bus.max_transition -> float | None
+bus.max_transition_seconds -> float | None
+bus.max_capacitance -> float | None
+bus.max_capacitance_farads -> float | None
+bus.min_capacitance -> float | None
+bus.min_capacitance_farads -> float | None
+bus.function_expr() -> lt.BooleanExpression | None
+bus.three_state_expr() -> lt.BooleanExpression | None
+bus.power_down_function_expr() -> lt.BooleanExpression | None
+
+bundle.name -> str
+bundle.direction -> str | None
+bundle.function -> str | None
+bundle.three_state -> str | None
+bundle.power_down_function -> str | None
+bundle.members -> list[str]
+bundle.pins() -> list[str]
+bundle.pin(name: str) -> lt.Pin
+bundle.timing_arcs(related_pin=None, timing_type=None, when=None) -> list[lt.TimingArc]
+bundle.internal_power(related_pin=None, related_pg_pin=None, when=None) -> list[lt.InternalPower]
+bundle.attributes() -> list[tuple[str, str]]
+bundle.get(key: str) -> str | None
+bundle.set_attribute(key: str, value: str | float | int) -> None
+bundle.capacitance -> float | None
+bundle.capacitance_farads -> float | None
+bundle.rise_capacitance -> float | None
+bundle.rise_capacitance_farads -> float | None
+bundle.fall_capacitance -> float | None
+bundle.fall_capacitance_farads -> float | None
+bundle.max_transition -> float | None
+bundle.max_transition_seconds -> float | None
+bundle.max_capacitance -> float | None
+bundle.max_capacitance_farads -> float | None
+bundle.min_capacitance -> float | None
+bundle.min_capacitance_farads -> float | None
+bundle.function_expr() -> lt.BooleanExpression | None
+bundle.three_state_expr() -> lt.BooleanExpression | None
+bundle.power_down_function_expr() -> lt.BooleanExpression | None
+
+# BusType properties & methods:
+bus_type.name -> str
+bus_type.base_type -> str | None
+bus_type.data_type -> str | None
+bus_type.bit_width -> int | None
+bus_type.bit_from -> int | None
+bus_type.bit_to -> int | None
+bus_type.downto -> bool | None
+bus_type.bit_names(bus_name: str, bus_naming_style: str = "%s[%d]") -> list[str]
+bus_type.attributes() -> dict[str, str]
+bus_type.get(key: str) -> str | None
 
 # TimingArc & TimingTable:
 arc.related_pin -> str | None

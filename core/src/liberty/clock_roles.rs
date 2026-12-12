@@ -102,14 +102,58 @@ fn parse_role(data: &[u8]) -> Result<CellClockRole, ParseError> {
 }
 
 fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
-    let inputs: Vec<_> = cell
+    // Every pin the cell declares: top-level pins first, then the pins
+    // nested in its buses and bundles (whose directions the parser has
+    // already inherited from their container). A bus or bundle with no
+    // nested pin groups contributes itself as a single pin-like entry
+    // carrying the container's own direction and attributes, under the
+    // container's name.
+    let mut synthetic: Vec<PinData> = Vec::new();
+    for bus in &cell.buses {
+        if bus.pins.is_empty() {
+            synthetic.push(PinData {
+                name: bus.name.clone(),
+                direction: bus.direction.clone(),
+                function: bus.function.clone(),
+                three_state: bus.three_state.clone(),
+                power_down_function: bus.power_down_function.clone(),
+                timing_arcs: Vec::new(),
+                internal_powers: Vec::new(),
+                attributes: bus.attributes.clone(),
+                units: bus.units,
+            });
+        }
+    }
+    for bundle in &cell.bundles {
+        if bundle.pins.is_empty() {
+            synthetic.push(PinData {
+                name: bundle.name.clone(),
+                direction: bundle.direction.clone(),
+                function: bundle.function.clone(),
+                three_state: bundle.three_state.clone(),
+                power_down_function: bundle.power_down_function.clone(),
+                timing_arcs: Vec::new(),
+                internal_powers: Vec::new(),
+                attributes: bundle.attributes.clone(),
+                units: bundle.units,
+            });
+        }
+    }
+    let all_pins: Vec<&PinData> = cell
         .pins
         .iter()
+        .chain(cell.buses.iter().flat_map(|bus| bus.pins.iter()))
+        .chain(cell.bundles.iter().flat_map(|bundle| bundle.pins.iter()))
+        .chain(synthetic.iter())
+        .collect();
+    let inputs: Vec<_> = all_pins
+        .iter()
+        .copied()
         .filter(|pin| pin.direction.as_deref() == Some("input"))
         .collect();
-    let outputs: Vec<_> = cell
-        .pins
+    let outputs: Vec<_> = all_pins
         .iter()
+        .copied()
         .filter(|pin| pin.direction.as_deref() == Some("output"))
         .collect();
     let clock_inputs = flagged_pins(&inputs, "clock");

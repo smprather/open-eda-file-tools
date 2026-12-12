@@ -86,13 +86,15 @@ fn cell_roles_preserve_top_level_pin_order_and_state_clock_priority() {
     let roles =
         cell_clock_roles_for_cells(&[path], &wanted(&["BUF", "FF", "LATCH", "CLOCK_PIN"])).unwrap();
 
+    // The pin nested in the bus counts (with its declared clock flag), after
+    // the top-level pins in declaration order.
     assert_eq!(
         roles["BUF"],
         CellClockRole {
-            inputs: vec!["B".into(), "A".into()],
+            inputs: vec!["B".into(), "A".into(), "MEMBERS[0]".into()],
             outputs: vec!["Z".into()],
-            endpoint: false,
-            clock_pins: vec![],
+            endpoint: true,
+            clock_pins: vec!["MEMBERS[0]".into()],
             clock_gate: false,
             sequential: false,
             memory: false,
@@ -168,6 +170,61 @@ fn clock_gates_use_explicit_clock_pins_and_ordered_fallbacks() {
         assert_eq!(role.sequential, sequential, "{name}");
         assert!(role.clock_gate && !role.endpoint && !role.memory, "{name}");
     }
+}
+
+#[test]
+fn bus_and_bundle_clock_pins_make_a_macro_an_endpoint() {
+    let dir = TestDir::new();
+    let path = dir.write(
+        "macro.lib",
+        r#"
+        cell (SRAM) {
+            memory () { type : ram; }
+            bus (ADDR) {
+                direction : input;
+                pin (ADDR[0]) { clock : true; }
+                pin (ADDR[1]) { direction : input; }
+            }
+            bundle (CTRL) {
+                direction : input;
+                clock : true;
+                pin (CS) { direction : input; }
+            }
+            bus (CLK_BUS) {
+                direction : input;
+                clock : true;
+            }
+            bundle (BCLK) {
+                direction : output;
+                clock_gate_out_pin : true;
+            }
+            pin (Q) { direction : output; }
+        }
+        cell (MACRO2) {
+            bundle (CLK_BUNDLE) {
+                direction : input;
+                clock : true;
+                pin (CB[0]) { direction : input; clock : true; }
+            }
+        }
+        "#,
+    );
+    let roles = cell_clock_roles_for_cells(&[path], &wanted(&["SRAM", "MACRO2"])).unwrap();
+
+    let sram = &roles["SRAM"];
+    // ADDR[0] inherits the bus direction and keeps its own clock flag. The
+    // bundle-level clock flag on CTRL does not count while CTRL has nested
+    // pins. CLK_BUS has no nested pins, so the bus itself is the clock
+    // input; BCLK likewise appears as an output under its bundle name.
+    assert_eq!(sram.inputs, ["ADDR[0]", "ADDR[1]", "CS", "CLK_BUS"]);
+    assert_eq!(sram.outputs, ["Q", "BCLK"]);
+    assert_eq!(sram.clock_pins, ["ADDR[0]", "CLK_BUS"]);
+    assert!(sram.endpoint && sram.memory && !sram.sequential && !sram.clock_gate);
+
+    let macro2 = &roles["MACRO2"];
+    assert_eq!(macro2.inputs, ["CB[0]"]);
+    assert_eq!(macro2.clock_pins, ["CB[0]"]);
+    assert!(macro2.endpoint);
 }
 
 #[test]
