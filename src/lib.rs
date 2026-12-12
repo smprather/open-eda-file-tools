@@ -109,8 +109,16 @@ struct Document {
     /// normalized voltage (0..1), values = time. `name` = driver_waveform_name.
     driver_waveforms: Vec<TimingTableData>,
     cells: Vec<Shared<CellData>>,
+    scaled_cells: Vec<(String, Shared<CellData>)>,
     first_cell: HashMap<String, usize>,
     bus_types: Vec<BusTypeData>,
+    voltage_maps: Vec<(String, f64)>,
+    wire_loads: Vec<WireLoadData>,
+    wire_load_selections: Vec<WireLoadSelectionData>,
+    wire_load_tables: Vec<WireLoadTableData>,
+    input_voltages: Vec<VoltageGroupData>,
+    output_voltages: Vec<VoltageGroupData>,
+    power_supply: Option<PowerSupplyData>,
     /// Path the document was parsed from (None for synthetic documents).
     source_path: Option<String>,
     /// Byte length of the source, used to detect a changed file before writing.
@@ -409,6 +417,500 @@ impl Latch {
         attribute_value(&self.attributes, key)
     }
 }
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct Memory {
+    data: MemoryData,
+}
+impl From<MemoryData> for Memory {
+    fn from(data: MemoryData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl Memory {
+    /// The `type` attribute (e.g. `ram`), if declared.
+    #[getter]
+    fn memory_type(&self) -> Option<String> {
+        self.data.memory_type().map(str::to_string)
+    }
+    /// The `address_width` attribute, if declared.
+    #[getter]
+    fn address_width(&self) -> Option<usize> {
+        self.data.address_width()
+    }
+    /// The `word_width` attribute, if declared.
+    #[getter]
+    fn word_width(&self) -> Option<usize> {
+        self.data.word_width()
+    }
+    /// Ordered `(name, value)` attributes of the memory group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    /// Value of a memory attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct MemoryPort {
+    data: MemoryPortData,
+}
+impl From<MemoryPortData> for MemoryPort {
+    fn from(data: MemoryPortData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl MemoryPort {
+    /// The `address` expression, if declared.
+    #[getter]
+    fn address(&self) -> Option<String> {
+        self.data.address().map(str::to_string)
+    }
+    /// The `clocked_on` expression, if declared.
+    #[getter]
+    fn clocked_on(&self) -> Option<String> {
+        self.data.clocked_on().map(str::to_string)
+    }
+    /// The `enable` expression, if declared.
+    #[getter]
+    fn enable(&self) -> Option<String> {
+        self.data.enable().map(str::to_string)
+    }
+    /// Ordered `(name, value)` attributes of the port group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    /// Value of a port attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct StateTable {
+    data: StateTableData,
+}
+impl From<StateTableData> for StateTable {
+    fn from(data: StateTableData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl StateTable {
+    #[getter]
+    fn input_nodes(&self) -> Vec<String> {
+        self.data.input_nodes.clone()
+    }
+    #[getter]
+    fn internal_nodes(&self) -> Vec<String> {
+        self.data.internal_nodes.clone()
+    }
+    #[getter]
+    fn table(&self) -> Option<String> {
+        self.data.table.clone()
+    }
+    /// Parsed rows: `(inputs, current_state, next_state)` token lists.
+    #[getter]
+    fn rows(&self) -> Vec<(Vec<String>, Vec<String>, Vec<String>)> {
+        self.data.rows.clone()
+    }
+    /// Ordered `(name, value)` attributes of the statetable group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    /// Value of a statetable attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct ModeValue {
+    data: ModeValueData,
+}
+impl From<ModeValueData> for ModeValue {
+    fn from(data: ModeValueData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl ModeValue {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+    #[getter]
+    fn when(&self) -> Option<String> {
+        self.data.when.clone()
+    }
+    #[getter]
+    fn sdf_cond(&self) -> Option<String> {
+        self.data.sdf_cond.clone()
+    }
+    /// The `when` condition as a parsed `BooleanExpression` (None if absent).
+    fn when_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.data.when)
+    }
+    /// Ordered `(name, value)` attributes of the mode value.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    /// Value of a mode-value attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct ModeDefinition {
+    data: ModeDefinitionData,
+}
+impl From<ModeDefinitionData> for ModeDefinition {
+    fn from(data: ModeDefinitionData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl ModeDefinition {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+    fn values(&self) -> Vec<ModeValue> {
+        self.data
+            .values
+            .iter()
+            .cloned()
+            .map(ModeValue::from)
+            .collect()
+    }
+    fn value(&self, name: &str) -> PyResult<ModeValue> {
+        self.data
+            .values
+            .iter()
+            .find(|value| value.name == name)
+            .cloned()
+            .map(ModeValue::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown mode value {name:?}")))
+    }
+    /// Ordered `(name, value)` attributes of the mode definition.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    /// Value of a mode-definition attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct TestCell {
+    data: Shared<TestCellData>,
+}
+impl From<Shared<TestCellData>> for TestCell {
+    fn from(data: Shared<TestCellData>) -> Self {
+        Self { data }
+    }
+}
+impl Deref for TestCell {
+    type Target = TestCellData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+#[pymethods]
+impl TestCell {
+    fn pins(&self) -> Vec<String> {
+        self.pins.iter().map(|pin| pin.name.clone()).collect()
+    }
+    fn pin(&self, name: &str) -> PyResult<Pin> {
+        pin_index_for_name(&self.data.pins, name)
+            .map(|index| self.data.child(|data| &data.pins, index))
+            .map(Pin::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown test-cell pin {name:?}")))
+    }
+    fn buses(&self) -> Vec<String> {
+        self.buses.iter().map(|bus| bus.name.clone()).collect()
+    }
+    fn bus(&self, name: &str) -> PyResult<Bus> {
+        self.buses
+            .iter()
+            .position(|bus| bus.name == name)
+            .map(|index| self.data.child(|data| &data.buses, index))
+            .map(Bus::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown test-cell bus {name:?}")))
+    }
+    fn bundles(&self) -> Vec<String> {
+        self.bundles
+            .iter()
+            .map(|bundle| bundle.name.clone())
+            .collect()
+    }
+    fn bundle(&self, name: &str) -> PyResult<Bundle> {
+        self.bundles
+            .iter()
+            .position(|bundle| bundle.name == name)
+            .map(|index| self.data.child(|data| &data.bundles, index))
+            .map(Bundle::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown test-cell bundle {name:?}")))
+    }
+    fn ffs(&self) -> Vec<Ff> {
+        self.ffs.iter().cloned().map(Ff::from).collect()
+    }
+    fn ff(&self) -> Option<Ff> {
+        self.ffs.first().cloned().map(Ff::from)
+    }
+    fn latches(&self) -> Vec<Latch> {
+        self.latches.iter().cloned().map(Latch::from).collect()
+    }
+    fn latch(&self) -> Option<Latch> {
+        self.latches.first().cloned().map(Latch::from)
+    }
+    fn statetable(&self) -> Option<StateTable> {
+        self.statetable.clone().map(StateTable::from)
+    }
+    /// Ordered `(name, value)` attributes of the test_cell group.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+    /// Value of a test_cell attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct WireLoad {
+    data: WireLoadData,
+}
+impl From<WireLoadData> for WireLoad {
+    fn from(data: WireLoadData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl WireLoad {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+    #[getter]
+    fn resistance(&self) -> Option<f64> {
+        self.data.resistance
+    }
+    #[getter]
+    fn capacitance(&self) -> Option<f64> {
+        self.data.capacitance
+    }
+    #[getter]
+    fn area(&self) -> Option<f64> {
+        self.data.area
+    }
+    #[getter]
+    fn slope(&self) -> Option<f64> {
+        self.data.slope
+    }
+    #[getter]
+    fn fanout_lengths(&self) -> Vec<(f64, f64)> {
+        self.data.fanout_lengths.clone()
+    }
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct WireLoadSelection {
+    data: WireLoadSelectionData,
+}
+impl From<WireLoadSelectionData> for WireLoadSelection {
+    fn from(data: WireLoadSelectionData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl WireLoadSelection {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+    #[getter]
+    fn areas(&self) -> Vec<(f64, f64, String)> {
+        self.data.areas.clone()
+    }
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct WireLoadTable {
+    data: WireLoadTableData,
+}
+impl From<WireLoadTableData> for WireLoadTable {
+    fn from(data: WireLoadTableData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl WireLoadTable {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct VoltageGroup {
+    data: VoltageGroupData,
+}
+impl From<VoltageGroupData> for VoltageGroup {
+    fn from(data: VoltageGroupData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl VoltageGroup {
+    #[getter]
+    fn name(&self) -> String {
+        self.data.name.clone()
+    }
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+    #[getter]
+    fn vil(&self) -> Option<f64> {
+        self.get("vil").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn vih(&self) -> Option<f64> {
+        self.get("vih").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn vimin(&self) -> Option<f64> {
+        self.get("vimin").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn vimax(&self) -> Option<f64> {
+        self.get("vimax").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn vol(&self) -> Option<f64> {
+        self.get("vol").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn voh(&self) -> Option<f64> {
+        self.get("voh").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn vomin(&self) -> Option<f64> {
+        self.get("vomin").as_deref().and_then(parse_first_number)
+    }
+    #[getter]
+    fn vomax(&self) -> Option<f64> {
+        self.get("vomax").as_deref().and_then(parse_first_number)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct PowerSupply {
+    data: PowerSupplyData,
+}
+impl From<PowerSupplyData> for PowerSupply {
+    fn from(data: PowerSupplyData) -> Self {
+        Self { data }
+    }
+}
+#[pymethods]
+impl PowerSupply {
+    #[getter]
+    fn default_power_rail(&self) -> Option<String> {
+        self.data.default_power_rail.clone()
+    }
+    #[getter]
+    fn power_rails(&self) -> Vec<(String, f64)> {
+        self.data.power_rails.clone()
+    }
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.data.attributes.clone()
+    }
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.data.attributes, key)
+    }
+}
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct Electromigration {
+    data: Shared<ElectromigrationData>,
+}
+impl From<Shared<ElectromigrationData>> for Electromigration {
+    fn from(data: Shared<ElectromigrationData>) -> Self {
+        Self { data }
+    }
+}
+impl Deref for Electromigration {
+    type Target = ElectromigrationData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+#[pymethods]
+impl Electromigration {
+    #[getter]
+    fn related_pin(&self) -> Option<String> {
+        self.data.related_pin.clone()
+    }
+    #[getter]
+    fn related_bus_pins(&self) -> Option<String> {
+        self.data.related_bus_pins.clone()
+    }
+    #[getter]
+    fn when(&self) -> Option<String> {
+        self.data.when.clone()
+    }
+    /// The `when` condition as a parsed `BooleanExpression` (None if absent).
+    fn when_expr(&self) -> PyResult<Option<BooleanExpression>> {
+        expr_of(&self.data.when)
+    }
+    /// Ordered `(name, value)` electromigration attributes.
+    fn attributes(&self) -> Vec<(String, String)> {
+        self.attributes.clone()
+    }
+    /// Value of an electromigration attribute, or None if absent.
+    fn get(&self, key: &str) -> Option<String> {
+        attribute_value(&self.attributes, key)
+    }
+    fn tables(&self) -> Vec<String> {
+        self.tables.iter().map(|table| table.name.clone()).collect()
+    }
+    fn table(&self, name: &str) -> PyResult<TimingTable> {
+        self.tables
+            .iter()
+            .position(|table| table.name == name)
+            .map(|index| self.data.child(|data| &data.tables, index))
+            .map(TimingTable::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown electromigration table {name:?}")))
+    }
+}
 impl From<Shared<CellData>> for Cell {
     fn from(data: Shared<CellData>) -> Self {
         Self {
@@ -573,6 +1075,102 @@ impl Document {
             .cloned()
             .map(BusType::from)
             .ok_or_else(|| PyKeyError::new_err(format!("unknown bus type {name:?}")))
+    }
+
+    fn voltage_maps(&self) -> Vec<(String, f64)> {
+        self.voltage_maps.clone()
+    }
+    fn voltage_map(&self, name: &str) -> Option<f64> {
+        self.voltage_maps
+            .iter()
+            .find(|(rail, _)| rail == name)
+            .map(|(_, voltage)| *voltage)
+    }
+    fn wire_loads(&self) -> Vec<String> {
+        self.wire_loads.iter().map(|g| g.name.clone()).collect()
+    }
+    fn wire_load(&self, name: &str) -> PyResult<WireLoad> {
+        self.wire_loads
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+            .map(WireLoad::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown wire load {name:?}")))
+    }
+    fn wire_load_selections(&self) -> Vec<String> {
+        self.wire_load_selections
+            .iter()
+            .map(|g| g.name.clone())
+            .collect()
+    }
+    fn wire_load_selection(&self, name: &str) -> PyResult<WireLoadSelection> {
+        self.wire_load_selections
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+            .map(WireLoadSelection::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown wire load selection {name:?}")))
+    }
+    fn wire_load_tables(&self) -> Vec<String> {
+        self.wire_load_tables
+            .iter()
+            .map(|g| g.name.clone())
+            .collect()
+    }
+    fn wire_load_table(&self, name: &str) -> PyResult<WireLoadTable> {
+        self.wire_load_tables
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+            .map(WireLoadTable::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown wire load table {name:?}")))
+    }
+    fn input_voltages(&self) -> Vec<String> {
+        self.input_voltages.iter().map(|g| g.name.clone()).collect()
+    }
+    fn input_voltage(&self, name: &str) -> PyResult<VoltageGroup> {
+        self.input_voltages
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+            .map(VoltageGroup::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown input voltage {name:?}")))
+    }
+    fn output_voltages(&self) -> Vec<String> {
+        self.output_voltages
+            .iter()
+            .map(|g| g.name.clone())
+            .collect()
+    }
+    fn output_voltage(&self, name: &str) -> PyResult<VoltageGroup> {
+        self.output_voltages
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+            .map(VoltageGroup::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown output voltage {name:?}")))
+    }
+    fn power_supply(&self) -> Option<PowerSupply> {
+        self.power_supply.clone().map(PowerSupply::from)
+    }
+    /// `(operating_condition, cell name)` for every scaled cell.
+    fn scaled_cells(&self) -> Vec<(String, String)> {
+        self.scaled_cells
+            .iter()
+            .map(|(condition, cell)| (condition.clone(), cell.name.clone()))
+            .collect()
+    }
+    /// The scaled cell `name` under operating condition `operating_condition`.
+    fn scaled_cell(&self, name: &str, operating_condition: &str) -> PyResult<Cell> {
+        self.scaled_cells
+            .iter()
+            .find(|(condition, cell)| condition == operating_condition && cell.name == name)
+            .map(|(_, cell)| Cell::from(cell.clone()))
+            .ok_or_else(|| {
+                PyKeyError::new_err(format!(
+                    "unknown scaled cell {name:?} under {operating_condition:?}"
+                ))
+            })
     }
 
     /// The `bus_naming_style` format string (e.g. `"%s[%d]"`), defaulting to
@@ -1014,6 +1612,44 @@ impl Cell {
         self.data.latches.iter().cloned().map(Latch::from).collect()
     }
 
+    /// The cell's SRAM/register-file `memory` group, if any.
+    fn memory(&self) -> Option<Memory> {
+        self.memory.clone().map(Memory::from)
+    }
+
+    /// The cell's `statetable` group, if any.
+    fn statetable(&self) -> Option<StateTable> {
+        self.statetable.clone().map(StateTable::from)
+    }
+
+    /// The cell's `test_cell` group, if any.
+    fn test_cell(&self) -> Option<TestCell> {
+        self.test_cell
+            .clone()
+            .map(|data| TestCell::from(Shared::new(data)))
+    }
+
+    /// The cell's `mode_definition` groups, in file order.
+    fn mode_definitions(&self) -> Vec<ModeDefinition> {
+        self.data
+            .mode_definitions
+            .iter()
+            .cloned()
+            .map(ModeDefinition::from)
+            .collect()
+    }
+
+    /// The cell's `mode_definition` named `name`.
+    fn mode_definition(&self, name: &str) -> PyResult<ModeDefinition> {
+        self.data
+            .mode_definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .cloned()
+            .map(ModeDefinition::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown mode definition {name:?}")))
+    }
+
     /// `leakage_power` groups (state-dependent / default static leakage).
     fn leakage_powers(&self) -> Vec<LeakagePower> {
         self.leakage_powers
@@ -1213,6 +1849,24 @@ impl Pin {
         self.data
             .children(|data| &data.receiver_capacitances)
             .map(TimingTable::from)
+            .collect()
+    }
+
+    /// The pin's `memory_read` port group, if any.
+    fn memory_read(&self) -> Option<MemoryPort> {
+        self.memory_read.clone().map(MemoryPort::from)
+    }
+
+    /// The pin's `memory_write` port group, if any.
+    fn memory_write(&self) -> Option<MemoryPort> {
+        self.memory_write.clone().map(MemoryPort::from)
+    }
+
+    /// `electromigration` groups declared on this pin.
+    fn electromigrations(&self) -> Vec<Electromigration> {
+        self.data
+            .children(|data| &data.electromigrations)
+            .map(Electromigration::from)
             .collect()
     }
 
@@ -1533,6 +2187,24 @@ impl Bus {
         self.data.resolved_bit_names.clone()
     }
 
+    /// The bus's own `memory_read` port group, if any.
+    fn memory_read(&self) -> Option<MemoryPort> {
+        self.data.memory_read.clone().map(MemoryPort::from)
+    }
+
+    /// The bus's own `memory_write` port group, if any.
+    fn memory_write(&self) -> Option<MemoryPort> {
+        self.data.memory_write.clone().map(MemoryPort::from)
+    }
+
+    /// `electromigration` groups declared on this bus itself.
+    fn electromigrations(&self) -> Vec<Electromigration> {
+        self.data
+            .children(|data| &data.electromigrations)
+            .map(Electromigration::from)
+            .collect()
+    }
+
     fn pin(&self, name: &str) -> PyResult<Pin> {
         pin_index_for_name(&self.data.pins, name)
             .map(|index| self.data.child(|data| &data.pins, index))
@@ -1752,6 +2424,24 @@ impl Bundle {
     /// The bundle `three_state` condition as a parsed `BooleanExpression`.
     fn three_state_expr(&self) -> PyResult<Option<BooleanExpression>> {
         expr_of(&self.three_state)
+    }
+
+    /// The bundle's own `memory_read` port group, if any.
+    fn memory_read(&self) -> Option<MemoryPort> {
+        self.data.memory_read.clone().map(MemoryPort::from)
+    }
+
+    /// The bundle's own `memory_write` port group, if any.
+    fn memory_write(&self) -> Option<MemoryPort> {
+        self.data.memory_write.clone().map(MemoryPort::from)
+    }
+
+    /// `electromigration` groups declared on this bundle itself.
+    fn electromigrations(&self) -> Vec<Electromigration> {
+        self.data
+            .children(|data| &data.electromigrations)
+            .map(Electromigration::from)
+            .collect()
     }
 
     /// The bundle `power_down_function` as a parsed `BooleanExpression`.
@@ -2586,6 +3276,18 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BooleanExpression>()?;
     m.add_class::<Ff>()?;
     m.add_class::<Latch>()?;
+    m.add_class::<Memory>()?;
+    m.add_class::<MemoryPort>()?;
+    m.add_class::<StateTable>()?;
+    m.add_class::<ModeValue>()?;
+    m.add_class::<ModeDefinition>()?;
+    m.add_class::<TestCell>()?;
+    m.add_class::<WireLoad>()?;
+    m.add_class::<WireLoadSelection>()?;
+    m.add_class::<WireLoadTable>()?;
+    m.add_class::<VoltageGroup>()?;
+    m.add_class::<PowerSupply>()?;
+    m.add_class::<Electromigration>()?;
     m.add_class::<LeakagePower>()?;
     m.add_class::<PgPin>()?;
     m.add_function(wrap_pyfunction!(parse_file, m)?)?;
@@ -2949,6 +3651,60 @@ impl LibraryIndex {
     fn bus_naming_style(&self) -> String {
         self.inner.bus_naming_style()
     }
+    fn voltage_maps(&self) -> Vec<(String, f64)> {
+        self.inner.voltage_maps()
+    }
+    fn voltage_map(&self, name: &str) -> Option<f64> {
+        self.inner.voltage_map(name)
+    }
+    fn wire_loads(&self) -> Vec<String> {
+        self.inner.wire_loads()
+    }
+    fn wire_load(&self, name: &str) -> PyResult<WireLoad> {
+        self.inner
+            .wire_load(name)
+            .map(WireLoad::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown wire load {name:?}")))
+    }
+    fn wire_load_selections(&self) -> Vec<String> {
+        self.inner.wire_load_selections()
+    }
+    fn wire_load_selection(&self, name: &str) -> PyResult<WireLoadSelection> {
+        self.inner
+            .wire_load_selection(name)
+            .map(WireLoadSelection::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown wire load selection {name:?}")))
+    }
+    fn wire_load_tables(&self) -> Vec<String> {
+        self.inner.wire_load_tables()
+    }
+    fn wire_load_table(&self, name: &str) -> PyResult<WireLoadTable> {
+        self.inner
+            .wire_load_table(name)
+            .map(WireLoadTable::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown wire load table {name:?}")))
+    }
+    fn input_voltages(&self) -> Vec<String> {
+        self.inner.input_voltages()
+    }
+    fn input_voltage(&self, name: &str) -> PyResult<VoltageGroup> {
+        self.inner
+            .input_voltage(name)
+            .map(VoltageGroup::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown input voltage {name:?}")))
+    }
+    fn output_voltages(&self) -> Vec<String> {
+        self.inner.output_voltages()
+    }
+    fn output_voltage(&self, name: &str) -> PyResult<VoltageGroup> {
+        self.inner
+            .output_voltage(name)
+            .map(VoltageGroup::from)
+            .ok_or_else(|| PyKeyError::new_err(format!("unknown output voltage {name:?}")))
+    }
+    fn power_supply(&self) -> Option<PowerSupply> {
+        self.inner.power_supply().map(PowerSupply::from)
+    }
 }
 
 impl From<liberty::Document> for Document {
@@ -2970,8 +3726,20 @@ impl From<liberty::Document> for Document {
             leakage_power_unit: value.leakage_power_unit,
             driver_waveforms: value.driver_waveforms,
             cells: value.cells.into_iter().map(Shared::new).collect(),
+            scaled_cells: value
+                .scaled_cells
+                .into_iter()
+                .map(|(condition, cell)| (condition, Shared::new(cell)))
+                .collect(),
             first_cell,
             bus_types: value.bus_types,
+            voltage_maps: value.voltage_maps,
+            wire_loads: value.wire_loads,
+            wire_load_selections: value.wire_load_selections,
+            wire_load_tables: value.wire_load_tables,
+            input_voltages: value.input_voltages,
+            output_voltages: value.output_voltages,
+            power_supply: value.power_supply,
             source_path: value.source_path,
             source_len: value.source_len,
             source_hash: value.source_hash,

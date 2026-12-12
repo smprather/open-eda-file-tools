@@ -121,6 +121,9 @@ fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
                 internal_powers: Vec::new(),
                 ccsn_stages: Vec::new(),
                 receiver_capacitances: Vec::new(),
+                memory_read: None,
+                memory_write: None,
+                electromigrations: Vec::new(),
                 attributes: bus.attributes.clone(),
                 units: bus.units,
             });
@@ -138,6 +141,9 @@ fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
                 internal_powers: Vec::new(),
                 ccsn_stages: Vec::new(),
                 receiver_capacitances: Vec::new(),
+                memory_read: None,
+                memory_write: None,
+                electromigrations: Vec::new(),
                 attributes: bundle.attributes.clone(),
                 units: bundle.units,
             });
@@ -212,6 +218,7 @@ fn cell_clock_role(cell: &CellData, memory: bool) -> CellClockRole {
     }
 
     let clock_pins = unique_names(clock_inputs.into_iter().chain(state_clocks));
+    let memory = memory || cell.memory.is_some();
     CellClockRole {
         inputs: pin_names(inputs),
         outputs: pin_names(outputs),

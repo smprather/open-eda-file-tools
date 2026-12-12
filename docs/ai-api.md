@@ -21,6 +21,8 @@ the input format or backend still use the filename to select the parser.
 | Extract timing or switching-energy tables to Polars | `doc.to_polars(kind="timing" \| "power", **filters)` | `when="..."` uses Boolean implication | `polars.DataFrame` |
 | Read LVF per-arc sigma tables | `arc.sigma_tables()` / `arc.sigma_table(name, sigma_type=...)` | Separate from nominal tables; defaults to `early_and_late` | `list[lt.TimingTable]` / `lt.TimingTable` |
 | Read LVF power sigma/moment tables | `power.sigma_tables()` / `power.sigma_table(name, sigma_type=...)` | Same separation and early/late disambiguation as timing | `list[lt.TimingTable]` / `lt.TimingTable` |
+| Read memory, state table, modes, test cell, electromigration | `cell.memory()`, `cell.statetable()`, `cell.test_cell()`, `pin.electromigrations()` | `memory_read` / `memory_write` sit on pins, buses and bundles | `lt.Memory` / `lt.StateTable` / `lt.TestCell` / `list[lt.Electromigration]` |
+| Read library wire/voltage groups and scaled cells | `doc.voltage_map(name)`, `doc.wire_load(name)`, `doc.scaled_cell(name, condition)` | Scaled cells stay out of `doc.cells()` and the table exports; filter by base name | `lt.WireLoad` / `lt.Cell` |
 | Compare two Liberty libraries | `liberty_tools.compare(a, b, ...)` | Aligns grids by axis role, never guesses | `Comparison` |
 | Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
@@ -144,6 +146,19 @@ index.bus_naming_style -> str
 index.bus_types() -> list[str]
 index.bus_type(name: str) -> lt.BusType
 index.energy_unit_joules() -> float | None
+index.voltage_maps() -> list[tuple[str, float]]
+index.voltage_map(name: str) -> float | None
+index.wire_loads() -> list[str]
+index.wire_load(name: str) -> lt.WireLoad
+index.wire_load_selections() -> list[str]
+index.wire_load_selection(name: str) -> lt.WireLoadSelection
+index.wire_load_tables() -> list[str]
+index.wire_load_table(name: str) -> lt.WireLoadTable
+index.input_voltages() -> list[str]
+index.input_voltage(name: str) -> lt.VoltageGroup
+index.output_voltages() -> list[str]
+index.output_voltage(name: str) -> lt.VoltageGroup
+index.power_supply() -> lt.PowerSupply | None
 
 # Document properties & methods:
 doc.library_name -> str
@@ -162,6 +177,21 @@ doc.cells() -> list[str]
 doc.cell(name: str) -> lt.Cell
 doc.bus_types() -> list[str]
 doc.bus_type(name: str) -> lt.BusType
+doc.voltage_maps() -> list[tuple[str, float]]
+doc.voltage_map(name: str) -> float | None
+doc.wire_loads() -> list[str]
+doc.wire_load(name: str) -> lt.WireLoad
+doc.wire_load_selections() -> list[str]
+doc.wire_load_selection(name: str) -> lt.WireLoadSelection
+doc.wire_load_tables() -> list[str]
+doc.wire_load_table(name: str) -> lt.WireLoadTable
+doc.input_voltages() -> list[str]
+doc.input_voltage(name: str) -> lt.VoltageGroup
+doc.output_voltages() -> list[str]
+doc.output_voltage(name: str) -> lt.VoltageGroup
+doc.power_supply() -> lt.PowerSupply | None
+doc.scaled_cells() -> list[tuple[str, str]]   # (operating_condition, cell_name)
+doc.scaled_cell(name: str, operating_condition: str) -> lt.Cell
 doc.templates() -> dict[str, list[str | None]]
 doc.attributes() -> list[tuple[str, str]]
 doc.get(key: str) -> str | None
@@ -201,6 +231,11 @@ cell.ff() -> lt.Ff | None
 cell.latch() -> lt.Latch | None
 cell.ffs() -> list[lt.Ff]
 cell.latches() -> list[lt.Latch]
+cell.memory() -> lt.Memory | None
+cell.statetable() -> lt.StateTable | None
+cell.test_cell() -> lt.TestCell | None
+cell.mode_definitions() -> list[lt.ModeDefinition]
+cell.mode_definition(name: str) -> lt.ModeDefinition
 cell.leakage_powers() -> list[lt.LeakagePower]
 cell.pg_pins() -> list[lt.PgPin]
 
@@ -234,6 +269,9 @@ pin.timing_arcs(related_pin=None, timing_type=None, when=None) -> list[lt.Timing
 pin.internal_power(related_pin=None, related_pg_pin=None, when=None) -> list[lt.InternalPower]
 pin.ccsn_stages() -> list[lt.CcsnStage]
 pin.receiver_capacitances() -> list[lt.TimingTable]
+pin.memory_read() -> lt.MemoryPort | None
+pin.memory_write() -> lt.MemoryPort | None
+pin.electromigrations() -> list[lt.Electromigration]
 pin.function_expr() -> lt.BooleanExpression | None
 pin.three_state_expr() -> lt.BooleanExpression | None
 pin.power_down_function_expr() -> lt.BooleanExpression | None
@@ -268,6 +306,9 @@ bus.min_capacitance_farads -> float | None
 bus.function_expr() -> lt.BooleanExpression | None
 bus.three_state_expr() -> lt.BooleanExpression | None
 bus.power_down_function_expr() -> lt.BooleanExpression | None
+bus.memory_read() -> lt.MemoryPort | None
+bus.memory_write() -> lt.MemoryPort | None
+bus.electromigrations() -> list[lt.Electromigration]
 
 bundle.name -> str
 bundle.direction -> str | None
@@ -297,6 +338,9 @@ bundle.min_capacitance_farads -> float | None
 bundle.function_expr() -> lt.BooleanExpression | None
 bundle.three_state_expr() -> lt.BooleanExpression | None
 bundle.power_down_function_expr() -> lt.BooleanExpression | None
+bundle.memory_read() -> lt.MemoryPort | None
+bundle.memory_write() -> lt.MemoryPort | None
+bundle.electromigrations() -> list[lt.Electromigration]
 
 # BusType properties & methods:
 bus_type.name -> str
@@ -343,6 +387,94 @@ power.table(name: str) -> lt.TimingTable
 power.sigma_tables() -> list[lt.TimingTable]
 power.sigma_table(name: str, sigma_type: str | None = None) -> lt.TimingTable
 power.when_expr() -> lt.BooleanExpression | None
+
+# Memory, StateTable, Mode, TestCell & Electromigration:
+memory.memory_type -> str | None
+memory.address_width -> int | None
+memory.word_width -> int | None
+memory.attributes() -> list[tuple[str, str]]
+memory.get(key: str) -> str | None
+
+memory_port.address -> str | None
+memory_port.clocked_on -> str | None
+memory_port.enable -> str | None
+memory_port.attributes() -> list[tuple[str, str]]
+memory_port.get(key: str) -> str | None
+
+statetable.input_nodes -> list[str]
+statetable.internal_nodes -> list[str]
+statetable.table -> str | None
+statetable.rows -> list[tuple[list[str], list[str], list[str]]]
+statetable.attributes() -> list[tuple[str, str]]
+statetable.get(key: str) -> str | None
+
+mode_definition.name -> str
+mode_definition.values() -> list[lt.ModeValue]
+mode_definition.value(name: str) -> lt.ModeValue
+
+mode_value.name -> str
+mode_value.when -> str | None
+mode_value.when_expr() -> lt.BooleanExpression | None
+mode_value.sdf_cond -> str | None
+mode_value.attributes() -> list[tuple[str, str]]
+mode_value.get(key: str) -> str | None
+
+test_cell.pins() -> list[str]
+test_cell.pin(name: str) -> lt.Pin
+test_cell.buses() -> list[str]
+test_cell.bus(name: str) -> lt.Bus
+test_cell.bundles() -> list[str]
+test_cell.bundle(name: str) -> lt.Bundle
+test_cell.ffs() -> list[lt.Ff]
+test_cell.ff() -> lt.Ff | None
+test_cell.latches() -> list[lt.Latch]
+test_cell.latch() -> lt.Latch | None
+test_cell.statetable() -> lt.StateTable | None
+
+electromigration.related_pin -> str | None
+electromigration.related_bus_pins -> str | None
+electromigration.when -> str | None
+electromigration.when_expr() -> lt.BooleanExpression | None
+electromigration.tables() -> list[str]
+electromigration.table(name: str) -> lt.TimingTable
+electromigration.attributes() -> list[tuple[str, str]]
+electromigration.get(key: str) -> str | None
+
+# Library wire-load, voltage & power-supply groups:
+wire_load.name -> str
+wire_load.resistance -> float | None
+wire_load.capacitance -> float | None
+wire_load.area -> float | None
+wire_load.slope -> float | None
+wire_load.fanout_lengths -> list[tuple[float, float]]
+wire_load.attributes() -> list[tuple[str, str]]
+wire_load.get(key: str) -> str | None
+
+wire_load_selection.name -> str
+wire_load_selection.areas -> list[tuple[float, float, str]]
+wire_load_selection.attributes() -> list[tuple[str, str]]
+wire_load_selection.get(key: str) -> str | None
+
+wire_load_table.name -> str
+wire_load_table.attributes() -> list[tuple[str, str]]
+wire_load_table.get(key: str) -> str | None
+
+voltage_group.name -> str            # input_voltage / output_voltage groups
+voltage_group.vil -> float | None
+voltage_group.vih -> float | None
+voltage_group.vimin -> float | None
+voltage_group.vimax -> float | None
+voltage_group.vol -> float | None
+voltage_group.voh -> float | None
+voltage_group.vomin -> float | None
+voltage_group.vomax -> float | None
+voltage_group.attributes() -> list[tuple[str, str]]
+voltage_group.get(key: str) -> str | None
+
+power_supply.default_power_rail -> str | None
+power_supply.power_rails -> list[tuple[str, float]]
+power_supply.attributes() -> list[tuple[str, str]]
+power_supply.get(key: str) -> str | None
 
 # Ff & Latch properties & methods:
 ff.variable1 -> str | None

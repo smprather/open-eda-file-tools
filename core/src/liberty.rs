@@ -117,6 +117,24 @@ pub struct Document {
     /// normalized voltage (0..1), values = time. `name` = driver_waveform_name.
     pub driver_waveforms: Vec<TimingTableData>,
     pub cells: Vec<CellData>,
+    /// `scaled_cell (name, operating_condition)` groups as
+    /// `(operating_condition, cell)`, in file order. Kept out of `cells`
+    /// so cell counts, spans, and table exports only see normal cells.
+    pub scaled_cells: Vec<(String, CellData)>,
+    /// `voltage_map (RAIL, voltage)` entries, in file order.
+    pub voltage_maps: Vec<(String, f64)>,
+    /// Library-level `wire_load` groups.
+    pub wire_loads: Vec<WireLoadData>,
+    /// Library-level `wire_load_selection` groups.
+    pub wire_load_selections: Vec<WireLoadSelectionData>,
+    /// Library-level `wire_load_table` groups.
+    pub wire_load_tables: Vec<WireLoadTableData>,
+    /// Library-level `input_voltage` groups.
+    pub input_voltages: Vec<VoltageGroupData>,
+    /// Library-level `output_voltage` groups.
+    pub output_voltages: Vec<VoltageGroupData>,
+    /// The library-level `power_supply` group, if any.
+    pub power_supply: Option<PowerSupplyData>,
     pub bus_types: Vec<BusTypeData>,
     /// Path the document was parsed from (None for synthetic documents).
     pub source_path: Option<String>,
@@ -159,6 +177,14 @@ pub struct CellData {
     pub ff: Option<FfData>,
     /// The first `latch` group, kept for existing callers; see `latches`.
     pub latch: Option<LatchData>,
+    /// The cell's SRAM/register-file `memory` group, if any.
+    pub memory: Option<MemoryData>,
+    /// The cell's `statetable` group, if any.
+    pub statetable: Option<StateTableData>,
+    /// The cell's `test_cell` group, if any.
+    pub test_cell: Option<TestCellData>,
+    /// The cell's `mode_definition` groups, in file order.
+    pub mode_definitions: Vec<ModeDefinitionData>,
     pub leakage_powers: Vec<LeakagePowerData>,
     pub pg_pins: Vec<PgPinData>,
     pub units: UnitContext,
@@ -221,6 +247,169 @@ pub struct LatchData {
     pub attributes: Vec<(String, String)>,
 }
 
+/// An SRAM/register-file `memory` group on a cell.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryData {
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+impl MemoryData {
+    fn attribute(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The `type` attribute (e.g. `ram`, `rom`), if declared.
+    pub fn memory_type(&self) -> Option<&str> {
+        self.attribute("type")
+    }
+
+    /// The `address_width` attribute, if declared.
+    pub fn address_width(&self) -> Option<usize> {
+        self.attribute("address_width")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    }
+
+    /// The `word_width` attribute, if declared.
+    pub fn word_width(&self) -> Option<usize> {
+        self.attribute("word_width")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    }
+}
+
+/// A `memory_read` / `memory_write` port group on a pin, bus, or bundle.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryPortData {
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+impl MemoryPortData {
+    fn attribute(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The `address` expression, if declared.
+    pub fn address(&self) -> Option<&str> {
+        self.attribute("address")
+    }
+
+    /// The `clocked_on` expression, if declared.
+    pub fn clocked_on(&self) -> Option<&str> {
+        self.attribute("clocked_on")
+    }
+
+    /// The `enable` expression, if declared.
+    pub fn enable(&self) -> Option<&str> {
+        self.attribute("enable")
+    }
+}
+
+/// A `statetable` group: header node lists plus the raw transition table.
+#[derive(Debug, Clone, Default)]
+pub struct StateTableData {
+    /// First header argument split on whitespace/commas.
+    pub input_nodes: Vec<String>,
+    /// Second header argument split on whitespace/commas.
+    pub internal_nodes: Vec<String>,
+    /// The raw `table` attribute string, if declared.
+    pub table: Option<String>,
+    /// Parsed rows: `(inputs, current_state, next_state)` token lists.
+    pub rows: Vec<(Vec<String>, Vec<String>, Vec<String>)>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// One `mode_value` group inside a `mode_definition`.
+#[derive(Debug, Clone, Default)]
+pub struct ModeValueData {
+    pub name: String,
+    pub when: Option<String>,
+    pub sdf_cond: Option<String>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A cell-level `mode_definition` group with its `mode_value`s.
+#[derive(Debug, Clone, Default)]
+pub struct ModeDefinitionData {
+    pub name: String,
+    pub values: Vec<ModeValueData>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A cell-level `test_cell` group: a scan/test wrapper with its own
+/// pins, buses, bundles, state elements, and statetable.
+#[derive(Debug, Clone, Default)]
+pub struct TestCellData {
+    pub pins: Vec<PinData>,
+    pub buses: Vec<BusData>,
+    pub bundles: Vec<BundleData>,
+    pub ffs: Vec<FfData>,
+    pub latches: Vec<LatchData>,
+    pub statetable: Option<StateTableData>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A library-level `wire_load` group.
+#[derive(Debug, Clone, Default)]
+pub struct WireLoadData {
+    pub name: String,
+    pub resistance: Option<f64>,
+    pub capacitance: Option<f64>,
+    pub area: Option<f64>,
+    /// The `slope` attribute (fanout/length slope), if declared.
+    pub slope: Option<f64>,
+    /// `(fanout, length)` pairs from repeated `fanout_length` entries.
+    pub fanout_lengths: Vec<(f64, f64)>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A library-level `wire_load_selection` group.
+#[derive(Debug, Clone, Default)]
+pub struct WireLoadSelectionData {
+    pub name: String,
+    /// `(min_area, max_area, wire_load_name)` from `wire_load_from_area`.
+    pub areas: Vec<(f64, f64, String)>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A library-level `wire_load_table` group.
+#[derive(Debug, Clone, Default)]
+pub struct WireLoadTableData {
+    pub name: String,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A library-level `input_voltage` / `output_voltage` group.
+#[derive(Debug, Clone, Default)]
+pub struct VoltageGroupData {
+    pub name: String,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// The library-level `power_supply` group.
+#[derive(Debug, Clone, Default)]
+pub struct PowerSupplyData {
+    pub default_power_rail: Option<String>,
+    /// `(rail name, voltage)` from `power_rail (name, voltage)` entries.
+    pub power_rails: Vec<(String, f64)>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+}
+
 /// CCS power (`dynamic_current`): per-condition power/ground current waveforms.
 #[derive(Debug, Clone)]
 pub struct DynamicCurrentData {
@@ -258,6 +447,12 @@ pub struct PinData {
     pub ccsn_stages: Vec<CcsnStageData>,
     /// Tables nested in a pin-level `receiver_capacitance () { ... }` group.
     pub receiver_capacitances: Vec<TimingTableData>,
+    /// The pin's `memory_read` port group, if any.
+    pub memory_read: Option<MemoryPortData>,
+    /// The pin's `memory_write` port group, if any.
+    pub memory_write: Option<MemoryPortData>,
+    /// `electromigration` groups declared on the pin.
+    pub electromigrations: Vec<ElectromigrationData>,
     pub attributes: Vec<(String, String)>,
     pub units: UnitContext,
 }
@@ -287,6 +482,12 @@ pub struct BusData {
     pub pins: Vec<PinData>,
     pub timing_arcs: Vec<TimingArcData>,
     pub internal_powers: Vec<InternalPowerData>,
+    /// The bus's own `memory_read` port group, if any.
+    pub memory_read: Option<MemoryPortData>,
+    /// The bus's own `memory_write` port group, if any.
+    pub memory_write: Option<MemoryPortData>,
+    /// `electromigration` groups declared on the bus itself.
+    pub electromigrations: Vec<ElectromigrationData>,
     pub attributes: Vec<(String, String)>,
     pub units: UnitContext,
     /// Bit names resolved from `bus_type` at parse time (the cell-local
@@ -307,6 +508,12 @@ pub struct BundleData {
     pub pins: Vec<PinData>,
     pub timing_arcs: Vec<TimingArcData>,
     pub internal_powers: Vec<InternalPowerData>,
+    /// The bundle's own `memory_read` port group, if any.
+    pub memory_read: Option<MemoryPortData>,
+    /// The bundle's own `memory_write` port group, if any.
+    pub memory_write: Option<MemoryPortData>,
+    /// `electromigration` groups declared on the bundle itself.
+    pub electromigrations: Vec<ElectromigrationData>,
     pub attributes: Vec<(String, String)>,
     pub units: UnitContext,
 }
@@ -451,6 +658,18 @@ pub struct TimingArcData {
     pub ccsn_stages: Vec<CcsnStageData>,
 }
 
+/// An `electromigration` group on a pin, bus, or bundle.
+#[derive(Debug, Clone, Default)]
+pub struct ElectromigrationData {
+    pub related_pin: Option<String>,
+    pub related_bus_pins: Option<String>,
+    pub when: Option<String>,
+    /// Every simple/complex attribute of the group, in source order.
+    pub attributes: Vec<(String, String)>,
+    /// Nested limit tables (e.g. `em_max_toggle_rate`), template-resolved.
+    pub tables: Vec<TimingTableData>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CcsnStageData {
     pub name: String,
@@ -528,8 +747,10 @@ fn parse_slice_document(
 
     let mut parser = Parser::from_slice(data, filter, skip_tables)?;
     parser.deferred_cells = Some(Vec::new());
+    parser.deferred_scaled_cells = Some(Vec::new());
     let mut document = parser.parse_document()?;
     let deferred = parser.deferred_cells.take().unwrap_or_default();
+    let deferred_scaled = parser.deferred_scaled_cells.take().unwrap_or_default();
     document.cell_spans = deferred
         .iter()
         .map(|cell| (cell.name.clone(), cell.item_start, cell.body_end))
@@ -554,29 +775,65 @@ fn parse_slice_document(
             )?);
         }
         document.cells = cells;
+        let mut scaled_cells = Vec::with_capacity(deferred_scaled.len());
+        for cell in deferred_scaled {
+            scaled_cells.push(parse_deferred_scaled_cell(
+                data,
+                cell,
+                skip_tables,
+                units,
+                templates,
+                template_axes,
+            )?);
+        }
+        document.scaled_cells = scaled_cells;
         let style = document.bus_naming_style();
         let library_bus_types = document.bus_types.clone();
         resolve_bus_types(&mut document.cells, &library_bus_types, &style);
+        resolve_bus_types_in(
+            document.scaled_cells.iter_mut().map(|(_, cell)| cell),
+            &library_bus_types,
+            &style,
+        );
         return Ok(document);
     }
 
-    let (source_hash, cell_results) = crate::threads::install(|| {
+    let (source_hash, (cell_results, scaled_results)) = crate::threads::install(|| {
         rayon::join(
             || fnv1a(data),
             || {
-                deferred
-                    .into_par_iter()
-                    .map(|cell| {
-                        parse_deferred_cell(
-                            data,
-                            cell,
-                            skip_tables,
-                            units,
-                            templates,
-                            template_axes,
-                        )
-                    })
-                    .collect::<Vec<Result<CellData, ParseError>>>()
+                rayon::join(
+                    || {
+                        deferred
+                            .into_par_iter()
+                            .map(|cell| {
+                                parse_deferred_cell(
+                                    data,
+                                    cell,
+                                    skip_tables,
+                                    units,
+                                    templates,
+                                    template_axes,
+                                )
+                            })
+                            .collect::<Vec<Result<CellData, ParseError>>>()
+                    },
+                    || {
+                        deferred_scaled
+                            .into_par_iter()
+                            .map(|cell| {
+                                parse_deferred_scaled_cell(
+                                    data,
+                                    cell,
+                                    skip_tables,
+                                    units,
+                                    templates,
+                                    template_axes,
+                                )
+                            })
+                            .collect::<Vec<Result<(String, CellData), ParseError>>>()
+                    },
+                )
             },
         )
     });
@@ -586,10 +843,20 @@ fn parse_slice_document(
         cells.push(result?);
     }
     document.cells = cells;
+    let mut scaled_cells = Vec::with_capacity(scaled_results.len());
+    for result in scaled_results {
+        scaled_cells.push(result?);
+    }
+    document.scaled_cells = scaled_cells;
     document.source_hash = source_hash;
     let style = document.bus_naming_style();
     let library_bus_types = document.bus_types.clone();
     resolve_bus_types(&mut document.cells, &library_bus_types, &style);
+    resolve_bus_types_in(
+        document.scaled_cells.iter_mut().map(|(_, cell)| cell),
+        &library_bus_types,
+        &style,
+    );
     Ok(document)
 }
 
@@ -606,6 +873,31 @@ fn parse_deferred_cell(
     apply_units(std::slice::from_mut(&mut parsed), units);
     resolve_table_templates(std::slice::from_mut(&mut parsed), templates, template_axes);
     Ok(parsed)
+}
+
+fn parse_deferred_scaled_cell(
+    data: &[u8],
+    cell: DeferredScaledCell,
+    skip_tables: bool,
+    units: UnitContext,
+    templates: &[(String, [Option<String>; 3])],
+    template_axes: &[[Vec<f64>; 3]],
+) -> Result<(String, CellData), ParseError> {
+    let operating_condition = cell.operating_condition;
+    let parsed = parse_deferred_cell(
+        data,
+        DeferredCell {
+            name: cell.name,
+            item_start: 0,
+            body_start: cell.body_start,
+            body_end: cell.body_end,
+        },
+        skip_tables,
+        units,
+        templates,
+        template_axes,
+    )?;
+    Ok((operating_condition, parsed))
 }
 
 /// Return the sequential classification of the first group per name in file order.
@@ -2379,6 +2671,13 @@ struct DeferredCell {
     body_end: usize,
 }
 
+struct DeferredScaledCell {
+    name: String,
+    operating_condition: String,
+    body_start: usize,
+    body_end: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct LibraryUnits {
     voltage: Option<String>,
@@ -2392,6 +2691,15 @@ pub(crate) struct LibraryUnits {
     attributes: Vec<(String, String)>,
     operating_conditions: Vec<(String, Vec<(String, String)>)>,
     driver_waveforms: Vec<TimingTableData>,
+    voltage_maps: Vec<(String, f64)>,
+    wire_loads: Vec<WireLoadData>,
+    wire_load_selections: Vec<WireLoadSelectionData>,
+    wire_load_tables: Vec<WireLoadTableData>,
+    input_voltages: Vec<VoltageGroupData>,
+    output_voltages: Vec<VoltageGroupData>,
+    power_supply: Option<PowerSupplyData>,
+    scaled_cells: Vec<CellData>,
+    scaled_conditions: Vec<String>,
 }
 
 pub(crate) struct Parser<'a> {
@@ -2411,6 +2719,8 @@ pub(crate) struct Parser<'a> {
     /// When `Some`, top-level `cell` groups are recorded as byte spans and
     /// skipped during the header/structure pass so they can be parsed in parallel.
     deferred_cells: Option<Vec<DeferredCell>>,
+    /// Same deferred recording for top-level `scaled_cell` groups.
+    deferred_scaled_cells: Option<Vec<DeferredScaledCell>>,
 }
 
 fn keep_nested<T>(project_cells: bool, target: &mut Vec<T>, item: T) {
@@ -2477,6 +2787,7 @@ impl<'a> Parser<'a> {
             previous_end: 0,
             cell_spans: Vec::new(),
             deferred_cells: None,
+            deferred_scaled_cells: None,
         };
         parser.advance()?;
         Ok(parser)
@@ -2496,6 +2807,7 @@ impl<'a> Parser<'a> {
             previous_end: 0,
             cell_spans: Vec::new(),
             deferred_cells: None,
+            deferred_scaled_cells: None,
         };
         parser.advance()?;
         Ok(parser)
@@ -2516,6 +2828,7 @@ impl<'a> Parser<'a> {
             previous_end: start,
             cell_spans: Vec::new(),
             deferred_cells: None,
+            deferred_scaled_cells: None,
         };
         parser.advance()?;
         Ok(parser)
@@ -2597,6 +2910,22 @@ impl<'a> Parser<'a> {
             &bus_types,
             &bus_naming_style_of(&units.attributes),
         );
+        apply_units(&mut units.scaled_cells, unit_context);
+        resolve_table_templates(
+            &mut units.scaled_cells,
+            &units.templates,
+            &units.template_axes,
+        );
+        resolve_bus_types(
+            &mut units.scaled_cells,
+            &bus_types,
+            &bus_naming_style_of(&units.attributes),
+        );
+        let scaled_cells: Vec<(String, CellData)> = units
+            .scaled_conditions
+            .into_iter()
+            .zip(units.scaled_cells.into_iter())
+            .collect();
         resolve_table_templates_in(
             &mut units.driver_waveforms,
             &units.templates,
@@ -2617,6 +2946,14 @@ impl<'a> Parser<'a> {
             leakage_power_unit: units.leakage_power,
             driver_waveforms: units.driver_waveforms,
             cells,
+            scaled_cells,
+            voltage_maps: units.voltage_maps,
+            wire_loads: units.wire_loads,
+            wire_load_selections: units.wire_load_selections,
+            wire_load_tables: units.wire_load_tables,
+            input_voltages: units.input_voltages,
+            output_voltages: units.output_voltages,
+            power_supply: units.power_supply,
             bus_types,
             source_path: None,
             source_len: self.lexer.offset(),
@@ -2674,6 +3011,70 @@ impl<'a> Parser<'a> {
                                 self.skip_group_body_fast()?;
                             }
                         }
+                        "scaled_cell" => {
+                            let cell_name = args.first().cloned().unwrap_or_default();
+                            let operating_condition = args.get(1).cloned().unwrap_or_default();
+                            if self
+                                .cell_filter
+                                .as_ref()
+                                .map_or(true, |filter| filter.contains(&cell_name))
+                            {
+                                if self.deferred_scaled_cells.is_some() {
+                                    let body_start = self.previous_end;
+                                    self.skip_group_body_fast()?;
+                                    let body_end = self.previous_end;
+                                    if let Some(deferred) = self.deferred_scaled_cells.as_mut() {
+                                        deferred.push(DeferredScaledCell {
+                                            name: cell_name,
+                                            operating_condition,
+                                            body_start,
+                                            body_end,
+                                        });
+                                    }
+                                } else {
+                                    let (cell, _) = self.parse_cell_body(cell_name)?;
+                                    units.scaled_cells.push(cell);
+                                    units.scaled_conditions.push(operating_condition);
+                                }
+                            } else {
+                                self.skip_group_body_fast()?;
+                            }
+                        }
+                        "wire_load" => {
+                            units.wire_loads.push(
+                                self.parse_wire_load_body(
+                                    args.first().cloned().unwrap_or_default(),
+                                )?,
+                            );
+                        }
+                        "wire_load_selection" => {
+                            units
+                                .wire_load_selections
+                                .push(self.parse_wire_load_selection_body(
+                                    args.first().cloned().unwrap_or_default(),
+                                )?);
+                        }
+                        "wire_load_table" => {
+                            units.wire_load_tables.push(WireLoadTableData {
+                                name: args.first().cloned().unwrap_or_default(),
+                                attributes: self.parse_attribute_body()?,
+                            });
+                        }
+                        "input_voltage" => {
+                            units.input_voltages.push(VoltageGroupData {
+                                name: args.first().cloned().unwrap_or_default(),
+                                attributes: self.parse_attribute_body()?,
+                            });
+                        }
+                        "output_voltage" => {
+                            units.output_voltages.push(VoltageGroupData {
+                                name: args.first().cloned().unwrap_or_default(),
+                                attributes: self.parse_attribute_body()?,
+                            });
+                        }
+                        "power_supply" => {
+                            units.power_supply = Some(self.parse_power_supply_body()?);
+                        }
                         "type" => {
                             bus_types.push(
                                 self.parse_bus_type_body(
@@ -2721,6 +3122,12 @@ impl<'a> Parser<'a> {
                         units.capacitive_load_multiplier =
                             args.first().and_then(|value| parse_number(value));
                     }
+                    if name == "voltage_map"
+                        && args.len() >= 2
+                        && let Some(voltage) = parse_number(&args[1])
+                    {
+                        units.voltage_maps.push((args[0].clone(), voltage));
+                    }
                     units.attributes.push((name, args.join(", ")));
                     self.consume_symbol(b';')?;
                 }
@@ -2752,6 +3159,10 @@ impl<'a> Parser<'a> {
         let mut ffs = Vec::new();
         let mut latches = Vec::new();
         let mut memory = false;
+        let mut memory_data = None;
+        let mut statetable = None;
+        let mut test_cell = None;
+        let mut mode_definitions = Vec::new();
         let mut leakage_powers = Vec::new();
         let mut pg_pins = Vec::new();
         let mut bus_types = Vec::new();
@@ -2821,7 +3232,18 @@ impl<'a> Parser<'a> {
                         }
                         "memory" => {
                             memory = true;
-                            self.skip_group_body()?;
+                            memory_data = Some(self.parse_memory_body()?);
+                        }
+                        "statetable" => {
+                            statetable = Some(self.parse_statetable_body(&args)?);
+                        }
+                        "test_cell" => {
+                            test_cell = Some(self.parse_test_cell_body()?);
+                        }
+                        "mode_definition" => {
+                            mode_definitions.push(self.parse_mode_definition_body(
+                                args.first().cloned().unwrap_or_default(),
+                            )?);
                         }
                         "leakage_power" => {
                             keep_nested(
@@ -2875,6 +3297,10 @@ impl<'a> Parser<'a> {
             latch: latches.first().cloned(),
             ffs,
             latches,
+            memory: memory_data,
+            statetable,
+            test_cell,
+            mode_definitions,
             leakage_powers,
             pg_pins,
             units: UnitContext::default(),
@@ -2882,8 +3308,410 @@ impl<'a> Parser<'a> {
         Ok((cell, memory))
     }
 
-    /// Parse a `pg_pin` body: capture its simple `name : value` attributes;
-    /// nested groups are skipped.
+    /// Parse a body of only simple/complex attributes (unknown groups are
+    /// skipped whole), for `memory`, `memory_read`/`memory_write`,
+    /// `wire_load_table`, and voltage groups.
+    pub fn parse_attribute_body(&mut self) -> Result<Vec<(String, String)>, ParseError> {
+        let mut attributes = Vec::new();
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let value = self.read_simple_attribute_value()?;
+                if !self.project_cells {
+                    attributes.push((item_name, value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in attribute group"));
+            }
+        }
+        Ok(attributes)
+    }
+
+    /// Parse a `memory () { ... }` body.
+    pub fn parse_memory_body(&mut self) -> Result<MemoryData, ParseError> {
+        Ok(MemoryData {
+            attributes: self.parse_attribute_body()?,
+        })
+    }
+
+    /// Parse a `memory_read` / `memory_write` body.
+    pub fn parse_memory_port_body(&mut self) -> Result<MemoryPortData, ParseError> {
+        Ok(MemoryPortData {
+            attributes: self.parse_attribute_body()?,
+        })
+    }
+
+    /// Parse a `statetable (inputs, internal) { table : "..."; }` body.
+    /// `args` are the header arguments.
+    pub fn parse_statetable_body(&mut self, args: &[String]) -> Result<StateTableData, ParseError> {
+        let mut table_data = StateTableData {
+            input_nodes: args
+                .first()
+                .map(|arg| members_from_args(std::slice::from_ref(arg)))
+                .unwrap_or_default(),
+            internal_nodes: args
+                .get(1)
+                .map(|arg| members_from_args(std::slice::from_ref(arg)))
+                .unwrap_or_default(),
+            ..StateTableData::default()
+        };
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let inner = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        table_data.attributes.push((item_name, inner.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let value = self.read_simple_attribute_value()?;
+                if item_name == "table" {
+                    table_data.table = Some(value.clone());
+                }
+                if !self.project_cells {
+                    table_data.attributes.push((item_name, value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in statetable group"));
+            }
+        }
+        if let Some(table) = &table_data.table {
+            table_data.rows = parse_statetable_rows(table);
+        }
+        Ok(table_data)
+    }
+
+    /// Parse one `mode_value` body. `name` is the header argument.
+    pub fn parse_mode_value_body(&mut self, name: String) -> Result<ModeValueData, ParseError> {
+        let mut value = ModeValueData {
+            name,
+            ..ModeValueData::default()
+        };
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        value.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let attr_value = self.read_simple_attribute_value()?;
+                match item_name.as_str() {
+                    "when" => value.when = Some(attr_value.clone()),
+                    "sdf_cond" => value.sdf_cond = Some(attr_value.clone()),
+                    _ => {}
+                }
+                if !self.project_cells {
+                    value.attributes.push((item_name, attr_value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in mode_value group"));
+            }
+        }
+        Ok(value)
+    }
+
+    /// Parse a `mode_definition (name) { mode_value (...) {...} ... }` body.
+    pub fn parse_mode_definition_body(
+        &mut self,
+        name: String,
+    ) -> Result<ModeDefinitionData, ParseError> {
+        let mut definition = ModeDefinitionData {
+            name,
+            ..ModeDefinitionData::default()
+        };
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    if item_name == "mode_value" {
+                        definition.values.push(
+                            self.parse_mode_value_body(args.first().cloned().unwrap_or_default())?,
+                        );
+                    } else {
+                        self.skip_group_body()?;
+                    }
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        definition.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let attr_value = self.read_simple_attribute_value()?;
+                if !self.project_cells {
+                    definition.attributes.push((item_name, attr_value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in mode_definition group"));
+            }
+        }
+        Ok(definition)
+    }
+
+    /// Parse a cell-level `test_cell () { ... }` body, reusing the pin, bus,
+    /// bundle, ff/latch, and statetable parsers.
+    pub fn parse_test_cell_body(&mut self) -> Result<TestCellData, ParseError> {
+        let mut test_cell = TestCellData::default();
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    match item_name.as_str() {
+                        "pin" => {
+                            let first =
+                                self.parse_pin_body(args.first().cloned().unwrap_or_default())?;
+                            if !self.project_cells {
+                                let base = test_cell.pins.len();
+                                test_cell.pins.push(first);
+                                for extra in args.iter().skip(1) {
+                                    let mut clone = test_cell.pins[base].clone();
+                                    clone.name = extra.clone();
+                                    test_cell.pins.push(clone);
+                                }
+                            }
+                        }
+                        "bus" => {
+                            keep_nested(
+                                self.project_cells,
+                                &mut test_cell.buses,
+                                self.parse_bus_body(args.first().cloned().unwrap_or_default())?,
+                            );
+                        }
+                        "bundle" => {
+                            keep_nested(
+                                self.project_cells,
+                                &mut test_cell.bundles,
+                                self.parse_bundle_body(args.first().cloned().unwrap_or_default())?,
+                            );
+                        }
+                        "ff" | "ff_bank" => {
+                            test_cell.ffs.push(self.parse_ff_body(&args)?);
+                        }
+                        "latch" | "latch_bank" => {
+                            test_cell.latches.push(self.parse_latch_body(&args)?);
+                        }
+                        "statetable" => {
+                            test_cell.statetable = Some(self.parse_statetable_body(&args)?);
+                        }
+                        _ => {
+                            self.skip_group_body()?;
+                        }
+                    }
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        test_cell.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let attr_value = self.read_simple_attribute_value()?;
+                if !self.project_cells {
+                    test_cell.attributes.push((item_name, attr_value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in test_cell group"));
+            }
+        }
+        Ok(test_cell)
+    }
+
+    /// Parse a library-level `wire_load (name) { ... }` body.
+    pub fn parse_wire_load_body(&mut self, name: String) -> Result<WireLoadData, ParseError> {
+        let mut wire_load = WireLoadData {
+            name,
+            ..WireLoadData::default()
+        };
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if item_name == "fanout_length"
+                        && let (Some(fanout), Some(length)) = (
+                            args.first().and_then(|v| parse_number(v)),
+                            args.get(1).and_then(|v| parse_number(v)),
+                        )
+                    {
+                        wire_load.fanout_lengths.push((fanout, length));
+                    }
+                    if !self.project_cells {
+                        wire_load.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let value = self.read_simple_attribute_value()?;
+                match item_name.as_str() {
+                    "resistance" => wire_load.resistance = parse_number(&value),
+                    "capacitance" => wire_load.capacitance = parse_number(&value),
+                    "area" => wire_load.area = parse_number(&value),
+                    "slope" => wire_load.slope = parse_number(&value),
+                    _ => {}
+                }
+                if !self.project_cells {
+                    wire_load.attributes.push((item_name, value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in wire_load group"));
+            }
+        }
+        Ok(wire_load)
+    }
+
+    /// Parse a library-level `wire_load_selection (name) { ... }` body.
+    pub fn parse_wire_load_selection_body(
+        &mut self,
+        name: String,
+    ) -> Result<WireLoadSelectionData, ParseError> {
+        let mut selection = WireLoadSelectionData {
+            name,
+            ..WireLoadSelectionData::default()
+        };
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if item_name == "wire_load_from_area"
+                        && let (Some(min), Some(max)) = (
+                            args.first().and_then(|v| parse_number(v)),
+                            args.get(1).and_then(|v| parse_number(v)),
+                        )
+                    {
+                        selection
+                            .areas
+                            .push((min, max, args.get(2).cloned().unwrap_or_default()));
+                    }
+                    if !self.project_cells {
+                        selection.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let value = self.read_simple_attribute_value()?;
+                if !self.project_cells {
+                    selection.attributes.push((item_name, value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in wire_load_selection group"));
+            }
+        }
+        Ok(selection)
+    }
+
+    /// Parse the library-level `power_supply () { ... }` body.
+    pub fn parse_power_supply_body(&mut self) -> Result<PowerSupplyData, ParseError> {
+        let mut supply = PowerSupplyData::default();
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                    self.consume_symbol(b';')?;
+                } else {
+                    if item_name == "power_rail"
+                        && let (Some(rail), Some(voltage)) = (
+                            args.first().cloned(),
+                            args.get(1).and_then(|v| parse_number(v)),
+                        )
+                    {
+                        supply.power_rails.push((rail, voltage));
+                    }
+                    if !self.project_cells {
+                        supply.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let value = self.read_simple_attribute_value()?;
+                if item_name == "default_power_rail" {
+                    supply.default_power_rail = Some(value.clone());
+                }
+                if !self.project_cells {
+                    supply.attributes.push((item_name, value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in power_supply group"));
+            }
+        }
+        Ok(supply)
+    }
+
+    /// Parse an `electromigration () { ... }` body: typed simple attributes
+    /// plus any nested table groups.
+    pub fn parse_electromigration_body(&mut self) -> Result<ElectromigrationData, ParseError> {
+        let mut em = ElectromigrationData::default();
+        while !self.consume_symbol(b'}')? {
+            let item_name = self.take_word()?;
+            if self.consume_symbol(b'(')? {
+                let args = self.read_args(&item_name)?;
+                if self.consume_symbol(b'{')? {
+                    if self.skip_tables {
+                        self.skip_group_body_fast()?;
+                    } else {
+                        let template = args.first().cloned();
+                        em.tables
+                            .push(self.parse_timing_table_body(item_name, template)?);
+                    }
+                    self.consume_symbol(b';')?;
+                } else {
+                    if !self.project_cells {
+                        em.attributes.push((item_name, args.join(", ")));
+                    }
+                    self.consume_symbol(b';')?;
+                }
+            } else if self.consume_symbol(b':')? {
+                let value = self.read_simple_attribute_value()?;
+                match item_name.as_str() {
+                    "related_pin" => em.related_pin = Some(value.clone()),
+                    "related_bus_pins" => em.related_bus_pins = Some(value.clone()),
+                    "when" => em.when = Some(value.clone()),
+                    _ => {}
+                }
+                if !self.project_cells {
+                    em.attributes.push((item_name, value));
+                }
+            } else {
+                return Err(self.error_here("expected '(' or ':' in electromigration group"));
+            }
+        }
+        Ok(em)
+    }
+
     pub fn parse_pg_pin_body(&mut self, name: String) -> Result<PgPinData, ParseError> {
         let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
@@ -3158,6 +3986,9 @@ impl<'a> Parser<'a> {
         let mut internal_powers = Vec::new();
         let mut ccsn_stages = Vec::new();
         let mut receiver_capacitances = Vec::new();
+        let mut memory_read = None;
+        let mut memory_write = None;
+        let mut electromigrations = Vec::new();
         let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
@@ -3186,6 +4017,21 @@ impl<'a> Parser<'a> {
                         let mut nested = self.parse_receiver_capacitance_body()?;
                         if !self.project_cells {
                             receiver_capacitances.append(&mut nested);
+                        }
+                    } else if item_name == "memory_read" {
+                        let port = self.parse_memory_port_body()?;
+                        if !self.project_cells {
+                            memory_read = Some(port);
+                        }
+                    } else if item_name == "memory_write" {
+                        let port = self.parse_memory_port_body()?;
+                        if !self.project_cells {
+                            memory_write = Some(port);
+                        }
+                    } else if item_name == "electromigration" {
+                        let em = self.parse_electromigration_body()?;
+                        if !self.project_cells {
+                            electromigrations.push(em);
                         }
                     } else {
                         self.skip_group_body()?;
@@ -3222,6 +4068,9 @@ impl<'a> Parser<'a> {
             internal_powers,
             ccsn_stages,
             receiver_capacitances,
+            memory_read,
+            memory_write,
+            electromigrations,
             attributes,
             units: UnitContext::default(),
         })
@@ -3299,6 +4148,9 @@ impl<'a> Parser<'a> {
         let mut pins = Vec::new();
         let mut timing_arcs = Vec::new();
         let mut internal_powers = Vec::new();
+        let mut memory_read = None;
+        let mut memory_write = None;
+        let mut electromigrations = Vec::new();
         let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
@@ -3333,6 +4185,24 @@ impl<'a> Parser<'a> {
                                 self.parse_internal_power_body()?,
                             );
                         }
+                        "memory_read" => {
+                            let port = self.parse_memory_port_body()?;
+                            if !self.project_cells {
+                                memory_read = Some(port);
+                            }
+                        }
+                        "memory_write" => {
+                            let port = self.parse_memory_port_body()?;
+                            if !self.project_cells {
+                                memory_write = Some(port);
+                            }
+                        }
+                        "electromigration" => {
+                            let em = self.parse_electromigration_body()?;
+                            if !self.project_cells {
+                                electromigrations.push(em);
+                            }
+                        }
                         _ => {
                             self.skip_group_body()?;
                         }
@@ -3353,6 +4223,9 @@ impl<'a> Parser<'a> {
                             internal_powers: Vec::new(),
                             ccsn_stages: Vec::new(),
                             receiver_capacitances: Vec::new(),
+                            memory_read: None,
+                            memory_write: None,
+                            electromigrations: Vec::new(),
                             attributes: Vec::new(),
                             units: UnitContext::default(),
                         }));
@@ -3388,6 +4261,9 @@ impl<'a> Parser<'a> {
             pins,
             timing_arcs,
             internal_powers,
+            memory_read,
+            memory_write,
+            electromigrations,
             attributes,
             units: UnitContext::default(),
             resolved_bit_names: Vec::new(),
@@ -3403,6 +4279,9 @@ impl<'a> Parser<'a> {
         let mut pins = Vec::new();
         let mut timing_arcs = Vec::new();
         let mut internal_powers = Vec::new();
+        let mut memory_read = None;
+        let mut memory_write = None;
+        let mut electromigrations = Vec::new();
         let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word()?;
@@ -3436,6 +4315,24 @@ impl<'a> Parser<'a> {
                                 &mut internal_powers,
                                 self.parse_internal_power_body()?,
                             );
+                        }
+                        "memory_read" => {
+                            let port = self.parse_memory_port_body()?;
+                            if !self.project_cells {
+                                memory_read = Some(port);
+                            }
+                        }
+                        "memory_write" => {
+                            let port = self.parse_memory_port_body()?;
+                            if !self.project_cells {
+                                memory_write = Some(port);
+                            }
+                        }
+                        "electromigration" => {
+                            let em = self.parse_electromigration_body()?;
+                            if !self.project_cells {
+                                electromigrations.push(em);
+                            }
                         }
                         _ => {
                             self.skip_group_body()?;
@@ -3476,6 +4373,9 @@ impl<'a> Parser<'a> {
             pins,
             timing_arcs,
             internal_powers,
+            memory_read,
+            memory_write,
+            electromigrations,
             attributes,
             units: UnitContext::default(),
         })
@@ -4279,6 +5179,14 @@ impl Document {
         bus_naming_style_of(&self.attributes)
     }
 
+    /// Voltage of the `voltage_map` rail `name`, if declared.
+    pub fn voltage_map(&self, name: &str) -> Option<f64> {
+        self.voltage_maps
+            .iter()
+            .find(|(rail, _)| rail == name)
+            .map(|(_, voltage)| *voltage)
+    }
+
     /// The operating condition used for the `nom_*` accessors: the group named
     /// by the library attribute `default_operating_conditions`, else the group
     /// named "default", else the first group.
@@ -4938,6 +5846,23 @@ pub(crate) fn apply_units(cells: &mut [CellData], ctx: UnitContext) {
                 pin.units = ctx;
             }
         }
+        if let Some(test_cell) = cell.test_cell.as_mut() {
+            for pin in &mut test_cell.pins {
+                pin.units = ctx;
+            }
+            for bus in &mut test_cell.buses {
+                bus.units = ctx;
+                for pin in &mut bus.pins {
+                    pin.units = ctx;
+                }
+            }
+            for bundle in &mut test_cell.bundles {
+                bundle.units = ctx;
+                for pin in &mut bundle.pins {
+                    pin.units = ctx;
+                }
+            }
+        }
     }
 }
 
@@ -4959,23 +5884,47 @@ pub(crate) fn resolve_bus_types(
     library_bus_types: &[BusTypeData],
     style: &str,
 ) {
+    resolve_bus_types_in(cells.iter_mut(), library_bus_types, style);
+}
+
+/// `resolve_bus_types` over an arbitrary cell iterator (used for the
+/// `(operating_condition, cell)` scaled-cell list). Buses inside a
+/// `test_cell` resolve against the host cell's types, then the library's.
+pub(crate) fn resolve_bus_types_in<'a>(
+    cells: impl Iterator<Item = &'a mut CellData>,
+    library_bus_types: &[BusTypeData],
+    style: &str,
+) {
+    fn resolve_one(
+        bus: &mut BusData,
+        cell_types: &[BusTypeData],
+        library_bus_types: &[BusTypeData],
+        style: &str,
+    ) {
+        bus.resolved_bit_names.clear();
+        let Some(type_name) = bus.bus_type.as_deref() else {
+            return;
+        };
+        let definition = cell_types
+            .iter()
+            .find(|definition| definition.name == type_name)
+            .or_else(|| {
+                library_bus_types
+                    .iter()
+                    .find(|definition| definition.name == type_name)
+            });
+        if let Some(definition) = definition {
+            bus.resolved_bit_names = definition.bit_names(&bus.name, style);
+        }
+    }
     for cell in cells {
-        let cell_types = &cell.bus_types;
+        let cell_types = cell.bus_types.clone();
         for bus in &mut cell.buses {
-            bus.resolved_bit_names.clear();
-            let Some(type_name) = bus.bus_type.as_deref() else {
-                continue;
-            };
-            let definition = cell_types
-                .iter()
-                .find(|definition| definition.name == type_name)
-                .or_else(|| {
-                    library_bus_types
-                        .iter()
-                        .find(|definition| definition.name == type_name)
-                });
-            if let Some(definition) = definition {
-                bus.resolved_bit_names = definition.bit_names(&bus.name, style);
+            resolve_one(bus, &cell_types, library_bus_types, style);
+        }
+        if let Some(test_cell) = cell.test_cell.as_mut() {
+            for bus in &mut test_cell.buses {
+                resolve_one(bus, &cell_types, library_bus_types, style);
             }
         }
     }
@@ -5098,19 +6047,45 @@ fn resolve_table_templates(
             resolve_powers(&mut pin.internal_powers, templates, template_axes);
             resolve_stages(&mut pin.ccsn_stages, templates, template_axes);
             resolve_table_templates_in(&mut pin.receiver_capacitances, templates, template_axes);
+            for em in &mut pin.electromigrations {
+                resolve_table_templates_in(&mut em.tables, templates, template_axes);
+            }
+        }
+    }
+    fn resolve_containers(
+        buses: &mut [BusData],
+        bundles: &mut [BundleData],
+        templates: &[(String, [Option<String>; 3])],
+        template_axes: &[[Vec<f64>; 3]],
+    ) {
+        for bus in buses {
+            resolve_arcs(&mut bus.timing_arcs, templates, template_axes);
+            resolve_pins(&mut bus.pins, templates, template_axes);
+            resolve_powers(&mut bus.internal_powers, templates, template_axes);
+            for em in &mut bus.electromigrations {
+                resolve_table_templates_in(&mut em.tables, templates, template_axes);
+            }
+        }
+        for bundle in bundles {
+            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes);
+            resolve_pins(&mut bundle.pins, templates, template_axes);
+            resolve_powers(&mut bundle.internal_powers, templates, template_axes);
+            for em in &mut bundle.electromigrations {
+                resolve_table_templates_in(&mut em.tables, templates, template_axes);
+            }
         }
     }
     for cell in cells {
         resolve_pins(&mut cell.pins, templates, template_axes);
-        for bus in &mut cell.buses {
-            resolve_arcs(&mut bus.timing_arcs, templates, template_axes);
-            resolve_pins(&mut bus.pins, templates, template_axes);
-            resolve_powers(&mut bus.internal_powers, templates, template_axes);
-        }
-        for bundle in &mut cell.bundles {
-            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes);
-            resolve_pins(&mut bundle.pins, templates, template_axes);
-            resolve_powers(&mut bundle.internal_powers, templates, template_axes);
+        resolve_containers(&mut cell.buses, &mut cell.bundles, templates, template_axes);
+        if let Some(test_cell) = cell.test_cell.as_mut() {
+            resolve_pins(&mut test_cell.pins, templates, template_axes);
+            resolve_containers(
+                &mut test_cell.buses,
+                &mut test_cell.bundles,
+                templates,
+                template_axes,
+            );
         }
         for dynamic in &mut cell.dynamic_currents {
             for group in &mut dynamic.switching_groups {
@@ -5138,6 +6113,31 @@ pub(crate) fn parse_float_args(values: &[String]) -> Vec<f64> {
         .iter()
         .flat_map(|items| items.split(','))
         .filter_map(|item| item.trim().parse::<f64>().ok())
+        .collect()
+}
+
+/// Parse a statetable `table` string into rows of
+/// `(inputs, current_state, next_state)`: split on commas or newlines, trim
+/// each non-empty segment, split on `:` into three whitespace-token parts,
+/// and ignore empty trailing segments (and segments without three parts).
+pub(crate) fn parse_statetable_rows(table: &str) -> Vec<(Vec<String>, Vec<String>, Vec<String>)> {
+    table
+        .split(|ch: char| ch == ',' || ch == '\n')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .filter_map(|segment| {
+            let mut parts = segment.split(':').map(|part| {
+                part.split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<String>>()
+            });
+            let (Some(inputs), Some(current), Some(next)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return None;
+            };
+            Some((inputs, current, next))
+        })
         .collect()
 }
 
@@ -5481,6 +6481,111 @@ impl LibraryIndex {
     /// [Document::bus_naming_style]).
     pub fn bus_naming_style(&self) -> String {
         self.header.bus_naming_style()
+    }
+
+    /// `voltage_map` entries of the library header, in file order.
+    pub fn voltage_maps(&self) -> Vec<(String, f64)> {
+        self.header.voltage_maps.clone()
+    }
+
+    /// Voltage of the `voltage_map` rail `name`, if declared.
+    pub fn voltage_map(&self, name: &str) -> Option<f64> {
+        self.header.voltage_map(name)
+    }
+
+    /// Names of the library `wire_load` groups, in file order.
+    pub fn wire_loads(&self) -> Vec<String> {
+        self.header
+            .wire_loads
+            .iter()
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    /// The library `wire_load` group named `name`, if any.
+    pub fn wire_load(&self, name: &str) -> Option<WireLoadData> {
+        self.header
+            .wire_loads
+            .iter()
+            .find(|group| group.name == name)
+            .cloned()
+    }
+
+    /// Names of the library `wire_load_selection` groups, in file order.
+    pub fn wire_load_selections(&self) -> Vec<String> {
+        self.header
+            .wire_load_selections
+            .iter()
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    /// The library `wire_load_selection` group named `name`, if any.
+    pub fn wire_load_selection(&self, name: &str) -> Option<WireLoadSelectionData> {
+        self.header
+            .wire_load_selections
+            .iter()
+            .find(|group| group.name == name)
+            .cloned()
+    }
+
+    /// Names of the library `wire_load_table` groups, in file order.
+    pub fn wire_load_tables(&self) -> Vec<String> {
+        self.header
+            .wire_load_tables
+            .iter()
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    /// The library `wire_load_table` group named `name`, if any.
+    pub fn wire_load_table(&self, name: &str) -> Option<WireLoadTableData> {
+        self.header
+            .wire_load_tables
+            .iter()
+            .find(|group| group.name == name)
+            .cloned()
+    }
+
+    /// Names of the library `input_voltage` groups, in file order.
+    pub fn input_voltages(&self) -> Vec<String> {
+        self.header
+            .input_voltages
+            .iter()
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    /// The library `input_voltage` group named `name`, if any.
+    pub fn input_voltage(&self, name: &str) -> Option<VoltageGroupData> {
+        self.header
+            .input_voltages
+            .iter()
+            .find(|group| group.name == name)
+            .cloned()
+    }
+
+    /// Names of the library `output_voltage` groups, in file order.
+    pub fn output_voltages(&self) -> Vec<String> {
+        self.header
+            .output_voltages
+            .iter()
+            .map(|group| group.name.clone())
+            .collect()
+    }
+
+    /// The library `output_voltage` group named `name`, if any.
+    pub fn output_voltage(&self, name: &str) -> Option<VoltageGroupData> {
+        self.header
+            .output_voltages
+            .iter()
+            .find(|group| group.name == name)
+            .cloned()
+    }
+
+    /// The library `power_supply` group, if any.
+    pub fn power_supply(&self) -> Option<PowerSupplyData> {
+        self.header.power_supply.clone()
     }
 }
 
@@ -5885,6 +6990,9 @@ mod bus_bundle_tests {
             internal_powers: Vec::new(),
             ccsn_stages: Vec::new(),
             receiver_capacitances: Vec::new(),
+            memory_read: None,
+            memory_write: None,
+            electromigrations: Vec::new(),
             attributes: Vec::new(),
             units: UnitContext::default(),
         }
@@ -6313,6 +7421,302 @@ mod bus_bundle_tests {
             Some("input_net_transition")
         );
     }
+
+    #[test]
+    fn memory_ports_statetable_and_modes() {
+        let doc = parse_str(
+            r#"library (t) {
+  cell (SRAM) {
+    memory () {
+      type : ram;
+      address_width : 10;
+      word_width : 32;
+    }
+    mode_definition (MODES) {
+      mode_value (FAIL) {
+        when : "TEST";
+        sdf_cond : "MODE==1";
+      }
+      mode_value (PASS) { when : "!TEST"; }
+    }
+    pin (ADDR) {
+      direction : input;
+      memory_read () {
+        address : "ADDR";
+        clocked_on : CK;
+      }
+    }
+    pin (Q) {
+      direction : output;
+      memory_write () {
+        address : "ADDR";
+        enable : WE;
+      }
+    }
+    statetable ("IN1 IN2", "S1 S2") {
+      table : "L L : S1 : S2 , H H : S2 : S1 ,";
+    }
+  }
+}
+"#,
+        );
+        let cell = &doc.cells[0];
+        let memory = cell.memory.as_ref().expect("memory group");
+        assert_eq!(memory.memory_type(), Some("ram"));
+        assert_eq!(memory.address_width(), Some(10));
+        assert_eq!(memory.word_width(), Some(32));
+        assert_eq!(
+            attribute_value(&memory.attributes, "type").as_deref(),
+            Some("ram")
+        );
+        assert_eq!(
+            cell.pins[0].memory_read.as_ref().unwrap().address(),
+            Some("ADDR")
+        );
+        assert_eq!(
+            cell.pins[0].memory_read.as_ref().unwrap().clocked_on(),
+            Some("CK")
+        );
+        assert_eq!(
+            cell.pins[1].memory_write.as_ref().unwrap().enable(),
+            Some("WE")
+        );
+        assert!(cell.pins[0].memory_write.is_none());
+
+        let statetable = cell.statetable.as_ref().expect("statetable");
+        assert_eq!(statetable.input_nodes, vec!["IN1", "IN2"]);
+        assert_eq!(statetable.internal_nodes, vec!["S1", "S2"]);
+        assert_eq!(
+            statetable.rows,
+            vec![
+                (
+                    vec!["L".to_string(), "L".to_string()],
+                    vec!["S1".to_string()],
+                    vec!["S2".to_string()]
+                ),
+                (
+                    vec!["H".to_string(), "H".to_string()],
+                    vec!["S2".to_string()],
+                    vec!["S1".to_string()]
+                ),
+            ]
+        );
+
+        assert_eq!(cell.mode_definitions.len(), 1);
+        let definition = &cell.mode_definitions[0];
+        assert_eq!(definition.name, "MODES");
+        assert_eq!(definition.values.len(), 2);
+        assert_eq!(definition.values[0].name, "FAIL");
+        assert_eq!(definition.values[0].when.as_deref(), Some("TEST"));
+        assert_eq!(definition.values[0].sdf_cond.as_deref(), Some("MODE==1"));
+        assert_eq!(definition.values[1].when.as_deref(), Some("!TEST"));
+        assert!(definition.values[1].sdf_cond.is_none());
+    }
+
+    #[test]
+    fn test_cell_reuses_parsers_and_resolves() {
+        let doc = parse_str(
+            r#"library (t) {
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  time_unit : "1ns";
+  capacitive_load_unit (1, ff);
+  type (addr_t) { bit_width : 2; }
+  cell (FF) {
+    type (tc_t) { bit_width : 3; downto : true; }
+    pin (CK) { direction : input; }
+    test_cell () {
+      pin (SE) { direction : input; capacitance : 0.005; }
+      pin (SO, SI) { direction : output; }
+      bus (tb) {
+        bus_type : tc_t;
+        direction : input;
+      }
+      ff (TIQ, TIQN) {
+        next_state : SE;
+        clocked_on : CK;
+      }
+    }
+  }
+}
+"#,
+        );
+        let test_cell = doc.cells[0].test_cell.as_ref().expect("test_cell");
+        let pin_names: Vec<&str> = test_cell.pins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pin_names, vec!["SE", "SO", "SI"]);
+        assert_eq!(test_cell.pins[0].units.capacitance, Some(1e-15));
+        assert_eq!(test_cell.buses[0].units.capacitance, Some(1e-15));
+        // The host cell's own type resolves the test bus's bit names.
+        assert_eq!(
+            test_cell.buses[0].resolved_bit_names,
+            vec!["tb[2]", "tb[1]", "tb[0]"]
+        );
+        assert_eq!(test_cell.ffs.len(), 1);
+        assert_eq!(test_cell.ffs[0].variable1.as_deref(), Some("TIQ"));
+    }
+
+    #[test]
+    fn library_groups_and_voltage_map() {
+        let doc = parse_str(
+            r#"library (t) {
+  voltage_map (VDD, 0.8);
+  voltage_map (VSS, 0.0);
+  wire_load (wl1) {
+    resistance : 0.5;
+    capacitance : 0.2;
+    area : 0.1;
+    slope : 1.5;
+    fanout_length (1, 100);
+    fanout_length (2, 200);
+  }
+  wire_load_selection (sel1) {
+    wire_load_from_area (0.0, 10.0, wl1);
+  }
+  wire_load_table (wlt1) { capacitance : 0.3; }
+  input_voltage (vin) { vil : 0.3; vih : 0.6; }
+  output_voltage (vout) { vol : 0.1; voh : 0.8; }
+  power_supply () {
+    default_power_rail : VDD;
+    power_rail (VDD, 0.8);
+    power_rail (VSS, 0.0);
+  }
+  cell (BUF) { pin (A) { direction : input; } }
+}
+"#,
+        );
+        assert_eq!(
+            doc.voltage_maps,
+            vec![("VDD".to_string(), 0.8), ("VSS".to_string(), 0.0)]
+        );
+        assert_eq!(doc.voltage_map("VDD"), Some(0.8));
+        assert_eq!(doc.voltage_map("NOPE"), None);
+        // The pre-existing attribute rendering is preserved.
+        assert_eq!(
+            attribute_value(&doc.attributes, "voltage_map").as_deref(),
+            Some("VDD, 0.8")
+        );
+        assert_eq!(doc.wire_loads.len(), 1);
+        let wl = &doc.wire_loads[0];
+        assert_eq!(wl.name, "wl1");
+        assert_eq!(wl.resistance, Some(0.5));
+        assert_eq!(wl.capacitance, Some(0.2));
+        assert_eq!(wl.area, Some(0.1));
+        assert_eq!(wl.slope, Some(1.5));
+        assert_eq!(wl.fanout_lengths, vec![(1.0, 100.0), (2.0, 200.0)]);
+        assert_eq!(
+            doc.wire_load_selections[0].areas,
+            vec![(0.0, 10.0, "wl1".to_string())]
+        );
+        assert_eq!(doc.wire_load_tables[0].name, "wlt1");
+        assert_eq!(
+            attribute_value(&doc.wire_load_tables[0].attributes, "capacitance").as_deref(),
+            Some("0.3")
+        );
+        assert_eq!(doc.input_voltages[0].name, "vin");
+        assert_eq!(doc.output_voltages[0].name, "vout");
+        let supply = doc.power_supply.as_ref().expect("power supply");
+        assert_eq!(supply.default_power_rail.as_deref(), Some("VDD"));
+        assert_eq!(
+            supply.power_rails,
+            vec![("VDD".to_string(), 0.8), ("VSS".to_string(), 0.0)]
+        );
+    }
+
+    #[test]
+    fn electromigration_tables_resolve_and_skip() {
+        let text = r#"library (t) {
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  time_unit : "1ns";
+  capacitive_load_unit (1, ff);
+  lu_table_template (delay_t) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.1, 0.2");
+    index_2 ("1.0, 2.0");
+  }
+  cell (BUF) {
+    pin (Q) {
+      direction : output;
+      electromigration () {
+        related_pin : "Q";
+        when : "CLK";
+        em_max_toggle_rate (delay_t) {
+          values ("10.0, 20.0", "30.0, 40.0");
+        }
+      }
+    }
+    bus (DQ) {
+      direction : inout;
+      electromigration () {
+        related_bus_pins : "DQ";
+        em_max_toggle_rate (delay_t) { values ("1.0, 2.0", "3.0, 4.0"); }
+      }
+    }
+  }
+}
+"#;
+        let doc = parse_str(text);
+        let cell = &doc.cells[0];
+        let em = &cell.pins[0].electromigrations[0];
+        assert_eq!(em.related_pin.as_deref(), Some("Q"));
+        assert_eq!(em.when.as_deref(), Some("CLK"));
+        assert_eq!(em.tables[0].values, vec![10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(
+            em.tables[0].axis_vars[0].as_deref(),
+            Some("input_net_transition")
+        );
+        assert_eq!(
+            cell.buses[0].electromigrations[0]
+                .related_bus_pins
+                .as_deref(),
+            Some("DQ")
+        );
+
+        let skipped = Parser::from_slice(text.as_bytes(), None, true)
+            .unwrap()
+            .parse_document()
+            .unwrap();
+        let em = &skipped.cells[0].pins[0].electromigrations[0];
+        assert_eq!(em.related_pin.as_deref(), Some("Q"));
+        assert!(em.tables.is_empty());
+    }
+
+    #[test]
+    fn scaled_cells_stay_out_of_cells_and_respect_filter() {
+        let text = r#"library (t) {
+  cell (SRAM) {
+    pin (A) { direction : input; }
+  }
+  scaled_cell (SRAM, slow) {
+    pin (A) { direction : input; capacitance : 0.02; }
+  }
+  scaled_cell (SRAM, fast) {
+    pin (A) { direction : input; capacitance : 0.03; }
+  }
+}
+"#;
+        let doc = parse_str(text);
+        assert_eq!(doc.cells.len(), 1);
+        assert_eq!(doc.cells[0].name, "SRAM");
+        assert_eq!(doc.scaled_cells.len(), 2);
+        assert_eq!(doc.scaled_cells[0].0, "slow");
+        assert_eq!(doc.scaled_cells[0].1.name, "SRAM");
+        assert_eq!(
+            attribute_value(&doc.scaled_cells[1].1.pins[0].attributes, "capacitance").as_deref(),
+            Some("0.03")
+        );
+
+        // The cell filter selects normal cells only; scaled cells of an
+        // unselected name are excluded too.
+        let filter: std::collections::HashSet<String> = ["OTHER".to_string()].into_iter().collect();
+        let filtered = Parser::from_slice(text.as_bytes(), Some(filter), false)
+            .unwrap()
+            .parse_document()
+            .unwrap();
+        assert!(filtered.cells.is_empty());
+        assert!(filtered.scaled_cells.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -6620,6 +8024,92 @@ mod parallel_parse_tests {
         crate::threads::set_threads(Some(4)).unwrap();
         let par = parse_file_document(path_str, None, true).unwrap();
         assert_documents_equal(&seq, &par);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_parse_matches_sequential_with_scaled_cells_and_library_groups() {
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _guard = ThreadLimitGuard;
+
+        let mut text = String::from(
+            "library (scaled_par) {\n\
+             \x20\x20voltage_unit : \"1V\";\n\
+             \x20\x20current_unit : \"1mA\";\n\
+             \x20\x20time_unit : \"1ns\";\n\
+             \x20\x20capacitive_load_unit (1, ff);\n\
+             \x20\x20lu_table_template (delay_t) {\n\
+             \x20\x20\x20\x20variable_1 : input_net_transition;\n\
+             \x20\x20\x20\x20variable_2 : total_output_net_capacitance;\n\
+             \x20\x20\x20\x20index_1 (\"0.1, 0.2\");\n\
+             \x20\x20\x20\x20index_2 (\"1.0, 2.0\");\n\
+             \x20\x20}\n",
+        );
+        for idx in 0..400 {
+            let _ = writeln!(
+                text,
+                "  cell (CELL_{idx:04}) {{\n\
+                 \x20\x20\x20\x20pin (A) {{ direction : input; }}\n\
+                 \x20\x20\x20\x20pin (Z) {{\n\
+                 \x20\x20\x20\x20\x20\x20direction : output;\n\
+                 \x20\x20\x20\x20\x20\x20timing () {{ related_pin : \"A\"; cell_rise (delay_t) {{ values (\"1.0, 2.0\", \"3.0, 4.0\"); }} }}\n\
+                 \x20\x20\x20\x20}}\n\
+                 \x20\x20}}",
+            );
+        }
+        text.push_str(
+            "  scaled_cell (CELL_0001, slow) {\n\
+             \x20\x20\x20\x20pin (A) { direction : input; capacitance : 0.02; }\n\
+             \x20\x20\x20\x20pin (Z) { direction : output; }\n\
+             \x20\x20\x20\x20memory () { type : ram; }\n\
+             \x20\x20}\n\
+             \x20\x20scaled_cell (CELL_0002, fast) {\n\
+             \x20\x20\x20\x20pin (A) { direction : input; capacitance : 0.03; }\n\
+             \x20\x20}\n\
+             \x20\x20voltage_map (VDD, 0.8);\n\
+             \x20\x20wire_load (wl1) { resistance : 0.5; capacitance : 0.2; fanout_length (1, 100); }\n\
+             \x20\x20wire_load_selection (sel1) { wire_load_from_area (0.0, 10.0, wl1); }\n\
+             }\n",
+        );
+        assert!(
+            text.len() > PARALLEL_MIN_BYTES,
+            "library is {} bytes",
+            text.len()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("open_eda_scaled_par_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scaled.lib");
+        std::fs::write(&path, &text).unwrap();
+        let path_str = path.to_str().unwrap();
+
+        crate::threads::set_threads(Some(1)).unwrap();
+        let seq = parse_file_document(path_str, None, false).unwrap();
+        crate::threads::set_threads(Some(4)).unwrap();
+        let par = parse_file_document(path_str, None, false).unwrap();
+
+        assert_documents_equal(&seq, &par);
+        for doc in [&seq, &par] {
+            assert_eq!(doc.cells.len(), 400);
+            assert_eq!(doc.scaled_cells.len(), 2);
+            assert_eq!(doc.scaled_cells[0].0, "slow");
+            assert_eq!(doc.scaled_cells[0].1.name, "CELL_0001");
+            assert_eq!(
+                attribute_value(&doc.scaled_cells[0].1.pins[0].attributes, "capacitance")
+                    .as_deref(),
+                Some("0.02")
+            );
+            assert!(doc.scaled_cells[0].1.memory.is_some());
+            assert_eq!(doc.scaled_cells[1].0, "fast");
+            assert_eq!(doc.voltage_map("VDD"), Some(0.8));
+            assert_eq!(doc.wire_loads.len(), 1);
+            assert_eq!(doc.wire_loads[0].fanout_lengths, vec![(1.0, 100.0)]);
+            assert_eq!(doc.wire_load_selections.len(), 1);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

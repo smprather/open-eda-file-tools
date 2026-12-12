@@ -217,6 +217,57 @@ class LibertyDocument:
         """The :class:`BusType` named ``name``. Raises ``KeyError`` if absent."""
         return BusType(self._native.bus_type(name))
 
+    def voltage_maps(self) -> list[tuple[str, float]]:
+        """``voltage_map`` entries as ``(rail, voltage)`` pairs."""
+        return self._native.voltage_maps()
+
+    def voltage_map(self, name: str) -> float | None:
+        """Voltage of the ``voltage_map`` rail ``name``, if declared."""
+        return self._native.voltage_map(name)
+
+    def wire_loads(self) -> list[str]:
+        """Names of the library ``wire_load`` groups."""
+        return self._native.wire_loads()
+
+    def wire_load(self, name: str) -> WireLoad:
+        return WireLoad(self._native.wire_load(name))
+
+    def wire_load_selections(self) -> list[str]:
+        return self._native.wire_load_selections()
+
+    def wire_load_selection(self, name: str) -> WireLoadSelection:
+        return WireLoadSelection(self._native.wire_load_selection(name))
+
+    def wire_load_tables(self) -> list[str]:
+        return self._native.wire_load_tables()
+
+    def wire_load_table(self, name: str) -> WireLoadTable:
+        return WireLoadTable(self._native.wire_load_table(name))
+
+    def input_voltages(self) -> list[str]:
+        return self._native.input_voltages()
+
+    def input_voltage(self, name: str) -> VoltageGroup:
+        return VoltageGroup(self._native.input_voltage(name))
+
+    def output_voltages(self) -> list[str]:
+        return self._native.output_voltages()
+
+    def output_voltage(self, name: str) -> VoltageGroup:
+        return VoltageGroup(self._native.output_voltage(name))
+
+    def power_supply(self) -> PowerSupply | None:
+        native = self._native.power_supply()
+        return PowerSupply(native) if native is not None else None
+
+    def scaled_cells(self) -> list[tuple[str, str]]:
+        """``(operating_condition, cell name)`` for every scaled cell."""
+        return self._native.scaled_cells()
+
+    def scaled_cell(self, name: str, operating_condition: str) -> Cell:
+        """A scaled cell by name and operating condition."""
+        return Cell(self._native.scaled_cell(name, operating_condition))
+
     def timing_tables(self, **filters: Any) -> list[dict[str, Any]]:
         """Flattened timing-table rows (one dict per table point).
 
@@ -487,6 +538,32 @@ class Cell:
         """Every ``latch``/``latch_bank`` group of the cell, in file order."""
         return [Latch(latch) for latch in self._native.latches()]
 
+    def memory(self) -> Memory | None:
+        """The cell's ``memory`` group, if present."""
+        native = self._native.memory()
+        return Memory(native) if native is not None else None
+
+    def statetable(self) -> StateTable | None:
+        """The cell's ``statetable`` group, if present."""
+        native = self._native.statetable()
+        return StateTable(native) if native is not None else None
+
+    def test_cell(self) -> TestCell | None:
+        """The cell's ``test_cell`` group, if present."""
+        native = self._native.test_cell()
+        return TestCell(native) if native is not None else None
+
+    def mode_definitions(self) -> list[ModeDefinition]:
+        """The cell's ``mode_definition`` groups, in file order."""
+        return [
+            ModeDefinition(definition)
+            for definition in self._native.mode_definitions()
+        ]
+
+    def mode_definition(self, name: str) -> ModeDefinition:
+        """The cell's ``mode_definition`` named ``name``."""
+        return ModeDefinition(self._native.mode_definition(name))
+
     def leakage_powers(self) -> list[LeakagePower]:
         """``leakage_power`` groups (state-dependent / default static leakage)."""
         return [LeakagePower(lp) for lp in self._native.leakage_powers()]
@@ -595,6 +672,22 @@ class Pin:
         """Tables nested in a pin-level ``receiver_capacitance`` group."""
         return [
             TimingTable(table) for table in self._native.receiver_capacitances()
+        ]
+
+    def memory_read(self) -> MemoryPort | None:
+        """The pin's ``memory_read`` port group, if present."""
+        native = self._native.memory_read()
+        return MemoryPort(native) if native is not None else None
+
+    def memory_write(self) -> MemoryPort | None:
+        """The pin's ``memory_write`` port group, if present."""
+        native = self._native.memory_write()
+        return MemoryPort(native) if native is not None else None
+
+    def electromigrations(self) -> list[Electromigration]:
+        """``electromigration`` groups declared on this pin."""
+        return [
+            Electromigration(group) for group in self._native.electromigrations()
         ]
 
     def attributes(self) -> list[tuple[str, str]]:
@@ -829,6 +922,22 @@ class Bus:
             )
         ]
 
+    def memory_read(self) -> MemoryPort | None:
+        """The bus's own ``memory_read`` port group, if present."""
+        native = self._native.memory_read()
+        return MemoryPort(native) if native is not None else None
+
+    def memory_write(self) -> MemoryPort | None:
+        """The bus's own ``memory_write`` port group, if present."""
+        native = self._native.memory_write()
+        return MemoryPort(native) if native is not None else None
+
+    def electromigrations(self) -> list[Electromigration]:
+        """``electromigration`` groups declared on this bus itself."""
+        return [
+            Electromigration(group) for group in self._native.electromigrations()
+        ]
+
     def attributes(self) -> list[tuple[str, str]]:
         """Ordered ``(name, value)`` bus-level simple/complex attributes."""
         return self._native.attributes()
@@ -986,6 +1095,22 @@ class Bundle:
                 related_pg_pin=related_pg_pin,
                 when=when,
             )
+        ]
+
+    def memory_read(self) -> MemoryPort | None:
+        """The bundle's own ``memory_read`` port group, if present."""
+        native = self._native.memory_read()
+        return MemoryPort(native) if native is not None else None
+
+    def memory_write(self) -> MemoryPort | None:
+        """The bundle's own ``memory_write`` port group, if present."""
+        native = self._native.memory_write()
+        return MemoryPort(native) if native is not None else None
+
+    def electromigrations(self) -> list[Electromigration]:
+        """``electromigration`` groups declared on this bundle itself."""
+        return [
+            Electromigration(group) for group in self._native.electromigrations()
         ]
 
     def attributes(self) -> list[tuple[str, str]]:
@@ -1615,6 +1740,368 @@ class Latch:
         return _wrap_expr(self._native.preset_expr())
 
 
+class Memory:
+    """An SRAM/register-file ``memory`` group on a cell."""
+
+    def __init__(self, native: _native.Memory):
+        self._native = native
+
+    @property
+    def memory_type(self) -> str | None:
+        """The ``type`` attribute (``"ram"``, ``"rom"``, …)."""
+        return self._native.memory_type
+
+    @property
+    def address_width(self) -> int | None:
+        return self._native.address_width
+
+    @property
+    def word_width(self) -> int | None:
+        return self._native.word_width
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class MemoryPort:
+    """A ``memory_read`` / ``memory_write`` port group."""
+
+    def __init__(self, native: _native.MemoryPort):
+        self._native = native
+
+    @property
+    def address(self) -> str | None:
+        return self._native.address
+
+    @property
+    def clocked_on(self) -> str | None:
+        return self._native.clocked_on
+
+    @property
+    def enable(self) -> str | None:
+        return self._native.enable
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class StateTable:
+    """A ``statetable`` group: node lists, the raw table, and parsed rows."""
+
+    def __init__(self, native: _native.StateTable):
+        self._native = native
+
+    @property
+    def input_nodes(self) -> list[str]:
+        return self._native.input_nodes
+
+    @property
+    def internal_nodes(self) -> list[str]:
+        return self._native.internal_nodes
+
+    @property
+    def table(self) -> str | None:
+        """The raw ``table`` attribute string."""
+        return self._native.table
+
+    @property
+    def rows(self) -> list[tuple[list[str], list[str], list[str]]]:
+        """``(inputs, current_state, next_state)`` token lists per row."""
+        return self._native.rows
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class ModeValue:
+    """One ``mode_value`` group inside a mode definition."""
+
+    def __init__(self, native: _native.ModeValue):
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        return self._native.name
+
+    @property
+    def when(self) -> str | None:
+        return self._native.when
+
+    @property
+    def sdf_cond(self) -> str | None:
+        return self._native.sdf_cond
+
+    def when_expr(self) -> BooleanExpression | None:
+        return _wrap_expr(self._native.when_expr())
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class ModeDefinition:
+    """A cell-level ``mode_definition`` group with its mode values."""
+
+    def __init__(self, native: _native.ModeDefinition):
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        return self._native.name
+
+    def values(self) -> list[ModeValue]:
+        return [ModeValue(value) for value in self._native.values()]
+
+    def value(self, name: str) -> ModeValue:
+        return ModeValue(self._native.value(name))
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class TestCell:
+    """A cell's ``test_cell`` scan/test wrapper group."""
+
+    def __init__(self, native: _native.TestCell):
+        self._native = native
+
+    def pins(self) -> list[str]:
+        return self._native.pins()
+
+    def pin(self, name: str) -> Pin:
+        return Pin(self._native.pin(name))
+
+    def buses(self) -> list[str]:
+        return self._native.buses()
+
+    def bus(self, name: str) -> Bus:
+        return Bus(self._native.bus(name))
+
+    def bundles(self) -> list[str]:
+        return self._native.bundles()
+
+    def bundle(self, name: str) -> Bundle:
+        return Bundle(self._native.bundle(name))
+
+    def ffs(self) -> list[Ff]:
+        return [Ff(ff) for ff in self._native.ffs()]
+
+    def ff(self) -> Ff | None:
+        native = self._native.ff()
+        return Ff(native) if native is not None else None
+
+    def latches(self) -> list[Latch]:
+        return [Latch(latch) for latch in self._native.latches()]
+
+    def latch(self) -> Latch | None:
+        native = self._native.latch()
+        return Latch(native) if native is not None else None
+
+    def statetable(self) -> StateTable | None:
+        native = self._native.statetable()
+        return StateTable(native) if native is not None else None
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class WireLoad:
+    """A library-level ``wire_load`` group."""
+
+    def __init__(self, native: _native.WireLoad):
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        return self._native.name
+
+    @property
+    def resistance(self) -> float | None:
+        return self._native.resistance
+
+    @property
+    def capacitance(self) -> float | None:
+        return self._native.capacitance
+
+    @property
+    def area(self) -> float | None:
+        return self._native.area
+
+    @property
+    def slope(self) -> float | None:
+        return self._native.slope
+
+    @property
+    def fanout_lengths(self) -> list[tuple[float, float]]:
+        return self._native.fanout_lengths
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class WireLoadSelection:
+    """A library-level ``wire_load_selection`` group."""
+
+    def __init__(self, native: _native.WireLoadSelection):
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        return self._native.name
+
+    @property
+    def areas(self) -> list[tuple[float, float, str]]:
+        """``(min_area, max_area, wire_load_name)`` entries."""
+        return self._native.areas
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class WireLoadTable:
+    """A library-level ``wire_load_table`` group."""
+
+    def __init__(self, native: _native.WireLoadTable):
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        return self._native.name
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class VoltageGroup:
+    """A library-level ``input_voltage`` / ``output_voltage`` group."""
+
+    def __init__(self, native: _native.VoltageGroup):
+        self._native = native
+
+    @property
+    def name(self) -> str:
+        return self._native.name
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+    @property
+    def vil(self) -> float | None:
+        return self._native.vil
+
+    @property
+    def vih(self) -> float | None:
+        return self._native.vih
+
+    @property
+    def vimin(self) -> float | None:
+        return self._native.vimin
+
+    @property
+    def vimax(self) -> float | None:
+        return self._native.vimax
+
+    @property
+    def vol(self) -> float | None:
+        return self._native.vol
+
+    @property
+    def voh(self) -> float | None:
+        return self._native.voh
+
+    @property
+    def vomin(self) -> float | None:
+        return self._native.vomin
+
+    @property
+    def vomax(self) -> float | None:
+        return self._native.vomax
+
+
+class PowerSupply:
+    """The library-level ``power_supply`` group."""
+
+    def __init__(self, native: _native.PowerSupply):
+        self._native = native
+
+    @property
+    def default_power_rail(self) -> str | None:
+        return self._native.default_power_rail
+
+    @property
+    def power_rails(self) -> list[tuple[str, float]]:
+        return self._native.power_rails
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+
+class Electromigration:
+    """An ``electromigration`` group on a pin, bus, or bundle."""
+
+    def __init__(self, native: _native.Electromigration):
+        self._native = native
+
+    @property
+    def related_pin(self) -> str | None:
+        return self._native.related_pin
+
+    @property
+    def related_bus_pins(self) -> str | None:
+        return self._native.related_bus_pins
+
+    @property
+    def when(self) -> str | None:
+        return self._native.when
+
+    def when_expr(self) -> BooleanExpression | None:
+        return _wrap_expr(self._native.when_expr())
+
+    def attributes(self) -> list[tuple[str, str]]:
+        return self._native.attributes()
+
+    def get(self, key: str) -> str | None:
+        return self._native.get(key)
+
+    def tables(self) -> list[str]:
+        return self._native.tables()
+
+    def table(self, name: str) -> TimingTable:
+        return TimingTable(self._native.table(name))
+
+
 class TimingTable:
     """One Liberty lookup table.
 
@@ -1866,6 +2353,46 @@ class LibraryIndex:
         """The library-level ``type`` definition ``name``."""
         return BusType(self._native.bus_type(name))
 
+    def voltage_maps(self) -> list[tuple[str, float]]:
+        return self._native.voltage_maps()
+
+    def voltage_map(self, name: str) -> float | None:
+        return self._native.voltage_map(name)
+
+    def wire_loads(self) -> list[str]:
+        return self._native.wire_loads()
+
+    def wire_load(self, name: str) -> WireLoad:
+        return WireLoad(self._native.wire_load(name))
+
+    def wire_load_selections(self) -> list[str]:
+        return self._native.wire_load_selections()
+
+    def wire_load_selection(self, name: str) -> WireLoadSelection:
+        return WireLoadSelection(self._native.wire_load_selection(name))
+
+    def wire_load_tables(self) -> list[str]:
+        return self._native.wire_load_tables()
+
+    def wire_load_table(self, name: str) -> WireLoadTable:
+        return WireLoadTable(self._native.wire_load_table(name))
+
+    def input_voltages(self) -> list[str]:
+        return self._native.input_voltages()
+
+    def input_voltage(self, name: str) -> VoltageGroup:
+        return VoltageGroup(self._native.input_voltage(name))
+
+    def output_voltages(self) -> list[str]:
+        return self._native.output_voltages()
+
+    def output_voltage(self, name: str) -> VoltageGroup:
+        return VoltageGroup(self._native.output_voltage(name))
+
+    def power_supply(self) -> PowerSupply | None:
+        native = self._native.power_supply()
+        return PowerSupply(native) if native is not None else None
+
     def energy_unit_joules(self) -> float | None:
         return self._native.energy_unit_joules()
 
@@ -1937,6 +2464,7 @@ __all__ = [
     "CompareEntry",
     "Comparison",
     "DynamicCurrent",
+    "Electromigration",
     "Ff",
     "InternalPower",
     "Latch",
@@ -1944,13 +2472,24 @@ __all__ = [
     "LibertyDocument",
     "LibraryIndex",
     "MalformedTable",
+    "Memory",
+    "MemoryPort",
     "MinPulseWidth",
+    "ModeDefinition",
+    "ModeValue",
     "Pin",
     "PgCurrent",
     "PgPin",
+    "PowerSupply",
+    "StateTable",
     "SwitchingGroup",
+    "TestCell",
     "TimingArc",
     "TimingTable",
+    "VoltageGroup",
+    "WireLoad",
+    "WireLoadSelection",
+    "WireLoadTable",
     "UnitMismatch",
     "WaveformMismatch",
     "compare",

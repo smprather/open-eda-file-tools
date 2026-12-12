@@ -696,6 +696,12 @@ bundle.get(key)
 bundle.set_attribute(key, value)      # patches the bundle group itself
 bundle.capacitance
 bundle.max_transition
+bus.memory_read()                       # MemoryPort or None
+bus.memory_write()
+bus.electromigrations()                 # list[Electromigration]
+bundle.memory_read()
+bundle.memory_write()
+bundle.electromigrations()
 
 doc.bus_types()
 doc.bus_type(name)
@@ -732,6 +738,9 @@ pin.max_transition_seconds
 pin.min_pulse_width_high
 pin.min_pulse_width_low
 pin.min_pulse_width()               # both forms of the minimum pulse width
+pin.memory_read()                   # MemoryPort or None
+pin.memory_write()
+pin.electromigrations()             # list[Electromigration]
 
 arc.related_pin
 arc.timing_type
@@ -755,6 +764,114 @@ power.equal_or_opposite_output
 power.sigma_tables()                # LVF sigma/moment TimingTable list
 power.sigma_table(name, sigma_type=None)
 
+cell.memory()                       # Memory or None
+cell.statetable()                   # StateTable or None
+cell.test_cell()                    # TestCell or None
+cell.mode_definitions()
+cell.mode_definition(name)
+
+memory.memory_type
+memory.address_width
+memory.word_width
+memory.attributes()                 # list[(key, value)]
+memory.get(key)
+
+memory_port.address                 # memory_read / memory_write groups
+memory_port.clocked_on
+memory_port.enable
+memory_port.attributes()
+memory_port.get(key)
+
+statetable.input_nodes
+statetable.internal_nodes
+statetable.table
+statetable.rows                     # list[(inputs, present, next)]
+statetable.attributes()
+statetable.get(key)
+
+mode_definition.name
+mode_definition.values()
+mode_definition.value(name)
+
+mode_value.name
+mode_value.when
+mode_value.when_expr()
+mode_value.sdf_cond
+mode_value.attributes()
+mode_value.get(key)
+
+test_cell.pins()
+test_cell.pin(name)
+test_cell.buses()
+test_cell.bus(name)
+test_cell.bundles()
+test_cell.bundle(name)
+test_cell.ffs()
+test_cell.ff()
+test_cell.latches()
+test_cell.latch()
+test_cell.statetable()
+
+electromigration.related_pin
+electromigration.related_bus_pins
+electromigration.when
+electromigration.when_expr()
+electromigration.tables()
+electromigration.table(name)
+electromigration.attributes()
+electromigration.get(key)
+
+doc.voltage_maps()                  # list[(rail, voltage)]
+doc.voltage_map(name)               # float or None
+doc.wire_loads()
+doc.wire_load(name)
+doc.wire_load_selections()
+doc.wire_load_selection(name)
+doc.wire_load_tables()
+doc.wire_load_table(name)
+doc.input_voltages()
+doc.input_voltage(name)
+doc.output_voltages()
+doc.output_voltage(name)
+doc.power_supply()                  # PowerSupply or None
+doc.scaled_cells()                  # list[(operating_condition, cell)]
+doc.scaled_cell(name, operating_condition)
+
+wire_load.name
+wire_load.resistance
+wire_load.capacitance
+wire_load.area
+wire_load.slope
+wire_load.fanout_lengths            # list[(fanout, length)]
+wire_load.attributes()
+wire_load.get(key)
+
+wire_load_selection.name
+wire_load_selection.areas           # list[(min_area, max_area, wire_load)]
+wire_load_selection.attributes()
+wire_load_selection.get(key)
+
+wire_load_table.name
+wire_load_table.attributes()
+wire_load_table.get(key)
+
+voltage_group.name                  # input_voltage / output_voltage groups
+voltage_group.vil
+voltage_group.vih
+voltage_group.vimin
+voltage_group.vimax
+voltage_group.vol
+voltage_group.voh
+voltage_group.vomin
+voltage_group.vomax
+voltage_group.attributes()
+voltage_group.get(key)
+
+power_supply.default_power_rail
+power_supply.power_rails            # list[(rail, voltage)]
+power_supply.attributes()
+power_supply.get(key)
+
 table.name
 table.sigma_type                    # None for nominal tables
 table.index_1
@@ -770,6 +887,41 @@ table.interpolate(load=..., transition=..., extrapolate="linear")
 table.value_at(row, col, depth=None)
 table.to_polars()
 ```
+
+### Tier 3 Groups: Memory, State Tables, Modes, Test Cells, Electromigration
+
+`cell.memory()` returns the cell `memory` group (`type`, `address_width`,
+`word_width`, plus every attribute). A cell with a `memory` group counts as a
+memory in the clock roles used by `def_tools`. Pins, buses and bundles carry
+their `memory_read` / `memory_write` ports (`address`, `clocked_on`, `enable`)
+and any `electromigration` groups; electromigration tables resolve their
+templates and axes exactly like timing tables, and `skip_tables=True` keeps the
+groups with empty table lists.
+
+`cell.statetable()` splits the `table` string on commas into per-row segments
+and parses each segment into `(inputs, present_state, next_state)`, split on
+whitespace around the `:` separators. Trailing empty segments are ignored.
+
+`cell.mode_definitions()` returns the `mode_definition` groups; each value
+carries `when` (with `when_expr()`) and `sdf_cond`.
+
+`cell.test_cell()` returns the `test_cell` group: the same pin, bus, bundle,
+ff, latch and statetable parsers reused on the nested body, so test pins get
+named forms (`direction`, capacitances) and test buses resolve their cell-local
+types first, then the library types. Test-cell handles have no document, so
+`set_attribute` on them raises `RuntimeError` like any unattached handle.
+
+Library level, `voltage_map` keeps its pre-existing attribute rendering
+(`doc.get("voltage_map")` is still `"VDD, 0.8"`) and additionally populates the
+typed `doc.voltage_maps()` list. `wire_load`, `wire_load_selection`,
+`wire_load_table`, `input_voltage`, `output_voltage` and `power_supply` are
+typed groups, also exposed through `LibraryIndex`. `doc.scaled_cells()` lists
+`(operating_condition, cell_name)` pairs for `scaled_cell` groups: scaled cells
+are parsed with the full cell parser but live outside `doc.cells()` and the
+table exports, so `timing_tables()` and `to_polars()` are unchanged. The
+`cells=[...]` filter selects scaled cells by their base cell name. All three
+parse paths (sequential, parallel, indexed header) expose the same library
+groups.
 
 ## Viewer Notes
 
