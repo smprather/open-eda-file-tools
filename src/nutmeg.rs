@@ -113,7 +113,7 @@ impl NutmegSeries {
     }
 
     #[pyo3(signature = (threshold, direction = "cross", start = None, stop = None))]
-    fn through(
+    fn event(
         &self,
         threshold: f64,
         direction: &str,
@@ -123,7 +123,7 @@ impl NutmegSeries {
         let direction = parse_direction(direction)?;
         let found = self
             .0
-            .through(threshold, direction, start, stop)
+            .event(threshold, direction, start, stop)
             .map_err(core_error_to_py)?;
         match found {
             Some(position) => Ok(position),
@@ -138,7 +138,7 @@ impl NutmegSeries {
     }
 
     #[pyo3(signature = (threshold, direction = "cross", start = None, stop = None))]
-    fn through_all(
+    fn all_events(
         &self,
         threshold: f64,
         direction: &str,
@@ -147,7 +147,7 @@ impl NutmegSeries {
     ) -> PyResult<Vec<f64>> {
         let direction = parse_direction(direction)?;
         self.0
-            .through_all(threshold, direction, start, stop)
+            .all_events(threshold, direction, start, stop)
             .map_err(core_error_to_py)
     }
 

@@ -97,28 +97,28 @@ def test_value_at_interpolates_exact_and_out_of_range(tmp_path):
         series.value_at(-0.5)
 
 
-def test_through_cross_rise_fall_and_default(tmp_path):
+def test_event_cross_rise_fall_and_default(tmp_path):
     series = _series(tmp_path, WAVE)
-    assert series.through(0.5) == 0.5
-    assert series.through(0.5, direction="cross") == 0.5
-    assert series.through(0.5, direction="rise") == 0.5
-    assert series.through(0.5, direction="fall") == 1.5
-    assert series.through_all(0.5, direction="cross") == [0.5, 1.5, 2.5]
-    assert series.through_all(0.5, direction="rise") == [0.5, 2.5]
-    assert series.through_all(0.5, direction="fall") == [1.5]
-    assert series.through_all(2.0, direction="cross") == []
+    assert series.event(0.5) == 0.5
+    assert series.event(0.5, direction="cross") == 0.5
+    assert series.event(0.5, direction="rise") == 0.5
+    assert series.event(0.5, direction="fall") == 1.5
+    assert series.all_events(0.5, direction="cross") == [0.5, 1.5, 2.5]
+    assert series.all_events(0.5, direction="rise") == [0.5, 2.5]
+    assert series.all_events(0.5, direction="fall") == [1.5]
+    assert series.all_events(2.0, direction="cross") == []
     assert series.minimum() == 0.0
     assert series.maximum() == 1.0
     assert series.first() == 0.0
     assert series.last() == 1.0
 
 
-def test_through_window_and_no_event_error(tmp_path):
+def test_event_window_and_no_event_error(tmp_path):
     series = _series(tmp_path, WAVE)
-    assert series.through(0.5, direction="rise", start=1.0) == 2.5
-    assert series.through_all(0.5, start=0.6, stop=1.4) == []
+    assert series.event(0.5, direction="rise", start=1.0) == 2.5
+    assert series.all_events(0.5, start=0.6, stop=1.4) == []
     with pytest.raises(NoEventError) as caught:
-        series.through(0.5, direction="rise", start=1.0, stop=2.0)
+        series.event(0.5, direction="rise", start=1.0, stop=2.0)
     exc = caught.value
     assert isinstance(exc, LookupError)
     assert not isinstance(exc, ValueError)
@@ -126,31 +126,31 @@ def test_through_window_and_no_event_error(tmp_path):
     assert "0.5" in str(exc)
     assert "rise" in str(exc)
     with pytest.raises(ValueError, match="after stop"):
-        series.through(0.5, start=2.0, stop=1.0)
+        series.event(0.5, start=2.0, stop=1.0)
 
 
-def test_through_rejects_unknown_direction(tmp_path):
+def test_event_rejects_unknown_direction(tmp_path):
     series = _series(tmp_path, WAVE)
     for bad in ("rising", "falling", "either", "sideways"):
         with pytest.raises(ValueError, match="unknown direction"):
-            series.through(0.5, direction=bad)
+            series.event(0.5, direction=bad)
         with pytest.raises(ValueError, match="unknown direction"):
-            series.through_all(0.5, direction=bad)
+            series.all_events(0.5, direction=bad)
 
 
 def test_crossing_endpoint_rules(tmp_path):
     exact = _series(tmp_path, [(0.0, -1.0), (1.0, 0.0), (2.0, 1.0)])
-    assert exact.through_all(0.0, direction="rise") == [1.0]
+    assert exact.all_events(0.0, direction="rise") == [1.0]
     flat = _series(
         tmp_path, [(0.0, -1.0), (1.0, 0.0), (2.0, 0.0), (3.0, 1.0)]
     )
-    assert flat.through_all(0.0, direction="cross") == [1.0]
+    assert flat.all_events(0.0, direction="cross") == [1.0]
     tangent = _series(tmp_path, [(0.0, -1.0), (1.0, 0.0), (2.0, -1.0)])
-    assert tangent.through_all(0.0, direction="cross") == []
+    assert tangent.all_events(0.0, direction="cross") == []
     first_point = _series(tmp_path, [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])
-    assert first_point.through_all(0.0, direction="cross") == []
+    assert first_point.all_events(0.0, direction="cross") == []
     with pytest.raises(NoEventError):
-        tangent.through(0.0, direction="cross")
+        tangent.event(0.0, direction="cross")
 
 
 def test_decreasing_axis_uses_slope_direction(tmp_path):
@@ -158,9 +158,9 @@ def test_decreasing_axis_uses_slope_direction(tmp_path):
         tmp_path, [(3.0, 0.0), (2.0, 1.0), (1.0, 2.0), (0.0, 3.0)]
     )
     assert series.value_at(1.5) == 1.5
-    assert series.through(1.5, direction="fall") == 1.5
+    assert series.event(1.5, direction="fall") == 1.5
     with pytest.raises(NoEventError):
-        series.through(1.5, direction="rise")
+        series.event(1.5, direction="rise")
 
 
 def test_measurement_failures_are_value_errors(tmp_path):
@@ -168,12 +168,12 @@ def test_measurement_failures_are_value_errors(tmp_path):
     with pytest.raises(ValueError, match="strictly monotonic"):
         crooked.value_at(0.5)
     with pytest.raises(ValueError, match="strictly monotonic"):
-        crooked.through(0.5)
+        crooked.event(0.5)
     empty_path = _write(tmp_path, _ascii([]), name="empty.raw")
     empty = waveform_tools.parse(empty_path).plot(0).variable("v(out)")
-    assert empty.through_all(0.5) == []
+    assert empty.all_events(0.5) == []
     with pytest.raises(NoEventError):
-        empty.through(0.5)
+        empty.event(0.5)
     with pytest.raises(ValueError):
         empty.value_at(0.0)
     with pytest.raises(ValueError):
@@ -188,7 +188,7 @@ def test_binary_matches_ascii_answers(tmp_path):
     series = waveform_tools.parse(path).plot(0).variable("v(out)")
     assert series.values() == [0.0, 1.0, 0.0, 1.0]
     assert series.value_at(0.5) == 0.5
-    assert series.through_all(0.5, direction="cross") == [0.5, 1.5, 2.5]
+    assert series.all_events(0.5, direction="cross") == [0.5, 1.5, 2.5]
 
 
 COMPLEX = """Title: ac
@@ -216,11 +216,11 @@ def test_complex_values_and_magnitude(tmp_path):
     with pytest.raises(ValueError, match="complex"):
         series.minimum()
     with pytest.raises(ValueError, match="complex"):
-        series.through(2.5)
+        series.event(2.5)
     magnitude = series.magnitude()
     assert magnitude.values() == [5.0, 0.0]
     assert magnitude.name == "v(out)"
-    assert magnitude.through(2.5, direction="fall") == 1.5
+    assert magnitude.event(2.5, direction="fall") == 1.5
 
 
 def test_real_magnitude_raises_and_complex_axis_imag(tmp_path):
@@ -329,7 +329,7 @@ def test_header_tolerance(tmp_path):
     series = waveform_tools.parse(_write(tmp_path, text)).plot(0).variable(
         "v(out)"
     )
-    assert series.through(0.5, direction="rise") == 0.5
+    assert series.event(0.5, direction="rise") == 0.5
 
 
 def test_cli_summary_variables_measure(tmp_path):
@@ -358,7 +358,7 @@ def test_cli_summary_variables_measure(tmp_path):
             "measure",
             str(path),
             "v(out)",
-            "--through",
+            "--event",
             "0.5",
             "--direction",
             "rise",
@@ -383,7 +383,7 @@ def test_cli_measure_failures(tmp_path):
             "measure",
             str(path),
             "v(out)",
-            "--through",
+            "--event",
             "0.5",
             "--direction",
             "rise",
@@ -460,12 +460,12 @@ def test_ngspice_ascii_transient_collateral():
         5 * (1 - math.exp(-1)), abs=0.02
     )
     assert series.last() == pytest.approx(5 * (1 - math.exp(-5)), abs=0.01)
-    crossing = series.through(
+    crossing = series.event(
         5 * (1 - math.exp(-1)), direction="rise"
     )
     assert crossing == pytest.approx(1e-3, abs=2e-4)
     with pytest.raises(NoEventError):
-        series.through(2.5, direction="fall")
+        series.event(2.5, direction="fall")
 
 
 def test_ngspice_binary_matches_ascii_collateral():
@@ -485,11 +485,11 @@ def test_ngspice_binary_matches_ascii_collateral():
     assert binary_series.values() == pytest.approx(
         ascii_series.values(), rel=1e-9, abs=1e-12
     )
-    assert binary_series.through(2.5, direction="rise") == pytest.approx(
-        ascii_series.through(2.5, direction="rise"), rel=1e-6
+    assert binary_series.event(2.5, direction="rise") == pytest.approx(
+        ascii_series.event(2.5, direction="rise"), rel=1e-6
     )
     # Analytic crossing of 2.5 V: t = -1ms * ln(1 - 2.5/5).
-    assert binary_series.through(2.5, direction="rise") == pytest.approx(
+    assert binary_series.event(2.5, direction="rise") == pytest.approx(
         -1e-3 * math.log(0.5), abs=2e-4
     )
 
@@ -511,13 +511,13 @@ def test_ngspice_ac_complex_collateral():
     assert series.axis_values()[0] == pytest.approx(10.0)
     assert series.axis_values()[-1] == pytest.approx(100000.0)
     with pytest.raises(ValueError, match="complex"):
-        series.through(0.5)
+        series.event(0.5)
     magnitude = series.magnitude()
     assert magnitude.values()[0] == pytest.approx(1.0, abs=0.01)
     assert magnitude.values()[-1] == pytest.approx(0.0, abs=0.01)
     assert magnitude.minimum() == pytest.approx(magnitude.values()[-1])
     # -3 dB crossing near the 159 Hz corner (1k, 1u), coarse decade grid.
-    crossing = magnitude.through(0.7071, direction="fall")
+    crossing = magnitude.event(0.7071, direction="fall")
     assert 100.0 < crossing < 260.0
     input_mag = plot.variable("v(in)").magnitude()
     assert input_mag.values()[0] == pytest.approx(1.0, abs=0.01)

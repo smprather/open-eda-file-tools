@@ -620,19 +620,37 @@ docs/waveform/       reference notes (sources referenced, not copied)
   either direction). For a complex plot the axis is the real parts of
   the first variable, and any nonzero axis imaginary part makes
   measurements raise rather than be silently ignored.
-- **`through` is one measurement with direction and window.**
-  `through(threshold, direction="cross", start=None, stop=None)` finds
+- **`event` is one measurement with direction and window.**
+  `event(threshold, direction="cross", start=None, stop=None)` finds
   the first sign change of `value - threshold` in the window;
-  `through_all` returns every one in file point order. Direction is
+  `all_events` returns every one in file point order. Direction is
   the slope dy/dx (`"rise"` / `"fall"` / `"cross"`), so it stays
   correct on a decreasing axis. Exact threshold hits count once;
   flat runs and tangent touches are not crossings. `value_at` never
   clamps or extrapolates.
-- **No-event is typed, not a silent None.** Core `through` returns
+- **No-event is typed, not a silent None.** Core `event` returns
   `Ok(None)` for no event and `Err` when the search cannot be made.
   Python maps `None` to `waveform_tools.NoEventError`, a `LookupError`
-  subclass (not `ValueError`); `through_all` returns `[]`. The CLI
+  subclass (not `ValueError`); `all_events` returns `[]`. The CLI
   fails non-zero with no traceback. Never print a guessed position.
+- **The Signal layer composes in Python.** `waveform_tools/measure.py`
+  wraps series as piecewise-linear `Signal`s with SPICE `.MEAS`
+  vocabulary: `Window` replaces `FROM`/`TO`, `nth` replaces
+  `RISE=n`, and results are typed records (`Crossing`,
+  `Extremum`, `Bandwidth`). `average` is the trapezoidal
+  integral over the window divided by its width, never a sample
+  mean. `signals(plot, kind=...)` filters by the as-written kind
+  case-insensitively. Operators are the expression language;
+  there is no string evaluator. `phase` is per-point with no
+  unwrapping.
+- **`abs` and `magnitude` insert virtual axis points.** Sample-wise
+  `abs` hides the zero dip between sign-changing samples and
+  corrupts minima, averages, and events downstream. `abs`
+  inserts the interpolated root and `magnitude` inserts each
+  complex segment's closest-approach point. Refined axes
+  resample exactly under the piecewise-linear model, so
+  expression arithmetic still composes. Other nonlinear
+  transforms stay sample-wise between points.
 - **Duplicates are kept, lookup returns the last match.** Plot and
   variable lists keep every duplicate in file order; `plot(name)` and
   `variable(name)` return the last match, as `spice_tools.subckt()`

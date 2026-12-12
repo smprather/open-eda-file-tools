@@ -38,7 +38,7 @@ the input format or backend still use the filename to select the parser.
 | Limit CPU use of the native readers | `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
 | Inspect SPICE netlist structure (title, subckts, instances) | `spice_tools.parse(path, dialect="auto")` / `spice-tools summary|subckts|instances FILE` | Structural placeholder only: no hierarchy, includes, expressions, or connectivity | `SpiceFile` / TSV |
-| Read nutmeg simulation output and measure series | `waveform_tools.parse(path)` / `waveform-tools summary|variables|measure FILE` | `series.through(threshold, direction="cross", start=, stop=)`; no event raises `NoEventError` (a `LookupError`), other failures `ValueError` | `NutmegFile` / key-value lines |
+| Read nutmeg simulation output and measure series | `waveform_tools.parse(path)` / `waveform-tools summary|variables|measure FILE` | `series.event(threshold, direction="cross", start=, stop=)`; no event raises `NoEventError` (a `LookupError`), other failures `ValueError` | `NutmegFile` / key-value lines |
 
 ---
 
@@ -759,10 +759,10 @@ series.name / series.kind / series.axis_name -> str     # properties
 series.values() -> list[float | complex]                # point order, as written
 series.axis_values() -> list[float]                     # first variable (real parts if complex)
 series.value_at(x: float) -> float | complex            # linear interpolation; outside axis -> ValueError
-series.through(threshold, direction="cross", start=None, stop=None) -> float
+series.event(threshold, direction="cross", start=None, stop=None) -> float
 # first crossing in [start, stop]; direction "rise"|"fall"|"cross" (slope dy/dx).
 # No event -> waveform_tools.NoEventError (subclass of LookupError, not ValueError).
-series.through_all(threshold, direction="cross", start=None, stop=None) -> list[float]
+series.all_events(threshold, direction="cross", start=None, stop=None) -> list[float]
 # every crossing in file point order; [] when none (never raises for no-event).
 series.minimum() / series.maximum() -> float            # real series only
 series.first() / series.last() -> float | complex       # as written
@@ -772,9 +772,32 @@ series.magnitude() -> NutmegSeries                      # complex series only
 # flat-on-threshold and tangent touches are not crossings.
 # Axis must be finite and strictly monotonic; complex axis uses real parts
 # and any nonzero imaginary part -> ValueError. Unknown direction -> ValueError.
+#
+# --- waveform_tools.measure: Signal layer (SPICE .MEAS vocabulary) ---
+# Window(start=None, stop=None) inclusive; None = axis extent; Window.between(a, b).
+# Crossing(x, threshold, direction) / Extremum(x, value) / Bandwidth(low, high, width, level_db).
+# Report: record(name, value) / get / [] / as_dict / items (KeyError if absent).
+# sig = get_signal(plot, name) -> Signal  # KeyError if absent; as_signal(series) also exists
+# signals(plot, kind=None) -> list[Signal]  # file order; kind matches case-insensitively
+# sig.name / sig.axis_name / sig.kind; sig.values() / sig.axis_values() / len(sig)
+# sig[x] -> value_at(x); sig[window] -> slice(window)  # Signal; bad key -> TypeError
+# sig + - * / other Signal|float (same axis range; refined axes resample exactly; real/complex mix -> ValueError)
+# transforms -> Signal: abs() (virtual zero points), magnitude() (virtual closest-approach),
+#   phase(degrees=True) per-point no unwrap, real(), imag(), db(power=False), derivative(), cumulative_integral()
+# stats(window=None) real only: average/integral/rms/stdev trapezoid edge-interpolated (zero-width -> ValueError),
+#   median (sample), minimum_in/maximum_in -> Extremum, peak_to_peak, peak() = maximum_in
+# events real only: crossings(t, direction="cross", window=None) -> list[Crossing]; all_events = alias
+#   event(t, ..., nth=1) -> Crossing (NoEventError if absent); event_after(t, x, ...) axis-value >= x filter
+# timing: rise_time/fall_time(window, low=0.1, high=0.9), pulse_width(s)(t, direction="rise"),
+#   period(s)(t, direction="rise"), duty_cycle(t, window); delay(src, dst, threshold, ...), delay_between(c1, c2)
+# frequency: bandwidth(level_db=-3.0, window=None) -> Bandwidth (NoEventError if a side never falls), gain_db_at(x)
+# crossing_between(a, b, ...) / crossings_between(a, b, ...) -> difference-zero crossings
+# module functions mirror methods: average/integral/rms/deriv_at/bandwidth/gain_db_at/crossings/all_events/
+#   event/rise_time/fall_time/pulse_width(s)/period(s)/duty_cycle(signal, ...)
+# units: ns/us/ms/hz/khz/mhz/ghz(value) -> float (input scaling only; file units stay canonical)
 # CLI: waveform-tools summary FILE
 #      waveform-tools variables FILE [--plot INDEX_OR_NAME]
-#      waveform-tools measure FILE VARIABLE [--plot S] (--at X | --through T [--direction D] [--from X] [--to Y] | --min | --max)
+#      waveform-tools measure FILE VARIABLE [--plot S] (--at X | --event T [--direction D] [--from X] [--to Y] | --min | --max)
 # Multi-plot files need --plot for variables/measure (integer tried before name).
 ```
 

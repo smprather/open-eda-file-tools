@@ -32,7 +32,7 @@ circuit.
 *END                   // End of NET section
 ```
 
-For more details about the SPEF, please refer to the [SPEF format]. The following [example.cpp](doc/example.cpp) shows how to read and parse a SPEF:
+For more details about the SPEF, please refer to the [SPEF format]. The following `example.cpp` shows how to read and parse a SPEF:
 
 ```cpp
 #include <parser-spef.hpp>   // Parser-SPEF is header-only
@@ -60,7 +60,7 @@ You only need a C++ compiler with C++17 support to compile Parser-SPEF.
 
 Parser-SPEF is extremely easy to use and understand. Once the parser succeeds, you can retrieve
 pretty much all required data in the structs `Spef`, `Port`, and `Net`, which are defined
-in [parser-spef.hpp](./parser-spef.hpp).
+in `parser-spef.hpp`.
 
 ## Struct Spef 
 

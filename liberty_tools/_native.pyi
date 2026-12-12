@@ -580,14 +580,14 @@ class NutmegSeries:
     def values(self) -> list[float | complex]: ...
     def axis_values(self) -> list[float]: ...
     def value_at(self, x: float) -> float | complex: ...
-    def through(
+    def event(
         self,
         threshold: float,
         direction: str = "cross",
         start: float | None = None,
         stop: float | None = None,
     ) -> float: ...
-    def through_all(
+    def all_events(
         self,
         threshold: float,
         direction: str = "cross",

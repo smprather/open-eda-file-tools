@@ -5,8 +5,8 @@
 //! or complex plots, with every plot in the file kept in order. Values
 //! stay exactly as written; nothing is resampled or evaluated.
 //!
-//! Measurements (`value_at`, `through`, extrema) never clamp,
-//! extrapolate, or guess. A singular `through` that finds no event
+//! Measurements (`value_at`, `event`, extrema) never clamp,
+//! extrapolate, or guess. A singular `event` that finds no event
 //! returns `Ok(None)` here; the Python binding maps that to its typed
 //! `NoEventError`. `Err` always means the measurement cannot be made.
 
@@ -14,7 +14,7 @@ use std::path::Path;
 
 use crate::Error;
 
-/// Direction of a threshold pass for [`Series::through`].
+/// Direction of a threshold pass for [`Series::event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     /// The value increases as the axis increases.
@@ -533,14 +533,14 @@ impl Series {
     /// measured answer, distinct from `Err`, which means the search
     /// itself cannot be made. The Python binding maps `None` to its
     /// typed `NoEventError`.
-    pub fn through(
+    pub fn event(
         &self,
         threshold: f64,
         direction: Direction,
         start: Option<f64>,
         stop: Option<f64>,
     ) -> Result<Option<f64>, Error> {
-        let mut found = self.through_all(threshold, direction, start, stop)?;
+        let mut found = self.all_events(threshold, direction, start, stop)?;
         if found.is_empty() {
             Ok(None)
         } else {
@@ -558,7 +558,7 @@ impl Series {
     /// have opposite signs. Flat runs, tangent touches, and endpoint
     /// hits with no sign change are not crossings. Direction is the
     /// sign of the slope dy/dx.
-    pub fn through_all(
+    pub fn all_events(
         &self,
         threshold: f64,
         direction: Direction,
@@ -573,7 +573,7 @@ impl Series {
                 )));
             }
         }
-        let values = self.real_values("through")?;
+        let values = self.real_values("event")?;
         self.check_axis()?;
         if !threshold.is_finite() {
             return Err(message(format!(
@@ -1107,7 +1107,7 @@ Binary:
         assert_eq!(series.axis_values(), &[0.0, 1.0e-6]);
         assert_eq!(series.value_at(0.5e-6).unwrap(), Sample::Real(3.0));
         assert_eq!(
-            series.through(3.0, Direction::Rise, None, None).unwrap(),
+            series.event(3.0, Direction::Rise, None, None).unwrap(),
             Some(0.5e-6)
         );
     }
@@ -1137,7 +1137,7 @@ Values:
         assert_eq!(mag.minimum().unwrap(), 0.0);
         assert_eq!(mag.maximum().unwrap(), 5.0);
         assert_eq!(
-            mag.through(2.5, Direction::Fall, None, None).unwrap(),
+            mag.event(2.5, Direction::Fall, None, None).unwrap(),
             Some(1.5)
         );
     }
@@ -1190,33 +1190,31 @@ Values:
     }
 
     #[test]
-    fn through_cross_rise_fall_and_window() {
+    fn event_cross_rise_fall_and_window() {
         let series = make_series(vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 1.0, 0.0, 1.0]);
         assert_eq!(
             series
-                .through_all(0.5, Direction::Cross, None, None)
+                .all_events(0.5, Direction::Cross, None, None)
                 .unwrap(),
             vec![0.5, 1.5, 2.5]
         );
         assert_eq!(
-            series.through(0.5, Direction::Rise, None, None).unwrap(),
+            series.event(0.5, Direction::Rise, None, None).unwrap(),
             Some(0.5)
         );
         assert_eq!(
-            series
-                .through(0.5, Direction::Fall, Some(1.0), None)
-                .unwrap(),
+            series.event(0.5, Direction::Fall, Some(1.0), None).unwrap(),
             Some(1.5)
         );
         assert_eq!(
             series
-                .through(0.5, Direction::Rise, Some(1.0), Some(2.0))
+                .event(0.5, Direction::Rise, Some(1.0), Some(2.0))
                 .unwrap(),
             None
         );
         assert!(
             series
-                .through(0.5, Direction::Cross, Some(2.0), Some(1.0))
+                .event(0.5, Direction::Cross, Some(2.0), Some(1.0))
                 .is_err()
         );
     }
@@ -1225,25 +1223,25 @@ Values:
     fn crossing_endpoint_rules() {
         let exact = make_series(vec![0.0, 1.0, 2.0], vec![-1.0, 0.0, 1.0]);
         assert_eq!(
-            exact.through_all(0.0, Direction::Rise, None, None).unwrap(),
+            exact.all_events(0.0, Direction::Rise, None, None).unwrap(),
             vec![1.0]
         );
         let flat = make_series(vec![0.0, 1.0, 2.0, 3.0], vec![-1.0, 0.0, 0.0, 1.0]);
         assert_eq!(
-            flat.through_all(0.0, Direction::Cross, None, None).unwrap(),
+            flat.all_events(0.0, Direction::Cross, None, None).unwrap(),
             vec![1.0]
         );
         let tangent = make_series(vec![0.0, 1.0, 2.0], vec![-1.0, 0.0, -1.0]);
         assert_eq!(
             tangent
-                .through_all(0.0, Direction::Cross, None, None)
+                .all_events(0.0, Direction::Cross, None, None)
                 .unwrap(),
             Vec::<f64>::new()
         );
         let first_point = make_series(vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 2.0]);
         assert_eq!(
             first_point
-                .through_all(0.0, Direction::Cross, None, None)
+                .all_events(0.0, Direction::Cross, None, None)
                 .unwrap(),
             Vec::<f64>::new()
         );
@@ -1254,11 +1252,11 @@ Values:
         let series = make_series(vec![3.0, 2.0, 1.0, 0.0], vec![0.0, 1.0, 2.0, 3.0]);
         assert_eq!(series.value_at(1.5).unwrap(), Sample::Real(1.5));
         assert_eq!(
-            series.through(1.5, Direction::Fall, None, None).unwrap(),
+            series.event(1.5, Direction::Fall, None, None).unwrap(),
             Some(1.5)
         );
         assert_eq!(
-            series.through(1.5, Direction::Rise, None, None).unwrap(),
+            series.event(1.5, Direction::Rise, None, None).unwrap(),
             None
         );
     }
@@ -1267,16 +1265,14 @@ Values:
     fn measurement_failures_are_errors() {
         let crooked = make_series(vec![0.0, 2.0, 1.0], vec![0.0, 1.0, 2.0]);
         assert!(crooked.value_at(0.5).is_err());
-        assert!(crooked.through(0.5, Direction::Cross, None, None).is_err());
+        assert!(crooked.event(0.5, Direction::Cross, None, None).is_err());
         let empty = make_series(Vec::new(), Vec::new());
         assert_eq!(
-            empty
-                .through_all(0.5, Direction::Cross, None, None)
-                .unwrap(),
+            empty.all_events(0.5, Direction::Cross, None, None).unwrap(),
             Vec::<f64>::new()
         );
         assert_eq!(
-            empty.through(0.5, Direction::Cross, None, None).unwrap(),
+            empty.event(0.5, Direction::Cross, None, None).unwrap(),
             None
         );
         assert!(empty.value_at(0.0).is_err());

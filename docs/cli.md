@@ -226,13 +226,13 @@ connectivity). See [`docs/spice.md`](spice.md).
 ```bash
 waveform-tools summary FILE
 waveform-tools variables FILE [--plot INDEX_OR_NAME]
-waveform-tools measure FILE VARIABLE [--plot S] [--at X | --through T [--direction rise|fall|cross] [--from X] [--to Y] | --min | --max]
+waveform-tools measure FILE VARIABLE [--plot S] [--at X | --event T [--direction rise|fall|cross] [--from X] [--to Y] | --min | --max]
 ```
 
 Nutmeg (ngspice raw) simulation output. See [`docs/waveform.md`](waveform.md).
 
 - `summary` prints `file`, `title`, `plots`, and one `plot[i]:` line per plot with name, `flags=`, `variables=`, and `points=`.
 - `variables` prints TSV `index`, `name`, `type` for the selected plot.
-- `measure` requires exactly one of `--at`, `--through`, `--min`, or `--max`. `--through` searches the `[--from, --to]` window (axis ends by default) for the first crossing in `--direction` (default `cross`, either slope) and prints `crossing: <axis value>`.
+- `measure` requires exactly one of `--at`, `--event`, `--min`, or `--max`. `--event` searches the `[--from, --to]` window (axis ends by default) for the first crossing in `--direction` (default `cross`, either slope) and prints `crossing: <axis value>`.
 - `--plot` accepts an integer index (tried first) or a plot name. Multi-plot files require it for `variables` and `measure`; a single-plot file needs none.
-- A `--through` with no event in the window, an unknown plot or variable, an out-of-range `--at`, and malformed files exit 1 with a one-line `Error:` message, no traceback. No-event is a failure, never a printed guess.
+- An `--event` with no event in the window, an unknown plot or variable, an out-of-range `--at`, and malformed files exit 1 with a one-line `Error:` message, no traceback. No-event is a failure, never a printed guess.

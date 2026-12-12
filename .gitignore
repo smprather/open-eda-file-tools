@@ -22,6 +22,9 @@ var/
 wheels/
 share/python-wheels/
 *.egg-info/
+
+# MkDocs build output
+site/
 .installed.cfg
 *.egg
 MANIFEST

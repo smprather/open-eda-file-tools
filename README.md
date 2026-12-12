@@ -171,13 +171,13 @@ builds need no crates.io index.
 ```bash
 waveform-tools summary sim.raw                    # title, plots, variables, points
 waveform-tools variables sim.raw                  # TSV of variables in the plot
-waveform-tools measure sim.raw v(out) --through 0.9 --direction rise --from 1e-6
+waveform-tools measure sim.raw v(out) --event 0.9 --direction rise --from 1e-6
 ```
 
 Nutmeg is ngspice simulation output: variable values against time or
 frequency, in ASCII or binary plots, real or complex. Measurements
 answer value-at-position and threshold-crossing questions directly
-from the series (`series.value_at(x)`, `series.through(threshold,
+from the series (`series.value_at(x)`, `series.event(threshold,
 direction=..., start=..., stop=...)`).
 
 ### Putting them together

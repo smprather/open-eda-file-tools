@@ -106,17 +106,17 @@ def variables(file: Path, selector: str | None) -> None:
 )
 @click.option("--at", "at", type=float, help="value_at this axis position.")
 @click.option(
-    "--through",
-    "through",
+    "--event",
+    "event",
     type=float,
-    help="first crossing of this threshold value.",
+    help="first event: crossing of this threshold value.",
 )
 @click.option(
     "--direction",
     type=DIRECTION,
     default="cross",
     show_default=True,
-    help="crossing direction for --through.",
+    help="crossing direction for --event.",
 )
 @click.option("--from", "start", type=float, help="window start on the axis.")
 @click.option("--to", "stop", type=float, help="window stop on the axis.")
@@ -127,7 +127,7 @@ def measure(
     variable: str,
     selector: str | None,
     at: float | None,
-    through: float | None,
+    event: float | None,
     direction: str,
     start: float | None,
     stop: float | None,
@@ -138,13 +138,13 @@ def measure(
     crossing, or an extremum. Exactly one measure option is required."""
     chosen = (
         (at is not None)
-        + (through is not None)
+        + (event is not None)
         + bool(want_min)
         + bool(want_max)
     )
     if chosen != 1:
         raise click.ClickException(
-            "exactly one of --at, --through, --min, --max is required"
+            "exactly one of --at, --event, --min, --max is required"
         )
     waveform = _parse_or_fail(file)
     plot = _select_plot(waveform, selector)
@@ -157,14 +157,14 @@ def measure(
         if at is not None:
             click.echo(f"at: {at}")
             click.echo(f"value: {series.value_at(at)}")
-        elif through is not None:
-            click.echo(f"threshold: {through}")
+        elif event is not None:
+            click.echo(f"threshold: {event}")
             if start is not None:
                 click.echo(f"from: {start}")
             if stop is not None:
                 click.echo(f"to: {stop}")
-            found = series.through(
-                through, direction=direction, start=start, stop=stop
+            found = series.event(
+                event, direction=direction, start=start, stop=stop
             )
             click.echo(f"direction: {direction}")
             click.echo(f"crossing: {found}")
