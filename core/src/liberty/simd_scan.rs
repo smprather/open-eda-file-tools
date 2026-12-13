@@ -31,11 +31,11 @@ use super::{
 // 1. Fast 4-lane striped source hash (sequential or parallel over 256 KiB chunks)
 // ---------------------------------------------------------------------------
 
-const HASH_CHUNK_BYTES: usize = 256 * 1024;
+pub(super) const HASH_CHUNK_BYTES: usize = 256 * 1024;
 const HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[inline]
-fn hash_chunk_4lane(chunk: &[u8]) -> u64 {
+pub(super) fn hash_chunk_4lane(chunk: &[u8]) -> u64 {
     let mut h0: u64 = FNV_OFFSET ^ 0x243f_6a88_85a3_08d3;
     let mut h1: u64 = FNV_OFFSET ^ 0x1319_8a2e_0370_7344;
     let mut h2: u64 = FNV_OFFSET ^ 0xa409_3822_299f_31d0;
@@ -1083,12 +1083,16 @@ fn parse_float_parens_fast(full: &[u8], mut pos: usize, limit: usize) -> Option<
 }
 
 #[inline(always)]
-fn is_fast_ident_byte(b: u8) -> bool {
+pub(super) fn is_fast_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 #[inline(always)]
-fn scan_simple_token_fast(full: &[u8], pos: usize, limit: usize) -> Option<(&[u8], usize)> {
+pub(super) fn scan_simple_token_fast(
+    full: &[u8],
+    pos: usize,
+    limit: usize,
+) -> Option<(&[u8], usize)> {
     if pos >= limit {
         return None;
     }

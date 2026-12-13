@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 mod clock_roles;
+mod gzip_pipe;
 mod simd_scan;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
 
@@ -948,11 +949,29 @@ pub fn parse_file_document(
     skip_tables: bool,
 ) -> Result<Document, ParseLoadError> {
     let parallel = crate::threads::budget() > 1;
-    let data = read_to_memory(Path::new(path)).map_err(ParseLoadError::Io)?;
-    let mut document = parse_slice_document(&data, filter, skip_tables, parallel)
-        .map_err(ParseLoadError::Parse)?;
-    document.source_path = Some(path.to_string());
-    Ok(document)
+    let file_path = Path::new(path);
+    match read_file_classified(file_path).map_err(ParseLoadError::Io)? {
+        LoadedFile::Gzip(compressed) => {
+            if parallel
+                && let Some(mut document) =
+                    gzip_pipe::try_parse_gzip_pipelined(&compressed, filter.as_ref(), skip_tables)?
+            {
+                document.source_path = Some(path.to_string());
+                return Ok(document);
+            }
+            let data = gzip_pipe::decompress_gzip_slice(&compressed).map_err(ParseLoadError::Io)?;
+            let mut document = parse_slice_document(&data, filter, skip_tables, parallel)
+                .map_err(ParseLoadError::Parse)?;
+            document.source_path = Some(path.to_string());
+            Ok(document)
+        }
+        LoadedFile::Plain(data) => {
+            let mut document = parse_slice_document(&data, filter, skip_tables, parallel)
+                .map_err(ParseLoadError::Parse)?;
+            document.source_path = Some(path.to_string());
+            Ok(document)
+        }
+    }
 }
 
 fn parse_slice_document(
@@ -1726,11 +1745,19 @@ fn open_input_path(path: &Path) -> io::Result<Box<dyn Read>> {
 // at a time instead of parsing the entire file up front. The scanner is lexer-
 // faithful about strings/comments but does *not* build any AST.
 
-pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
+enum LoadedFile {
+    Plain(Vec<u8>),
+    Gzip(Vec<u8>),
+}
+
+/// Read `path` into memory, distinguishing local gzip files (returned still
+/// compressed so `parse_file_document` can run the streaming gunzip -> parallel
+/// cell pipeline or parallel BGZF decoder) from plain / custom-opener files.
+fn read_file_classified(path: &Path) -> io::Result<LoadedFile> {
     if let Some(mut reader) = crate::input::open_custom(path)? {
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf)?;
-        return Ok(buf);
+        return Ok(LoadedFile::Plain(buf));
     }
     let mut file = File::open(path)?;
     let meta = file.metadata().ok();
@@ -1747,13 +1774,10 @@ pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
         }
     }
     if crate::input::has_gzip_magic(&header[..header_len]) {
-        let input = io::Cursor::new(header)
-            .take(header_len as u64)
-            .chain(io::BufReader::with_capacity(128 * 1024, file));
-        let mut decoder = flate2::bufread::MultiGzDecoder::new(input);
-        let mut buf = Vec::with_capacity(file_len.saturating_mul(4).min(64 * 1024 * 1024));
-        decoder.read_to_end(&mut buf)?;
-        Ok(buf)
+        let mut compressed = Vec::with_capacity(file_len.saturating_add(1).max(header_len));
+        compressed.extend_from_slice(&header[..header_len]);
+        file.read_to_end(&mut compressed)?;
+        Ok(LoadedFile::Gzip(compressed))
     } else {
         #[cfg(unix)]
         {
@@ -1793,7 +1817,7 @@ pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
                     total += res?;
                 }
                 buf.truncate(total);
-                return Ok(buf);
+                return Ok(LoadedFile::Plain(buf));
             }
         }
         // +1 spare byte prevents `read_to_end` from growing/reallocating the
@@ -1801,7 +1825,14 @@ pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(file_len.saturating_add(1).max(header_len));
         buf.extend_from_slice(&header[..header_len]);
         file.read_to_end(&mut buf)?;
-        Ok(buf)
+        Ok(LoadedFile::Plain(buf))
+    }
+}
+
+pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
+    match read_file_classified(path)? {
+        LoadedFile::Plain(buf) => Ok(buf),
+        LoadedFile::Gzip(compressed) => gzip_pipe::decompress_gzip_slice(&compressed),
     }
 }
 
