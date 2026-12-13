@@ -618,13 +618,20 @@ pin.use -> str | None                                   # lowercase: "signal", "
 pin.ports() -> list[lef_tools.LefPort]
 
 port.rects() -> list[lef_tools.LefRect]
-port.has_unsupported_geometry -> bool                   # True when POLYGON/PATH/VIA encountered
+port.polygons() -> list[lef_tools.LefPolygon]
+port.layers() -> list[str]                              # rect layers, then polygon layers, each once
+port.has_unsupported_geometry -> bool                   # True when PATH/VIA/ITERATE encountered
 
 rect.layer -> str
 rect.x0_microns -> float                                # normalized so x0 <= x1, y0 <= y1
 rect.y0_microns -> float
 rect.x1_microns -> float
 rect.y1_microns -> float
+
+polygon.layer -> str
+polygon.mask -> int | None
+polygon.bbox -> tuple[float, float, float, float]       # x0, y0, x1, y1 in microns
+polygon.points -> list[tuple[float, float]]             # vertices in microns, declaration order
 
 layer.name -> str
 layer.kind -> str                                      # ROUTING, CUT, MASTERSLICE, OVERLAP, IMPLANT, or raw TYPE
@@ -644,6 +651,7 @@ layer.thickness_um -> float | None
 layer.spacing_table -> lef_tools.LefSpacingTable | None   # PARALLELRUNLENGTH
 layer.unsupported_spacing_tables -> list[str]            # e.g. INFLUENCE, TWOWIDTHS
 layer.minimum_cut_rules -> list[lef_tools.LefMinimumCutRule]
+layer.cut_classes -> list[lef_tools.LefCutClass]          # LEF58_CUTCLASS sizes, declaration order
 layer.min_spacing(width_um: float, parallel_run_um: float) -> float | None
 layer.min_cuts(width_um: float) -> int
 
@@ -653,6 +661,9 @@ rule.num_cuts -> int
 rule.width_um -> float
 rule.within_um, rule.length_um, rule.length_within_um -> float | None
 rule.direction -> str | None                            # FROMABOVE or FROMBELOW
+cutclass.name -> str
+cutclass.width_um -> float                              # microns
+cutclass.length_um -> float | None                      # microns, None when LENGTH is absent
 
 via.name -> str
 via.is_default -> bool
@@ -1213,7 +1224,11 @@ are in `spacing_table`, `unsupported_spacing_tables`, and `minimum_cut_rules`.
 `lef58_type: Option<String>` contains the uppercase subtype from a quoted
 `LEF58_TYPE` property. A
 passivation opening has `Some("PASSIVATION")` and retains `LayerKind::Cut`
-and its normal `cut_order`.
+and its normal `cut_order`. The subtype is read from the first `TYPE`
+statement, so multi-statement quoted values and a missing space before `;`
+still parse. `cut_classes: Vec<CutClassData>` holds each quoted
+`LEF58_CUTCLASS` entry (`name`, `width_um`, and optional `length_um`) in
+declaration order.
 
 ### Physical layout and power distribution
 

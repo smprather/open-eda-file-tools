@@ -338,7 +338,7 @@ END LIBRARY
     lib = parse_lef(path)
     macro = lib.macro("M")
 
-    for name in ("POLY", "PTH", "V"):
+    for name in ("PTH", "V"):
         port = macro.pin(name).ports()[0]
         assert port.has_unsupported_geometry is True
         rects = port.rects()
@@ -348,16 +348,107 @@ END LIBRARY
         assert rects[0].x1_microns == pytest.approx(1.0)
         assert rects[0].y1_microns == pytest.approx(1.0)
 
+    poly_port = macro.pin("POLY").ports()[0]
+    assert poly_port.has_unsupported_geometry is False
+    assert len(poly_port.rects()) == 1
+    assert len(poly_port.polygons()) == 1
+    assert poly_port.polygons()[0].layer == "li1"
+    assert poly_port.polygons()[0].bbox == (0.0, 0.0, 1.0, 1.0)
+    assert poly_port.polygons()[0].points == [
+        (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+    ]
+    assert poly_port.layers() == ["li1"]
+
     only_unsup = macro.pin("ONLY_UNSUP").ports()
     assert len(only_unsup) == 1
-    assert only_unsup[0].has_unsupported_geometry is True
+    assert only_unsup[0].has_unsupported_geometry is False
     assert only_unsup[0].rects() == []
+    assert len(only_unsup[0].polygons()) == 1
 
     assert macro.pin("NO_PORT").ports() == []
 
     clean_port = macro.pin("CLEAN").ports()[0]
     assert clean_port.has_unsupported_geometry is False
     assert len(clean_port.rects()) == 1
+
+
+def test_port_polygons_mask_paren_points_and_routing_filter(tmp_path):
+    path = write_lef(
+        tmp_path,
+        "poly.lef",
+        """\
+VERSION 5.8 ;
+LAYER M1 TYPE ROUTING ; END M1
+LAYER Via1 TYPE CUT ; END Via1
+MACRO M
+  SIZE 5 BY 5 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+      POLYGON MASK 3 ( 0 0 ) ( 2 0 ) ( 1 1 ) ;
+      LAYER Via1 ;
+      RECT 0.5 0.5 1 1 ;
+      LAYER M1 ;
+      RECT 0 0 2 1 ;
+    END
+  END A
+END M
+END LIBRARY
+""",
+    )
+    library = parse_lef(path)
+    port = library.macro("M").pin("A").ports()[0]
+    polygons = port.polygons()
+    assert len(polygons) == 1
+    assert polygons[0].layer == "M1"
+    assert polygons[0].mask == 3
+    assert polygons[0].bbox == (0.0, 0.0, 2.0, 1.0)
+    assert polygons[0].points == [(0.0, 0.0), (2.0, 0.0), (1.0, 1.0)]
+    assert port.has_unsupported_geometry is False
+    # Rect layers come first, then polygon layers, each listed once.
+    assert port.layers() == ["Via1", "M1"]
+    routing = [
+        polygon
+        for polygon in polygons
+        if library.layer(polygon.layer).kind == "ROUTING"
+    ]
+    assert [polygon.layer for polygon in routing] == ["M1"]
+    assert library.layer("Via1").kind == "CUT"
+
+
+def test_lef58_cutclasses_and_multi_statement_type(tmp_path):
+    path = write_lef(
+        tmp_path,
+        "cutclass.lef",
+        """\
+VERSION 5.8 ;
+LAYER Via1
+  TYPE CUT ;
+  PROPERTY LEF58_CUTCLASS "CUTCLASS SMALL WIDTH 0.04 LENGTH 0.06 ; CUTCLASS LARGE WIDTH 0.08;" ;
+END Via1
+LAYER BackSide
+  TYPE ROUTING ;
+  PROPERTY LEF58_TYPE "TYPE BACKSIDE; SPACING 1 ;" ;
+END BackSide
+LAYER Bump
+  TYPE ROUTING ;
+  PROPERTY LEF58_TYPE "TYPE BUMP;" ;
+END Bump
+LAYER M1 TYPE ROUTING ; END M1
+END LIBRARY
+""",
+    )
+    library = parse_lef(path, macros=[])
+    via = library.layer("Via1")
+    assert [(item.name, item.width_um, item.length_um) for item in via.cut_classes] == [
+        ("SMALL", pytest.approx(0.04), pytest.approx(0.06)),
+        ("LARGE", pytest.approx(0.08), None),
+    ]
+    assert library.layer("BackSide").lef58_type == "BACKSIDE"
+    assert library.layer("Bump").lef58_type == "BUMP"
+    assert library.layer("M1").cut_classes == []
 
 
 def test_gzipped_input(tmp_path):

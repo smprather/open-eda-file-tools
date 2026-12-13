@@ -51,7 +51,7 @@ def macros(lefs: tuple[Path, ...], macro_names: tuple[str, ...]) -> None:
 )
 @click.option("--macro", "macro_name", required=True, help="Macro to print.")
 def show(lefs: tuple[Path, ...], macro_name: str) -> None:
-    """Print one macro's dimensions, pins, ports and rectangles."""
+    """Print one macro's dimensions, pins, ports, rectangles and polygons."""
     library = parse_lef(list(lefs), macros=[macro_name])
     macro = library.macro(macro_name)
     click.echo(
@@ -69,3 +69,6 @@ def show(lefs: tuple[Path, ...], macro_name: str) -> None:
                     f"      {rect.layer} {rect.x0_microns:g} {rect.y0_microns:g} "
                     f"{rect.x1_microns:g} {rect.y1_microns:g}"
                 )
+            for polygon in port.polygons():
+                points = " ".join(f"({x:g} {y:g})" for x, y in polygon.points)
+                click.echo(f"      {polygon.layer} POLYGON {points}")

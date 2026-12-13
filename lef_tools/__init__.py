@@ -1,11 +1,13 @@
 """Python frontend for the Rust cell and technology LEF parser."""
 
 from liberty_tools._native import (
+    LefCutClass,
     LefLayer,
     LefLibrary,
     LefMacro,
     LefMinimumCutRule,
     LefPin,
+    LefPolygon,
     LefPort,
     LefRect,
     LefSpacingTable,
@@ -20,11 +22,13 @@ from .version import get_version
 __version__ = get_version()
 
 __all__ = [
+    "LefCutClass",
     "LefLayer",
     "LefLibrary",
     "LefMacro",
     "LefMinimumCutRule",
     "LefPin",
+    "LefPolygon",
     "LefPort",
     "LefRect",
     "LefSpacingTable",

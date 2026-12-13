@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use open_eda_file_tools_core::lef::{
-    LayerData, LayerDirection, LayerKind, LefError, LibraryData, MacroData, MinimumCutDirection,
-    PinData, PortData, RectData, ViaDef, ViaGeometry, parse_library_with_technology,
+    CutClassData, LayerData, LayerDirection, LayerKind, LefError, LibraryData, MacroData,
+    MinimumCutDirection, PinData, PolygonData, PortData, RectData, ViaDef, ViaGeometry,
+    parse_library_with_technology,
 };
 
 fn lef_error_to_py(err: LefError) -> PyErr {
@@ -67,6 +68,28 @@ impl LefRect {
     }
 }
 
+/// One pin-port polygon, in LEF microns.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "lef_tools")]
+#[derive(Clone)]
+pub struct LefPolygon {
+    layer: String,
+    mask: Option<u8>,
+    bbox: (f64, f64, f64, f64),
+    points: Vec<(f64, f64)>,
+}
+
+impl From<&PolygonData> for LefPolygon {
+    fn from(polygon: &PolygonData) -> Self {
+        let [x0, y0, x1, y1] = polygon.bbox;
+        Self {
+            layer: polygon.layer.clone(),
+            mask: polygon.mask,
+            bbox: (x0, y0, x1, y1),
+            points: polygon.points.clone(),
+        }
+    }
+}
+
 #[pyclass(frozen, name = "LefPort", module = "lef_tools")]
 pub struct LefPort {
     inner: Arc<PortData>,
@@ -84,6 +107,26 @@ impl LefPort {
             .collect()
     }
 
+    fn polygons(&self) -> Vec<LefPolygon> {
+        self.inner.polygons.iter().map(LefPolygon::from).collect()
+    }
+
+    fn layers(&self) -> Vec<String> {
+        let mut layers: Vec<String> = Vec::new();
+        for layer in self
+            .inner
+            .rects
+            .iter()
+            .map(|rect| &rect.layer)
+            .chain(self.inner.polygons.iter().map(|polygon| &polygon.layer))
+        {
+            if !layers.contains(layer) {
+                layers.push(layer.clone());
+            }
+        }
+        layers
+    }
+
     #[getter]
     fn has_unsupported_geometry(&self) -> bool {
         self.inner.unsupported
@@ -91,8 +134,9 @@ impl LefPort {
 
     fn __repr__(&self) -> String {
         format!(
-            "LefPort(rects={}, has_unsupported_geometry={})",
+            "LefPort(rects={}, polygons={}, has_unsupported_geometry={})",
             self.inner.rects.len(),
+            self.inner.polygons.len(),
             if self.inner.unsupported {
                 "True"
             } else {
@@ -358,6 +402,16 @@ impl LefLayer {
             .collect()
     }
 
+    /// `LEF58_CUTCLASS` cut sizes in declaration order.
+    #[getter]
+    fn cut_classes(&self) -> Vec<LefCutClass> {
+        self.inner
+            .cut_classes
+            .iter()
+            .map(LefCutClass::from)
+            .collect()
+    }
+
     /// Look up parallel spacing in microns, using scalar SPACING as a fallback.
     fn min_spacing(&self, width_um: f64, parallel_run_um: f64) -> Option<f64> {
         self.inner.min_spacing(width_um, parallel_run_um)
@@ -401,6 +455,25 @@ pub struct LefMinimumCutRule {
     direction: Option<&'static str>,
     length_um: Option<f64>,
     length_within_um: Option<f64>,
+}
+
+/// One `LEF58_CUTCLASS` cut size, with dimensions in microns.
+#[pyclass(frozen, get_all, skip_from_py_object, module = "lef_tools")]
+#[derive(Clone)]
+pub struct LefCutClass {
+    name: String,
+    width_um: f64,
+    length_um: Option<f64>,
+}
+
+impl From<&CutClassData> for LefCutClass {
+    fn from(cut_class: &CutClassData) -> Self {
+        Self {
+            name: cut_class.name.clone(),
+            width_um: cut_class.width_um,
+            length_um: cut_class.length_um,
+        }
+    }
 }
 
 /// A via rectangle or polygon, in LEF microns.
@@ -639,6 +712,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LefMacro>()?;
     m.add_class::<LefPin>()?;
     m.add_class::<LefPort>()?;
+    m.add_class::<LefPolygon>()?;
+    m.add_class::<LefCutClass>()?;
     m.add_class::<LefRect>()?;
     m.add_function(wrap_pyfunction!(parse_lef, m)?)?;
     Ok(())

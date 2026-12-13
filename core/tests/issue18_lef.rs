@@ -328,8 +328,12 @@ END STD
 
     let library = parse_cell_lef(&[cells]).unwrap();
     let cell = library.macro_by_name("STD").unwrap();
-    assert!(cell.pin("A").unwrap().ports[0].unsupported);
-    assert!(cell.pin("A").unwrap().ports[0].polygons.is_empty());
+    assert!(!cell.pin("A").unwrap().ports[0].unsupported);
+    assert_eq!(cell.pin("A").unwrap().ports[0].polygons.len(), 1);
+    assert_eq!(
+        cell.pin("A").unwrap().ports[0].polygons[0].points,
+        [(0.0, 0.0), (2.0, 0.0), (1.0, 1.0)]
+    );
     assert!(cell.obstructions().is_empty());
 }
 

@@ -48,6 +48,14 @@ impl LayerDirection {
     }
 }
 
+/// One `LEF58_CUTCLASS` cut size on a `CUT` layer. Dimensions are in microns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutClassData {
+    pub name: String,
+    pub width_um: f64,
+    pub length_um: Option<f64>,
+}
+
 /// A technology layer in first-declaration order. Dimensions are in microns.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerData {
@@ -81,6 +89,8 @@ pub struct LayerData {
     /// `RESISTANCE` in ohms per cut.
     pub cut_resistance: Option<f64>,
     pub thickness_um: Option<f64>,
+    /// `LEF58_CUTCLASS` cut sizes in declaration order.
+    pub cut_classes: Vec<CutClassData>,
 }
 
 impl LayerData {
@@ -128,6 +138,7 @@ impl LayerData {
             sheet_resistance: None,
             cut_resistance: None,
             thickness_um: None,
+            cut_classes: Vec::new(),
         }
     }
 }

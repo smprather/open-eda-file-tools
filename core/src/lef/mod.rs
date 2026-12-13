@@ -12,7 +12,7 @@ pub use cell_lef::{
     PolygonData, PortData, RectData, SiteData, macro_sizes, parse_cell_lef,
     parse_cell_lef_metadata, parse_lef_with_options,
 };
-pub use layer::{LayerData, LayerDirection, LayerKind};
+pub use layer::{CutClassData, LayerData, LayerDirection, LayerKind};
 pub use routing_rules::{MinimumCutDirection, MinimumCutRule, ParallelRunLengthSpacingTable};
 pub use via::{ViaCutArray, ViaDef, ViaGeometry, ViaLayer, ViaRule};
 

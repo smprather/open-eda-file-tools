@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use super::layer::{LayerData, LayerDirection, LayerKind, LayerStack};
+use super::layer::{CutClassData, LayerData, LayerDirection, LayerKind, LayerStack};
 use super::lexer::{Lexer, Token, open_input};
 use super::routing_rules::{parse_minimum_cut, parse_spacing_table};
 use super::via::{ViaDef, ViaRule, parse_generated_rule, parse_geometry, parse_via};
@@ -708,6 +708,10 @@ fn parse_layer_body<R: Read>(
                     && let Some(subtype) = value.quoted_text().and_then(parse_lef58_type)
                 {
                     layer.lef58_type = Some(subtype);
+                } else if property.is_keyword("LEF58_CUTCLASS")
+                    && let Some(text) = value.quoted_text()
+                {
+                    layer.cut_classes.extend(parse_lef58_cutclasses(text));
                 }
             },
             "PITCH" | "OFFSET" => {
@@ -772,16 +776,51 @@ fn parse_layer_body<R: Read>(
 }
 
 fn parse_lef58_type(value: &str) -> Option<String> {
-    let statement = value.trim().strip_suffix(';')?;
+    let statement = value.split(';').next()?;
     let mut words = statement.split_ascii_whitespace();
     if !words.next()?.eq_ignore_ascii_case("TYPE") {
         return None;
     }
     let subtype = words.next()?;
-    if subtype.contains(';') {
+    let subtype = subtype.split(';').next()?;
+    if subtype.is_empty() {
         return None;
     }
     Some(subtype.to_ascii_uppercase())
+}
+
+fn parse_lef58_cutclasses(value: &str) -> Vec<CutClassData> {
+    let mut classes = Vec::new();
+    for statement in value.split(';') {
+        let mut words = statement.split_ascii_whitespace();
+        if !words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("CUTCLASS"))
+        {
+            continue;
+        }
+        let Some(name) = words.next() else {
+            continue;
+        };
+        let mut width_um = None;
+        let mut length_um = None;
+        let mut rest = words;
+        while let Some(word) = rest.next() {
+            if word.eq_ignore_ascii_case("WIDTH") {
+                width_um = rest.next().and_then(|token| token.parse::<f64>().ok());
+            } else if word.eq_ignore_ascii_case("LENGTH") {
+                length_um = rest.next().and_then(|token| token.parse::<f64>().ok());
+            }
+        }
+        if let Some(width_um) = width_um.filter(|width| width.is_finite()) {
+            classes.push(CutClassData {
+                name: name.to_string(),
+                width_um,
+                length_um: length_um.filter(|length| length.is_finite()),
+            });
+        }
+    }
+    classes
 }
 
 /// Skip LEF technology sections. Recognize nested groups at statement
@@ -1299,6 +1338,7 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
 ) -> LefResult<PortData> {
     let mut layer: Option<String> = None;
     let mut rects: Vec<Arc<RectData>> = Vec::new();
+    let mut polygons: Vec<PolygonData> = Vec::new();
     let mut unsupported = false;
 
     loop {
@@ -1342,10 +1382,23 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
             }));
             continue;
         }
-        if token.text.eq_ignore_ascii_case("POLYGON")
-            || token.text.eq_ignore_ascii_case("PATH")
-            || token.text.eq_ignore_ascii_case("VIA")
-        {
+        if token.text.eq_ignore_ascii_case("POLYGON") {
+            let Some(layer_name) = layer.as_deref() else {
+                return value_error(format!("{}POLYGON appears before LAYER", ctx()));
+            };
+            let Some(shape) = parse_geometry(lexer, ctx, "POLYGON")? else {
+                unsupported = true;
+                continue;
+            };
+            polygons.push(PolygonData {
+                layer: layer_name.to_string(),
+                mask: shape.mask,
+                bbox: shape.bbox,
+                points: shape.points,
+            });
+            continue;
+        }
+        if token.text.eq_ignore_ascii_case("PATH") || token.text.eq_ignore_ascii_case("VIA") {
             unsupported = true;
             lexer.consume_statement(|| format!("{}unterminated {}", ctx(), token.text))?;
             continue;
@@ -1355,8 +1408,8 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
 
     Ok(PortData {
         rects,
+        polygons,
         unsupported,
-        ..PortData::default()
     })
 }
 
@@ -1541,8 +1594,13 @@ mod tests {
             "MACRO M\n SIZE 1 BY 1 ;\n PIN P\n  PORT\n   LAYER li1 ;\n   POLYGON 0 0 1 0 1 1 ;\n   RECT 0 0 1 1 ;\n  END\n END P\nEND M\n",
         );
         let port = &library.macros[0].pins[0].ports[0];
-        assert!(port.unsupported);
+        assert!(!port.unsupported);
         assert_eq!(port.rects.len(), 1);
+        assert_eq!(port.polygons.len(), 1);
+        assert_eq!(
+            port.polygons[0].points,
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]
+        );
     }
 
     #[test]

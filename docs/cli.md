@@ -7,7 +7,7 @@ package and version:
 | --- | --- |
 | `liberty-tools format` (`liberty-format`) | Reformat a Liberty (`.lib` / `.lib.gz`) file by brace depth, provably without changing its token stream. |
 | `liberty-view` | Serve the local browser viewer (and HTTP JSON API) for a Liberty library. |
-| `lef-tools` | Query cell LEF macro dimensions, pins, ports, and rectangles (in microns). |
+| `lef-tools` | Query cell LEF macro dimensions, pins, ports, rectangles, and polygons (in microns). |
 | `def-tools` | Dump placed instance bboxes (CSV/Parquet/table in microns), query routed net shapes, build binary DEF caches, and benchmark storage IO. |
 | `sta-tools` | Report timing-data roles and domains or export OTD windows. |
 | `sdc-tools` | Extract SDC clocks via a sandboxed Tcl >= 8.6 interpreter and trace clock-tree cells through DEF connectivity. |
@@ -83,7 +83,8 @@ lef-tools show --lef cells.lef --macro sky130_fd_sc_hd__buf_8
 ```
 
 - `macros` emits TSV: `macro  width_um  height_um  origin_x_um  origin_y_um`.
-- `show` prints one macro's dimensions, pins, ports, and layer rectangles in microns.
+- `show` prints one macro's dimensions, pins, ports, and layer rectangles and
+  polygons in microns.
 
 ---
 

@@ -28,6 +28,8 @@ for pin in macro.pins():
         print(port.has_unsupported_geometry)
         for rect in port.rects():
             print(rect.layer, rect.x0_microns, rect.y0_microns, rect.x1_microns, rect.y1_microns)
+        for polygon in port.polygons():
+            print(polygon.layer, polygon.mask, polygon.bbox, polygon.points)
 ```
 
 ### Technology layers and vias
@@ -117,6 +119,10 @@ minimum-cut rules, and `min_spacing` and `min_cuts` methods.
 Layer metadata includes the uppercase `lef58_type` subtype when the layer
 supplies a quoted `LEF58_TYPE` property. A passivation opening has subtype
 `PASSIVATION` and retains `LayerKind::Cut` and its position in the stack.
+The subtype comes from the first `TYPE` statement in the quoted value, so
+multi-statement values and a missing space before `;` still parse. A quoted
+`LEF58_CUTCLASS` property supplies `cut_classes` (`name`, `width_um`, and
+optional `length_um`) in declaration order.
 [Rust API guide](ai-api.md#physical-layout-and-power-distribution)
 
 ## Key Invariants
@@ -126,7 +132,7 @@ reads. Technology group names and extension payloads may contain the same
 words as LEF declarations.
 
 - **Coordinates are always in LEF microns.**
-- **Unsupported port geometry (`POLYGON`, `PATH`, `VIA`) sets `port.has_unsupported_geometry = True`** while still returning all `RECT` shapes in the port.
+- **Port polygons are collected; other unsupported geometry is flagged.** `RECT` shapes return from `port.rects()` and `POLYGON` shapes (with `layer`, `mask`, `bbox`, and `points`) from `port.polygons()`; `port.layers()` lists each geometry layer once (rect layers first, then polygon layers). `PATH`, `VIA`, and `ITERATE` set `port.has_unsupported_geometry = True` while still returning the supported shapes.
 - **Rectangles are normalized** so `x0 <= x1` and `y0 <= y1`, preserving negative and out-of-boundary coordinates (power rails routinely extend past the macro boundary).
 - **`PROPERTYDEFINITIONS` sections are skipped** so property-type declarations (`MACRO <prop> STRING ;`) are never mistaken for macro definitions.
 - **`SIZE` is optional.** A macro without `SIZE` parses with `has_size = False`, zero width and height, matching the reference parser's defaults.

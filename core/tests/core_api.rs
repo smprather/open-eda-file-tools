@@ -264,6 +264,43 @@ END LIBRARY
 }
 
 #[test]
+fn test_lef58_cutclass_and_multi_statement_type() {
+    let tmp = temp_dir("lef58_cutclass");
+    let path = write(
+        &tmp,
+        "stack.lef",
+        r#"
+VERSION 5.8 ;
+LAYER Via1
+  TYPE CUT ;
+  PROPERTY LEF58_CUTCLASS "CUTCLASS SMALL WIDTH 0.04 LENGTH 0.06 ; CUTCLASS LARGE WIDTH 0.08;" ;
+END Via1
+LAYER BackSide
+  TYPE ROUTING ;
+  PROPERTY LEF58_TYPE "TYPE BACKSIDE; SPACING 1 ;" ;
+END BackSide
+END LIBRARY
+"#,
+    );
+    let library = parse_lef_with_options(&[path], &LefParseOptions::default()).unwrap();
+    let via = library.layer("Via1").unwrap();
+    let classes: Vec<_> = via
+        .cut_classes
+        .iter()
+        .map(|item| (item.name.as_str(), item.width_um, item.length_um))
+        .collect();
+    assert_eq!(
+        classes,
+        [("SMALL", 0.04, Some(0.06)), ("LARGE", 0.08, None)]
+    );
+    assert_eq!(
+        library.layer("BackSide").unwrap().lef58_type.as_deref(),
+        Some("BACKSIDE")
+    );
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
 fn test_lef_layer_stack_keeps_first_declarations_and_per_kind_order() {
     let tmp = temp_dir("lef_layers");
     let tech = write(

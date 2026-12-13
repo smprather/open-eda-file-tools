@@ -270,15 +270,22 @@ lef_tools/           Python wrapper and `lef-tools` CLI
   when supplied, and `min_cuts` returns a width-only count for a via on the
   wire. Other spacing table kinds and full cut qualifiers remain visible.
 - **Technology layer subtypes supplement the base kind.** `LayerData.lef58_type`
-  records the uppercase subtype from the quoted `LEF58_TYPE` property.
-  Passivation layers keep their cut kind and stack order.
+  records the uppercase subtype from the first `TYPE` statement of the quoted
+  `LEF58_TYPE` property (multi-statement values and a missing space before
+  `;` still parse). Passivation layers keep their cut kind and stack order.
+  `LayerData.cut_classes` records each quoted `LEF58_CUTCLASS` entry
+  (`CutClassData`: name, `width_um`, optional `length_um`) in declaration order.
 - **LEF 5.8 point syntax is accepted everywhere.** `RECT ( x y ) ( x y )` and
   parenthesized `POLYGON` vertices parse wherever a point appears; generated
   `VIARULE`s may list two layers (`cut_layer` is then `None`); a macro without
   `SIZE` parses with `has_size = false` and zero dimensions, and nested `TIMING`
   groups inside a macro are skipped without ending the macro.
-- **Unsupported port geometry is flagged, not dropped.** `POLYGON`, `PATH` and
-  `VIA` set `port.has_unsupported_geometry` while the port's `RECT`s are still
+- **Port polygons are collected; other unsupported geometry is flagged.**
+  `RECT`s return from `port.rects()` and `POLYGON`s (layer, mask, bbox,
+  points) from `port.polygons()` / Rust `polygons`, in both the legacy and
+  options-based port paths; `port.layers()` lists each geometry layer once
+  (rect layers first). `PATH`, `VIA` and `ITERATE` set
+  `port.has_unsupported_geometry` while the supported shapes are still
   returned. Rects are normalized so `x0 <= x1` and `y0 <= y1`, but negative
   and out-of-boundary values are preserved — power rails routinely extend past
   the macro boundary.
