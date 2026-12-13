@@ -296,6 +296,17 @@ lef_tools/           Python wrapper and `lef-tools` CLI
   the macro boundary.
 - **Duplicate macros: the last definition wins**, and every duplicated name is
   reported once by `library.duplicate_macro_names()`.
+- **Zero-copy slice lexing and intra-file parallel LEF parsing (`core/src/lef/cell_lef.rs`).**
+  `parse_metadata_file` loads plain/gzip/BGZF/custom LEF inputs into a
+  contiguous byte buffer (using parallel `pread` for uncompressed local files
+  >= 4 MiB, `FastGzReader` / parallel `BgzfStreamReader` for `.lef.gz`), then
+  parses with the zero-copy `LefLexer<'a>` (`SliceToken<'a>`, AVX2 `find_delim4`
+  statement skipping, bit-exact Clinger `parse_ascii_f64_trimmed`, and
+  `FastHashMap` internal indices). When `threads::budget() > 1` and the buffer
+  is >= 128 KiB, macros after the tech header are speculatively parsed in
+  parallel chunks split at `\nMACRO` candidates and inductively verified against
+  exact chunk end offsets so comments, quoted strings, `BEGINEXT`, and mid-file
+  declarations produce 100% identical output and errors to single-threaded mode.
 - **Errors name the input.** Malformed LEF raises `ValueError` naming file,
   macro and pin; unreadable files raise an `OSError` subclass; unknown
   `library.macro()` / `macro.pin()` names raise `KeyError`.

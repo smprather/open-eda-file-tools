@@ -1,11 +1,9 @@
-use std::io::Read;
 use std::path::Path;
 
 use super::cell_lef::{
-    LefLexer, LefResult, group_name, parse_number, parse_number_token, value_error,
+    LefLexer, LefResult, SliceToken, group_name, parse_number, parse_number_token, value_error,
 };
 use super::layer::LayerStack;
-use super::lexer::Token;
 
 /// A fixed or generated LEF via, with geometry in microns.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,11 +183,7 @@ impl GeneratedVia {
     }
 }
 
-pub(super) fn parse_via<R: Read>(
-    lexer: &mut LefLexer<R>,
-    path: &Path,
-    name: String,
-) -> LefResult<ViaDef> {
+pub(super) fn parse_via(lexer: &mut LefLexer<'_>, path: &Path, name: String) -> LefResult<ViaDef> {
     let ctx = || format!("{}: VIA {name} ", path.display());
     let mut via = ViaDef {
         name: name.clone(),
@@ -207,7 +201,7 @@ pub(super) fn parse_via<R: Read>(
     let mut layer_index = None;
     loop {
         let token = lexer.required(|| format!("{}missing END", ctx()))?;
-        let key = token.text.to_ascii_uppercase();
+        let key = token.as_str().to_ascii_uppercase();
         match key.as_str() {
             "END" => {
                 end_named(lexer, &name, &ctx)?;
@@ -276,9 +270,9 @@ pub(super) fn parse_via<R: Read>(
                 via.resistance = Some(value);
             }
             "ROWCOL" => {
-                let count = |lexer: &mut LefLexer<R>| {
+                let count = |lexer: &mut LefLexer<'_>| {
                     let word = lexer.required(|| format!("{}expected ROWCOL count", ctx()))?;
-                    word.text
+                    word.as_str()
                         .parse::<u32>()
                         .ok()
                         .filter(|&n| n > 0)
@@ -286,7 +280,7 @@ pub(super) fn parse_via<R: Read>(
                             super::cell_lef::LefError::Value(format!(
                                 "{}invalid ROWCOL count '{}'",
                                 ctx(),
-                                word.text
+                                word.as_str()
                             ))
                         })
                 };
@@ -307,8 +301,8 @@ struct RuleLayer {
     spacing: Option<[f64; 2]>,
 }
 
-pub(super) fn parse_generated_rule<R: Read>(
-    lexer: &mut LefLexer<R>,
+pub(super) fn parse_generated_rule(
+    lexer: &mut LefLexer<'_>,
     path: &Path,
     name: String,
 ) -> LefResult<ViaRule> {
@@ -317,7 +311,7 @@ pub(super) fn parse_generated_rule<R: Read>(
     let mut layers = Vec::<RuleLayer>::new();
     loop {
         let token = lexer.required(|| format!("{}missing END", ctx()))?;
-        let key = token.text.to_ascii_uppercase();
+        let key = token.as_str().to_ascii_uppercase();
         match key.as_str() {
             "END" => {
                 end_named(lexer, &name, &ctx)?;
@@ -402,9 +396,9 @@ pub(super) fn parse_generated_rule<R: Read>(
 }
 
 /// Read one LEF point, written either `x y` or `( x y )`.
-fn parse_point<R: Read>(
-    lexer: &mut LefLexer<R>,
-    first: Token,
+fn parse_point<'a>(
+    lexer: &mut LefLexer<'a>,
+    first: SliceToken<'a>,
     ctx: &impl Fn() -> String,
     statement: &str,
 ) -> LefResult<(f64, f64)> {
@@ -428,8 +422,8 @@ fn parse_point<R: Read>(
 }
 
 /// Read the geometry body after RECT or POLYGON. Returns None for ITERATE.
-pub(super) fn parse_geometry<R: Read>(
-    lexer: &mut LefLexer<R>,
+pub(super) fn parse_geometry(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
     kind: &str,
 ) -> LefResult<Option<ViaGeometry>> {
@@ -437,9 +431,9 @@ pub(super) fn parse_geometry<R: Read>(
     let mut first = lexer.required(missing)?;
     let mask = if first.is_keyword("MASK") {
         let token = lexer.required(|| format!("{}expected {kind} MASK number", ctx()))?;
-        let mask = token.text.parse::<u8>().ok().filter(|&mask| mask > 0);
+        let mask = token.as_str().parse::<u8>().ok().filter(|&mask| mask > 0);
         let Some(mask) = mask else {
-            return value_error(format!("{}invalid {kind} MASK '{}'", ctx(), token.text));
+            return value_error(format!("{}invalid {kind} MASK '{}'", ctx(), token.as_str()));
         };
         first = lexer.required(missing)?;
         Some(mask)
@@ -488,8 +482,8 @@ fn rect_bounds([x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
     [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
 }
 
-fn numbers<const N: usize, R: Read>(
-    lexer: &mut LefLexer<R>,
+fn numbers<const N: usize>(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
     statement: &str,
 ) -> LefResult<[f64; N]> {
@@ -501,8 +495,8 @@ fn numbers<const N: usize, R: Read>(
     Ok(result)
 }
 
-fn rule_qualifiers<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn rule_qualifiers(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
     statement: &str,
 ) -> LefResult<()> {
@@ -534,8 +528,8 @@ fn rule_qualifiers<R: Read>(
     }
 }
 
-fn statement_end<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn statement_end(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
     statement: &str,
 ) -> LefResult<()> {
@@ -547,19 +541,15 @@ fn statement_end<R: Read>(
     }
 }
 
-fn end_named<R: Read>(
-    lexer: &mut LefLexer<R>,
-    name: &str,
-    ctx: &impl Fn() -> String,
-) -> LefResult<()> {
+fn end_named(lexer: &mut LefLexer<'_>, name: &str, ctx: &impl Fn() -> String) -> LefResult<()> {
     let end = lexer.required(|| format!("{}expected END {name}", ctx()))?;
-    if end.text == name {
+    if end.bytes == name.as_bytes() {
         Ok(())
     } else {
         value_error(format!(
             "{}expected END {name}, got END {}",
             ctx(),
-            end.text
+            end.as_str()
         ))
     }
 }

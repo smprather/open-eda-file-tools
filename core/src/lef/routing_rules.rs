@@ -1,5 +1,3 @@
-use std::io::Read;
-
 use super::cell_lef::{
     LefError, LefLexer, LefResult, parse_number, parse_number_token, value_error,
 };
@@ -63,8 +61,8 @@ pub struct MinimumCutRule {
     pub length_within_um: Option<f64>,
 }
 
-pub(super) fn parse_spacing_table<R: Read>(
-    lexer: &mut LefLexer<R>,
+pub(super) fn parse_spacing_table(
+    lexer: &mut LefLexer<'_>,
     layer: &mut LayerData,
     ctx: &impl Fn() -> String,
 ) -> LefResult<()> {
@@ -78,16 +76,17 @@ pub(super) fn parse_spacing_table<R: Read>(
         if kind.is_keyword(";") {
             return value_error(format!("{}expected SPACINGTABLE kind", ctx()));
         }
-        lexer.skip_statement(|| format!("{}unterminated SPACINGTABLE {}", ctx(), kind.text))?;
+        let kind_str = kind.as_str();
+        lexer.skip_statement(|| format!("{}unterminated SPACINGTABLE {}", ctx(), kind_str))?;
         layer
             .unsupported_spacing_tables
-            .push(kind.text.to_ascii_uppercase());
+            .push(kind_str.to_ascii_uppercase());
     }
     Ok(())
 }
 
-fn parse_parallel_spacing<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn parse_parallel_spacing(
+    lexer: &mut LefLexer<'_>,
     layer_ctx: &impl Fn() -> String,
 ) -> LefResult<ParallelRunLengthSpacingTable> {
     let ctx = || format!("{}SPACINGTABLE PARALLELRUNLENGTH ", layer_ctx());
@@ -135,8 +134,8 @@ fn parse_parallel_spacing<R: Read>(
 }
 
 /// Read numeric values until the next WIDTH row or the end of the table.
-fn spacing_values<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn spacing_values(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
     field: &str,
 ) -> LefResult<(Vec<f64>, bool)> {
@@ -153,18 +152,20 @@ fn spacing_values<R: Read>(
     }
 }
 
-pub(super) fn parse_minimum_cut<R: Read>(
-    lexer: &mut LefLexer<R>,
+pub(super) fn parse_minimum_cut(
+    lexer: &mut LefLexer<'_>,
     layer_ctx: &impl Fn() -> String,
 ) -> LefResult<MinimumCutRule> {
     let ctx = || format!("{}MINIMUMCUT ", layer_ctx());
     let count = lexer.required(|| format!("{}expected cut count", ctx()))?;
     let num_cuts = count
-        .text
+        .as_str()
         .parse::<u32>()
         .ok()
         .filter(|&n| n > 0)
-        .ok_or_else(|| LefError::Value(format!("{}invalid cut count '{}'", ctx(), count.text)))?;
+        .ok_or_else(|| {
+            LefError::Value(format!("{}invalid cut count '{}'", ctx(), count.as_str()))
+        })?;
     if !lexer
         .required(|| format!("{}expected WIDTH", ctx()))?
         .is_keyword("WIDTH")
@@ -208,7 +209,7 @@ pub(super) fn parse_minimum_cut<R: Read>(
         (None, None)
     };
     if !token.is_keyword(";") {
-        return value_error(format!("{}expected ';', got '{}'", ctx(), token.text));
+        return value_error(format!("{}expected ';', got '{}'", ctx(), token.as_str()));
     }
 
     Ok(MinimumCutRule {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 mod clock_roles;
 mod gzip_pipe;
-mod simd_scan;
+pub(crate) mod simd_scan;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
 
 /// Unit scales resolved from the library header and inherited by every cell

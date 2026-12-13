@@ -1721,7 +1721,7 @@ fn scan_cell_chunk(
 /// Each worker runs `skip_braces_fast` over its chunk; results are inductively
 /// verified from chunk 0 so only chunks whose starting offset was proven exact
 /// by the preceding chunk are accepted. Returns `(accepted_cells, verified_pos)`.
-pub(crate) fn parallel_scan_deferred_cells(
+pub(super) fn parallel_scan_deferred_cells(
     full: &[u8],
     start_pos: usize,
     limit: usize,

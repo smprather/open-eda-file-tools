@@ -5,18 +5,23 @@
 //! `instance_bboxes` is applied downstream of this model so a cell library
 //! never changes meaning based on a design's `UNITS DISTANCE MICRONS` value.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use memchr::{memchr, memchr2, memmem};
 use rayon::prelude::*;
 
 use super::layer::{CutClassData, LayerData, LayerDirection, LayerKind, LayerStack};
-use super::lexer::{Lexer, Token, open_input};
+use super::lexer::find_delim4;
 use super::routing_rules::{parse_minimum_cut, parse_spacing_table};
 use super::via::{ViaDef, ViaRule, parse_generated_rule, parse_geometry, parse_via};
+use crate::def::{FastHashMap, FxBuildHasher};
+use crate::liberty::simd_scan::parse_ascii_f64_trimmed;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -144,7 +149,7 @@ pub struct MacroData {
     /// Name from the first `SITE` statement, when collected.
     pub site: Option<String>,
     pins: Vec<Arc<PinData>>,
-    pin_index: HashMap<String, usize>,
+    pin_index: FastHashMap<String, usize>,
     obstructions: Vec<PortData>,
 }
 
@@ -180,15 +185,15 @@ pub struct SiteData {
 #[derive(Debug, Default)]
 pub struct LibraryData {
     macros: Vec<Arc<MacroData>>,
-    macro_index: HashMap<String, usize>,
+    macro_index: FastHashMap<String, usize>,
     pub(crate) duplicates: Vec<String>,
     sites: Vec<SiteData>,
-    site_index: HashMap<String, usize>,
+    site_index: FastHashMap<String, usize>,
     layer_stack: LayerStack,
     vias: Vec<ViaDef>,
-    via_index: HashMap<String, usize>,
+    via_index: FastHashMap<String, usize>,
     via_rules: Vec<ViaRule>,
-    via_rule_index: HashMap<String, usize>,
+    via_rule_index: FastHashMap<String, usize>,
 }
 
 impl LibraryData {
@@ -282,58 +287,373 @@ impl LibraryData {
 }
 
 // ---------------------------------------------------------------------------
-// Lexer wrapper with single-token pushback
+// Zero-copy slice lexer with single-token pushback and AVX2 statement skipping
 // ---------------------------------------------------------------------------
 
-pub(super) struct LefLexer<R: Read> {
-    lexer: Lexer<R>,
-    pushed: Option<Token>,
+/// Word boundaries and escape marker, matching `core/src/lef/lexer.rs`.
+const LEF_WORD_END: [bool; 256] = {
+    let mut table = [false; 256];
+    let ends = b" \t\n\r\x0c();#\\";
+    let mut index = 0;
+    while index < ends.len() {
+        table[ends[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct SliceToken<'a> {
+    pub bytes: &'a [u8],
+    pub offset: u64,
+    pub quoted: bool,
 }
 
-impl<R: Read> LefLexer<R> {
-    fn new(reader: R) -> Self {
+impl<'a> SliceToken<'a> {
+    #[inline]
+    pub fn is_keyword(&self, keyword: &str) -> bool {
+        !self.quoted && self.bytes.eq_ignore_ascii_case(keyword.as_bytes())
+    }
+
+    #[inline]
+    pub fn eq_ignore_ascii_case(&self, keyword: &str) -> bool {
+        self.bytes.eq_ignore_ascii_case(keyword.as_bytes())
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> Cow<'a, str> {
+        if self.bytes.is_ascii() {
+            // SAFETY: ASCII bytes are always valid UTF-8.
+            Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(self.bytes) })
+        } else {
+            String::from_utf8_lossy(self.bytes)
+        }
+    }
+
+    #[inline]
+    pub fn quoted_text(&self) -> Option<Cow<'a, str>> {
+        self.quoted.then(|| self.as_str())
+    }
+
+    #[inline]
+    pub fn to_owned_string(&self) -> String {
+        self.as_str().into_owned()
+    }
+}
+
+pub(super) struct LefLexer<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    pushed: Option<SliceToken<'a>>,
+}
+
+impl<'a> LefLexer<'a> {
+    #[inline]
+    fn new(bytes: &'a [u8]) -> Self {
         Self {
-            lexer: Lexer::new(reader),
+            bytes,
+            pos: 0,
             pushed: None,
         }
     }
 
-    fn next(&mut self) -> LefResult<Option<Token>> {
+    #[inline]
+    fn at(bytes: &'a [u8], pos: usize) -> Self {
+        Self {
+            bytes,
+            pos,
+            pushed: None,
+        }
+    }
+
+    #[inline]
+    fn skip_ws_and_comments(&mut self) {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        loop {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < len && bytes[pos] == b'#' {
+                pos += 1;
+                pos = match memchr(b'\n', &bytes[pos..]) {
+                    Some(rel) => pos + rel + 1,
+                    None => len,
+                };
+                continue;
+            }
+            self.pos = pos;
+            return;
+        }
+    }
+
+    #[inline]
+    fn current_pos(&self) -> usize {
+        if let Some(tok) = self.pushed {
+            tok.offset as usize
+        } else {
+            self.pos
+        }
+    }
+
+    #[inline]
+    pub(super) fn next(&mut self) -> LefResult<Option<SliceToken<'a>>> {
         if let Some(token) = self.pushed.take() {
             return Ok(Some(token));
         }
-        self.lexer.next_token().map_err(LefError::Io)
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        loop {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                self.pos = len;
+                return Ok(None);
+            }
+            let byte = bytes[pos];
+            if byte == b'#' {
+                pos += 1;
+                pos = match memchr(b'\n', &bytes[pos..]) {
+                    Some(rel) => pos + rel + 1,
+                    None => len,
+                };
+                continue;
+            }
+            let start = pos;
+            if matches!(byte, b'(' | b')' | b';') {
+                self.pos = pos + 1;
+                return Ok(Some(SliceToken {
+                    bytes: &bytes[start..pos + 1],
+                    offset: start as u64,
+                    quoted: false,
+                }));
+            }
+            if matches!(byte, b'+' | b'-') {
+                if pos + 1 >= len || !(bytes[pos + 1].is_ascii_digit() || bytes[pos + 1] == b'.') {
+                    self.pos = pos + 1;
+                    return Ok(Some(SliceToken {
+                        bytes: &bytes[start..pos + 1],
+                        offset: start as u64,
+                        quoted: false,
+                    }));
+                }
+            }
+            if byte == b'"' {
+                pos += 1;
+                let content_start = pos;
+                let content_end = loop {
+                    match memchr2(b'"', b'\\', &bytes[pos..]) {
+                        Some(rel) => {
+                            let hit = pos + rel;
+                            if bytes[hit] == b'"' {
+                                pos = hit + 1;
+                                break hit;
+                            }
+                            // Backslash inside quoted string: skip `\` and next byte.
+                            pos = (hit + 2).min(len);
+                        }
+                        None => {
+                            pos = len;
+                            break len;
+                        }
+                    }
+                };
+                self.pos = pos;
+                return Ok(Some(SliceToken {
+                    bytes: &bytes[content_start..content_end],
+                    offset: start as u64,
+                    quoted: true,
+                }));
+            }
+            // Word token: scan with LEF_WORD_END lookup table.
+            pos += 1;
+            if byte == b'\\' && pos < len {
+                pos += 1;
+            }
+            let word_end = loop {
+                while pos < len && !LEF_WORD_END[bytes[pos] as usize] {
+                    pos += 1;
+                }
+                if pos >= len {
+                    break len;
+                }
+                match bytes[pos] {
+                    b'\\' => {
+                        pos = (pos + 2).min(len);
+                    }
+                    b'#' => {
+                        let end = pos;
+                        pos += 1;
+                        pos = match memchr(b'\n', &bytes[pos..]) {
+                            Some(rel) => pos + rel + 1,
+                            None => len,
+                        };
+                        break end;
+                    }
+                    _ => break pos,
+                }
+            };
+            self.pos = pos;
+            return Ok(Some(SliceToken {
+                bytes: &bytes[start..word_end],
+                offset: start as u64,
+                quoted: false,
+            }));
+        }
     }
 
-    fn push(&mut self, token: Token) {
+    #[inline]
+    fn push(&mut self, token: SliceToken<'a>) {
         self.pushed = Some(token);
     }
 
-    pub(super) fn required(&mut self, missing: impl FnOnce() -> String) -> LefResult<Token> {
+    #[inline]
+    pub(super) fn required(
+        &mut self,
+        missing: impl FnOnce() -> String,
+    ) -> LefResult<SliceToken<'a>> {
         match self.next()? {
             Some(token) => Ok(token),
             None => value_error(missing()),
         }
     }
 
-    fn consume_statement(&mut self, missing: impl Fn() -> String) -> LefResult<()> {
-        loop {
-            match self.next()? {
-                Some(token) if token.text == ";" => return Ok(()),
-                Some(_) => continue,
-                None => return value_error(missing()),
-            }
+    #[inline]
+    fn consume_statement(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
+        if let Some(tok) = self.pushed.take()
+            && tok.bytes == b";"
+        {
+            return Ok(());
         }
+        self.skip_statement(missing)
     }
 
-    /// Skip the remainder of a statement after consuming its keyword.
+    /// Skip the remainder of a statement to the next unquoted, unescaped `;`
+    /// using single-pass AVX2 `find_delim4`.
+    #[inline]
     pub(super) fn skip_statement(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
         debug_assert!(self.pushed.is_none());
-        match self.lexer.skip_until_semicolon() {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => value_error(missing()),
-            Err(err) => Err(LefError::Io(err)),
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        while pos < len {
+            let Some(rel) = find_delim4(&bytes[pos..]) else {
+                self.pos = len;
+                return value_error(missing());
+            };
+            let hit = pos + rel;
+            match bytes[hit] {
+                b';' => {
+                    self.pos = hit + 1;
+                    return Ok(());
+                }
+                b'"' => {
+                    pos = hit + 1;
+                    while pos < len {
+                        match memchr2(b'"', b'\\', &bytes[pos..]) {
+                            Some(qrel) => {
+                                let qhit = pos + qrel;
+                                if bytes[qhit] == b'"' {
+                                    pos = qhit + 1;
+                                    break;
+                                }
+                                pos = (qhit + 2).min(len);
+                            }
+                            None => {
+                                self.pos = len;
+                                return value_error(missing());
+                            }
+                        }
+                    }
+                }
+                b'#' => {
+                    pos = match memchr(b'\n', &bytes[hit + 1..]) {
+                        Some(nrel) => hit + 1 + nrel + 1,
+                        None => len,
+                    };
+                }
+                _ => {
+                    // Backslash escape: skip `\` and next byte.
+                    pos = (hit + 2).min(len);
+                }
+            }
         }
+        self.pos = len;
+        value_error(missing())
+    }
+
+    /// Copy the remainder of a statement up to (excluding) `;`, replacing `#`
+    /// comments with a single space to match `Lexer::read_until_semicolon`.
+    fn read_until_semicolon_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        missing: impl FnOnce() -> String,
+    ) -> LefResult<()> {
+        debug_assert!(self.pushed.is_none());
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        while pos < len {
+            let Some(rel) = find_delim4(&bytes[pos..]) else {
+                self.pos = len;
+                return value_error(missing());
+            };
+            let hit = pos + rel;
+            out.extend_from_slice(&bytes[pos..hit]);
+            match bytes[hit] {
+                b';' => {
+                    self.pos = hit + 1;
+                    return Ok(());
+                }
+                b'"' => {
+                    out.push(b'"');
+                    pos = hit + 1;
+                    while pos < len {
+                        match memchr2(b'"', b'\\', &bytes[pos..]) {
+                            Some(qrel) => {
+                                let qhit = pos + qrel;
+                                out.extend_from_slice(&bytes[pos..=qhit]);
+                                if bytes[qhit] == b'"' {
+                                    pos = qhit + 1;
+                                    break;
+                                }
+                                if qhit + 1 < len {
+                                    out.push(bytes[qhit + 1]);
+                                    pos = qhit + 2;
+                                } else {
+                                    pos = len;
+                                }
+                            }
+                            None => {
+                                self.pos = len;
+                                return value_error(missing());
+                            }
+                        }
+                    }
+                }
+                b'#' => {
+                    out.push(b' ');
+                    pos = match memchr(b'\n', &bytes[hit + 1..]) {
+                        Some(nrel) => hit + 1 + nrel + 1,
+                        None => len,
+                    };
+                }
+                _ => {
+                    out.push(b'\\');
+                    if hit + 1 < len {
+                        out.push(bytes[hit + 1]);
+                        pos = hit + 2;
+                    } else {
+                        pos = len;
+                    }
+                }
+            }
+        }
+        self.pos = len;
+        value_error(missing())
     }
 
     pub(super) fn skip_extension(&mut self, missing: impl FnOnce() -> String) -> LefResult<()> {
@@ -348,12 +668,13 @@ impl<R: Read> LefLexer<R> {
     /// LEF closes `MACRO`/`PIN` groups with `END <name>` and `PORT`/`OBS`
     /// groups with a bare `END`. Some writers omit the name, so only consume a
     /// following token when it actually matches.
+    #[inline]
     fn consume_end_name(&mut self, expected: Option<&str>) -> LefResult<()> {
         let Some(expected) = expected else {
             return Ok(());
         };
         if let Some(token) = self.next()?
-            && token.text != expected
+            && token.bytes != expected.as_bytes()
         {
             self.push(token);
         }
@@ -435,8 +756,17 @@ pub fn parse_library(
     };
     let mut library = LibraryData::default();
     let files = parse_lef_files(paths, |path| parse_library_file(path, selection, mode));
+    let mut parsed_files = Vec::with_capacity(files.len());
+    let mut total_macros = 0usize;
     for file in files {
-        for data in file? {
+        let macros = file?;
+        total_macros += macros.len();
+        parsed_files.push(macros);
+    }
+    library.macros.reserve(total_macros);
+    library.macro_index.reserve(total_macros);
+    for macros in parsed_files {
+        for data in macros {
             library.insert(data);
         }
     }
@@ -480,6 +810,224 @@ struct MetadataFile {
     via_rules: Vec<ViaRule>,
 }
 
+impl MetadataFile {
+    fn extend(&mut self, other: MetadataFile) {
+        self.macros.extend(other.macros);
+        self.sites.extend(other.sites);
+        self.layers.extend(other.layers);
+        self.vias.extend(other.vias);
+        self.via_rules.extend(other.via_rules);
+    }
+}
+
+const PARALLEL_LEF_MIN_BYTES: usize = 128 * 1024;
+const PREAD_LEF_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const PREAD_LEF_CHUNK: usize = 1024 * 1024;
+
+/// Read a LEF file (plain, gzip, BGZF, or custom stream) into a contiguous
+/// byte buffer. Uses parallel `pread` for large local uncompressed files and
+/// `FastGzReader` / parallel `BgzfStreamReader` for `.lef.gz`.
+fn read_lef_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if let Some(mut reader) = crate::input::open_custom(path)? {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let mut magic = [0u8; 2];
+    let n = file.read(&mut magic)?;
+    if !crate::input::has_gzip_magic(&magic[..n]) && meta.is_file() {
+        let len = meta.len();
+        let mut buf = vec![0u8; len as usize];
+        #[cfg(unix)]
+        if len >= PREAD_LEF_MIN_BYTES && crate::threads::budget() > 1 {
+            use std::os::unix::fs::FileExt;
+            crate::threads::install(|| {
+                buf.par_chunks_mut(PREAD_LEF_CHUNK)
+                    .enumerate()
+                    .try_for_each(|(i, chunk)| {
+                        file.read_exact_at(chunk, (i * PREAD_LEF_CHUNK) as u64)
+                    })
+            })?;
+            return Ok(buf);
+        }
+        buf[..n].copy_from_slice(&magic[..n]);
+        if (n as u64) < len {
+            file.read_exact(&mut buf[n..])?;
+        }
+        return Ok(buf);
+    }
+    drop(file);
+    let mut reader = crate::input::open_file(path)?;
+    let hint = if meta.is_file() {
+        (meta.len() as usize).saturating_mul(4).min(256 << 20)
+    } else {
+        64 * 1024
+    };
+    let mut buf = Vec::with_capacity(hint);
+    reader.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn find_macro_split_candidates(bytes: &[u8], start: usize, target_chunks: usize) -> Vec<usize> {
+    let n = target_chunks.clamp(1, 64);
+    let span = bytes.len().saturating_sub(start);
+    let mut splits = Vec::with_capacity(n + 1);
+    splits.push(start);
+    if n <= 1 || span < PARALLEL_LEF_MIN_BYTES {
+        splits.push(bytes.len());
+        return splits;
+    }
+    let finder = memmem::Finder::new(b"\nMACRO");
+    for k in 1..n {
+        let approx = start + (k * span) / n;
+        let last = *splits.last().unwrap();
+        if approx <= last {
+            continue;
+        }
+        let mut search = approx;
+        while search < bytes.len() {
+            let Some(rel) = finder.find(&bytes[search..]) else {
+                break;
+            };
+            let cand = search + rel + 1; // byte offset of 'M'
+            let after = cand + 5;
+            if after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                if cand > last {
+                    splits.push(cand);
+                }
+                break;
+            }
+            search = after;
+        }
+    }
+    if *splits.last().unwrap() < bytes.len() {
+        splits.push(bytes.len());
+    }
+    splits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_top_level_chunk(
+    bytes: &[u8],
+    start: usize,
+    stop_at: usize,
+    stop_before_first_macro: bool,
+    path: &Path,
+    mode: MacroMode,
+    selection: Option<&HashSet<String>>,
+    parse_sites: bool,
+    parse_layers: bool,
+    parse_vias: bool,
+) -> LefResult<(MetadataFile, usize, bool)> {
+    let mut lexer = LefLexer::at(bytes, start);
+    let mut file = MetadataFile::default();
+    let mut hit_end_library = false;
+
+    loop {
+        if lexer.pushed.is_none() {
+            lexer.skip_ws_and_comments();
+        }
+        if lexer.current_pos() >= stop_at {
+            break;
+        }
+        let Some(token) = lexer.next()? else {
+            break;
+        };
+        if token.eq_ignore_ascii_case("MACRO") {
+            if stop_before_first_macro {
+                return Ok((file, token.offset as usize, false));
+            }
+            let name_tok = group_name_slice(&mut lexer, path, "MACRO")?;
+            let name = name_tok.as_str();
+            if selection.is_none_or(|wanted| wanted.contains(name.as_ref())) {
+                file.macros
+                    .push(parse_macro_body(&mut lexer, path, &name, mode)?);
+            } else {
+                consume_group(&mut lexer, Some(&name), path, "MACRO", &name)?;
+            }
+        } else if parse_sites && token.eq_ignore_ascii_case("SITE") {
+            let name = group_name(&mut lexer, path, "SITE")?;
+            file.sites.push(parse_site_body(&mut lexer, path, name)?);
+        } else if parse_layers && token.eq_ignore_ascii_case("LAYER") {
+            let name = group_name(&mut lexer, path, "LAYER")?;
+            file.layers.push(parse_layer_body(&mut lexer, path, name)?);
+        } else if parse_vias && token.eq_ignore_ascii_case("VIA") {
+            let name = group_name(&mut lexer, path, "VIA")?;
+            file.vias.push(parse_via(&mut lexer, path, name)?);
+        } else if parse_vias && token.eq_ignore_ascii_case("VIARULE") {
+            let name = group_name(&mut lexer, path, "VIARULE")?;
+            let first =
+                lexer.required(|| format!("{}: unterminated VIARULE {name}", path.display()))?;
+            if first.is_keyword("GENERATE") {
+                file.via_rules
+                    .push(parse_generated_rule(&mut lexer, path, name)?);
+            } else {
+                lexer.push(first);
+                skip_named_metadata_group(&mut lexer, path, "VIARULE", Some(&name), false)?;
+            }
+        } else if token.eq_ignore_ascii_case("SITE")
+            || token.eq_ignore_ascii_case("LAYER")
+            || token.eq_ignore_ascii_case("VIA")
+            || token.eq_ignore_ascii_case("VIARULE")
+            || token.eq_ignore_ascii_case("NONDEFAULTRULE")
+            || token.eq_ignore_ascii_case("ARRAY")
+        {
+            let kind = token.as_str();
+            let name = group_name(&mut lexer, path, &kind)?;
+            skip_named_metadata_group(
+                &mut lexer,
+                path,
+                &kind,
+                Some(&name),
+                token.is_keyword("NONDEFAULTRULE"),
+            )?;
+        } else if !parse_sites && token.eq_ignore_ascii_case("UNITS") {
+            if skip_library_units(&mut lexer, path)? {
+                hit_end_library = true;
+                break;
+            }
+        } else if token.eq_ignore_ascii_case("UNITS")
+            || token.eq_ignore_ascii_case("SPACING")
+            || token.eq_ignore_ascii_case("IRDROP")
+            || token.eq_ignore_ascii_case("PROPERTYDEFINITIONS")
+        {
+            let kind = token.as_str();
+            skip_named_metadata_group(&mut lexer, path, &kind, None, false)?;
+        } else if token.eq_ignore_ascii_case("NOISETABLE")
+            || token.eq_ignore_ascii_case("CORRECTIONTABLE")
+        {
+            let kind = token.as_str();
+            lexer.skip_statement(|| format!("{}: unterminated {} header", path.display(), kind))?;
+            skip_named_metadata_group(&mut lexer, path, &kind, None, false)?;
+        } else if token.eq_ignore_ascii_case("BEGINEXT") {
+            lexer.skip_extension(|| format!("{}: unterminated BEGINEXT", path.display()))?;
+        } else if token.eq_ignore_ascii_case("END") {
+            if lexer
+                .required(|| format!("{}: expected LIBRARY after END", path.display()))?
+                .is_keyword("LIBRARY")
+            {
+                hit_end_library = true;
+                break;
+            }
+            return value_error(format!("{}: expected END LIBRARY", path.display()));
+        } else if token.bytes == b";" {
+            // Empty top-level statement.
+        } else {
+            let kind = token.as_str();
+            lexer.skip_statement(|| {
+                format!("{}: unterminated {} statement", path.display(), kind)
+            })?;
+        }
+    }
+
+    if lexer.pushed.is_none() {
+        lexer.skip_ws_and_comments();
+    }
+    Ok((file, lexer.current_pos(), hit_end_library))
+}
+
 fn parse_metadata_file(
     path: &Path,
     mode: MacroMode,
@@ -489,85 +1037,132 @@ fn parse_metadata_file(
     parse_vias: bool,
 ) -> LefResult<MetadataFile> {
     let parse = || {
-        let input = open_input(path).map_err(LefError::Io)?;
-        let mut lexer = LefLexer::new(input);
-        let mut file = MetadataFile::default();
-        while let Some(token) = lexer.next()? {
-            match token.text.to_ascii_uppercase().as_str() {
-                "MACRO" => {
-                    let name = group_name(&mut lexer, path, "MACRO")?;
-                    if selection.is_none_or(|wanted| wanted.contains(&name)) {
-                        file.macros
-                            .push(parse_macro_body(&mut lexer, path, &name, mode)?);
-                    } else {
-                        consume_group(&mut lexer, Some(&name), path, "MACRO", &name)?;
-                    }
-                }
-                "SITE" if parse_sites => {
-                    let name = group_name(&mut lexer, path, "SITE")?;
-                    file.sites.push(parse_site_body(&mut lexer, path, name)?);
-                }
-                "LAYER" if parse_layers => {
-                    let name = group_name(&mut lexer, path, "LAYER")?;
-                    file.layers.push(parse_layer_body(&mut lexer, path, name)?);
-                }
-                "VIA" if parse_vias => {
-                    let name = group_name(&mut lexer, path, "VIA")?;
-                    file.vias.push(parse_via(&mut lexer, path, name)?);
-                }
-                "VIARULE" if parse_vias => {
-                    let name = group_name(&mut lexer, path, "VIARULE")?;
-                    let first = lexer
-                        .required(|| format!("{}: unterminated VIARULE {name}", path.display()))?;
-                    if first.is_keyword("GENERATE") {
-                        file.via_rules
-                            .push(parse_generated_rule(&mut lexer, path, name)?);
-                    } else {
-                        lexer.push(first);
-                        skip_named_metadata_group(&mut lexer, path, "VIARULE", Some(&name), false)?;
-                    }
-                }
-                "SITE" | "LAYER" | "VIA" | "VIARULE" | "NONDEFAULTRULE" | "ARRAY" => {
-                    let name = group_name(&mut lexer, path, &token.text)?;
-                    skip_named_metadata_group(
-                        &mut lexer,
-                        path,
-                        &token.text,
-                        Some(&name),
-                        token.is_keyword("NONDEFAULTRULE"),
-                    )?;
-                }
-                "UNITS" if !parse_sites => {
-                    if skip_library_units(&mut lexer, path)? {
-                        break;
-                    }
-                }
-                "UNITS" | "SPACING" | "IRDROP" | "PROPERTYDEFINITIONS" => {
-                    skip_named_metadata_group(&mut lexer, path, &token.text, None, false)?;
-                }
-                "NOISETABLE" | "CORRECTIONTABLE" => {
-                    lexer.skip_statement(|| {
-                        format!("{}: unterminated {} header", path.display(), token.text)
-                    })?;
-                    skip_named_metadata_group(&mut lexer, path, &token.text, None, false)?;
-                }
-                "BEGINEXT" => {
-                    lexer.skip_extension(|| format!("{}: unterminated BEGINEXT", path.display()))?
-                }
-                "END" => {
-                    if lexer
-                        .required(|| format!("{}: expected LIBRARY after END", path.display()))?
-                        .is_keyword("LIBRARY")
-                    {
-                        break;
-                    }
-                    return value_error(format!("{}: expected END LIBRARY", path.display()));
-                }
-                ";" => (),
-                _ => lexer.skip_statement(|| {
-                    format!("{}: unterminated {} statement", path.display(), token.text)
-                })?,
+        let bytes = read_lef_bytes(path).map_err(LefError::Io)?;
+        let budget = crate::threads::budget();
+        if budget <= 1 || bytes.len() < PARALLEL_LEF_MIN_BYTES {
+            let (file, _, _) = parse_top_level_chunk(
+                &bytes,
+                0,
+                bytes.len(),
+                false,
+                path,
+                mode,
+                selection,
+                parse_sites,
+                parse_layers,
+                parse_vias,
+            )?;
+            return Ok(file);
+        }
+
+        // Parse technology header sequentially up to the first top-level MACRO.
+        let (mut file, first_macro_pos, hit_end) = parse_top_level_chunk(
+            &bytes,
+            0,
+            bytes.len(),
+            true,
+            path,
+            mode,
+            selection,
+            parse_sites,
+            parse_layers,
+            parse_vias,
+        )?;
+        if hit_end || first_macro_pos >= bytes.len() {
+            return Ok(file);
+        }
+
+        let target_chunks = (budget * 2).clamp(2, 64);
+        let splits = find_macro_split_candidates(&bytes, first_macro_pos, target_chunks);
+        if splits.len() <= 2 {
+            let (rest, _, _) = parse_top_level_chunk(
+                &bytes,
+                first_macro_pos,
+                bytes.len(),
+                false,
+                path,
+                mode,
+                selection,
+                parse_sites,
+                parse_layers,
+                parse_vias,
+            )?;
+            file.extend(rest);
+            return Ok(file);
+        }
+
+        // Speculatively parse each chunk in parallel, then inductively verify
+        // that every chunk boundary matches the previous chunk's exact end.
+        let chunk_results: Vec<LefResult<(MetadataFile, usize, bool)>> =
+            crate::threads::install(|| {
+                splits
+                    .par_windows(2)
+                    .map(|pair| {
+                        parse_top_level_chunk(
+                            &bytes,
+                            pair[0],
+                            pair[1],
+                            false,
+                            path,
+                            mode,
+                            selection,
+                            parse_sites,
+                            parse_layers,
+                            parse_vias,
+                        )
+                    })
+                    .collect()
+            });
+
+        let mut expected_pos = splits[0];
+        let mut ended_library = false;
+        for (c, result) in chunk_results.into_iter().enumerate() {
+            if ended_library {
+                break;
             }
+            if splits[c] == expected_pos {
+                let (chunk_file, end_pos, ended) = result?;
+                file.extend(chunk_file);
+                expected_pos = end_pos;
+                ended_library = ended;
+            } else if splits[c] > expected_pos {
+                let (gap_file, end_pos, ended) = parse_top_level_chunk(
+                    &bytes,
+                    expected_pos,
+                    splits[c],
+                    false,
+                    path,
+                    mode,
+                    selection,
+                    parse_sites,
+                    parse_layers,
+                    parse_vias,
+                )?;
+                file.extend(gap_file);
+                expected_pos = end_pos;
+                ended_library = ended;
+                if !ended_library && splits[c] == expected_pos {
+                    let (chunk_file, end_pos, ended) = result?;
+                    file.extend(chunk_file);
+                    expected_pos = end_pos;
+                    ended_library = ended;
+                }
+            }
+        }
+        if !ended_library && expected_pos < bytes.len() {
+            let (tail_file, _, _) = parse_top_level_chunk(
+                &bytes,
+                expected_pos,
+                bytes.len(),
+                false,
+                path,
+                mode,
+                selection,
+                parse_sites,
+                parse_layers,
+                parse_vias,
+            )?;
+            file.extend(tail_file);
         }
         Ok(file)
     };
@@ -580,7 +1175,7 @@ fn parse_metadata_file(
 /// The macro reader has historically accepted abbreviated LEFs with unit
 /// declarations but no `END UNITS`. Follow complete unit statements in
 /// either spelling and return the first following top-level declaration.
-fn skip_library_units<R: Read>(lexer: &mut LefLexer<R>, path: &Path) -> LefResult<bool> {
+fn skip_library_units(lexer: &mut LefLexer<'_>, path: &Path) -> LefResult<bool> {
     let missing = || format!("{}: unterminated UNITS statement", path.display());
     while let Some(token) = lexer.next()? {
         if token.is_keyword("END") {
@@ -594,7 +1189,7 @@ fn skip_library_units<R: Read>(lexer: &mut LefLexer<R>, path: &Path) -> LefResul
             return value_error(format!(
                 "{}: expected END UNITS, got END {}",
                 path.display(),
-                end.text
+                end.as_str()
             ));
         }
         if [
@@ -619,24 +1214,25 @@ fn skip_library_units<R: Read>(lexer: &mut LefLexer<R>, path: &Path) -> LefResul
     Ok(false)
 }
 
-pub(super) fn group_name<R: Read>(
-    lexer: &mut LefLexer<R>,
+#[inline]
+fn group_name_slice<'a>(
+    lexer: &mut LefLexer<'a>,
     path: &Path,
     kind: &str,
-) -> LefResult<String> {
+) -> LefResult<SliceToken<'a>> {
     let missing = || format!("{}: expected name after {kind}", path.display());
     let token = lexer.required(missing)?;
     if token.is_keyword(";") {
         return value_error(missing());
     }
-    Ok(token.text)
+    Ok(token)
 }
 
-fn parse_site_body<R: Read>(
-    lexer: &mut LefLexer<R>,
-    path: &Path,
-    name: String,
-) -> LefResult<SiteData> {
+pub(super) fn group_name(lexer: &mut LefLexer<'_>, path: &Path, kind: &str) -> LefResult<String> {
+    Ok(group_name_slice(lexer, path, kind)?.to_owned_string())
+}
+
+fn parse_site_body(lexer: &mut LefLexer<'_>, path: &Path, name: String) -> LefResult<SiteData> {
     let ctx = || format!("{}: SITE {name} ", path.display());
     let mut size = None;
     loop {
@@ -648,7 +1244,8 @@ fn parse_site_body<R: Read>(
         if token.is_keyword("SIZE") {
             size = Some(parse_size(lexer, &ctx)?);
         } else {
-            lexer.skip_statement(|| format!("{}unterminated {} statement", ctx(), token.text))?;
+            let text = token.as_str();
+            lexer.skip_statement(|| format!("{}unterminated {} statement", ctx(), text))?;
         }
     }
     let (width, height) = size.ok_or_else(|| LefError::Value(format!("{}missing SIZE", ctx())))?;
@@ -659,26 +1256,22 @@ fn parse_site_body<R: Read>(
     })
 }
 
-fn parse_layer_body<R: Read>(
-    lexer: &mut LefLexer<R>,
-    path: &Path,
-    name: String,
-) -> LefResult<LayerData> {
+fn parse_layer_body(lexer: &mut LefLexer<'_>, path: &Path, name: String) -> LefResult<LayerData> {
     let mut layer = LayerData::new(name);
     let layer_name = layer.name.clone();
     let ctx = || format!("{}: LAYER {layer_name} ", path.display());
     loop {
         let token = lexer.required(|| format!("{}missing END {layer_name}", ctx()))?;
-        let key = token.text.to_ascii_uppercase();
+        let key = token.as_str().to_ascii_uppercase();
         let missing = || format!("{}unterminated {key} statement", ctx());
         match key.as_str() {
             "END" => {
                 let end = lexer.required(|| format!("{}expected END {layer_name}", ctx()))?;
-                if end.text != layer_name {
+                if end.bytes != layer_name.as_bytes() {
                     return value_error(format!(
                         "{}expected END {layer_name}, got END {}",
                         ctx(),
-                        end.text
+                        end.as_str()
                     ));
                 }
                 return Ok(layer);
@@ -689,9 +1282,9 @@ fn parse_layer_body<R: Read>(
                     return value_error(format!("{}missing {key} value", ctx()));
                 }
                 if key == "TYPE" {
-                    layer.kind = LayerKind::from_lef(value.text);
+                    layer.kind = LayerKind::from_lef(value.to_owned_string());
                 } else {
-                    layer.direction = LayerDirection::from_lef(&value.text);
+                    layer.direction = LayerDirection::from_lef(&value.as_str());
                 }
                 lexer.consume_statement(missing)?;
             }
@@ -705,13 +1298,13 @@ fn parse_layer_body<R: Read>(
                     break;
                 }
                 if property.is_keyword("LEF58_TYPE")
-                    && let Some(subtype) = value.quoted_text().and_then(parse_lef58_type)
+                    && let Some(subtype) = value.quoted_text().as_deref().and_then(parse_lef58_type)
                 {
                     layer.lef58_type = Some(subtype);
                 } else if property.is_keyword("LEF58_CUTCLASS")
                     && let Some(text) = value.quoted_text()
                 {
-                    layer.cut_classes.extend(parse_lef58_cutclasses(text));
+                    layer.cut_classes.extend(parse_lef58_cutclasses(&text));
                 }
             },
             "PITCH" | "OFFSET" => {
@@ -825,8 +1418,8 @@ fn parse_lef58_cutclasses(value: &str) -> Vec<CutClassData> {
 
 /// Skip LEF technology sections. Recognize nested groups at statement
 /// boundaries so their names cannot be mistaken for a top-level declaration.
-fn skip_named_metadata_group<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn skip_named_metadata_group(
+    lexer: &mut LefLexer<'_>,
     path: &Path,
     kind: &str,
     name: Option<&str>,
@@ -839,7 +1432,10 @@ fn skip_named_metadata_group<R: Read>(
         let token = lexer.required(missing)?;
         if token.is_keyword("END") {
             let end = lexer.required(missing)?;
-            let matches = name.map_or_else(|| end.is_keyword(expected), |name| end.text == name);
+            let matches = name.map_or_else(
+                || end.is_keyword(expected),
+                |name| end.bytes == name.as_bytes(),
+            );
             if matches {
                 return Ok(());
             }
@@ -850,7 +1446,7 @@ fn skip_named_metadata_group<R: Read>(
             return value_error(format!(
                 "{}: expected END {expected}, got END {}",
                 path.display(),
-                end.text,
+                end.as_str(),
             ));
         }
         if (kind == "VIA" && (token.is_keyword("DEFAULT") || token.is_keyword("GENERATED")))
@@ -861,8 +1457,9 @@ fn skip_named_metadata_group<R: Read>(
         if (kind == "NONDEFAULTRULE" && (token.is_keyword("LAYER") || token.is_keyword("VIA")))
             || (kind == "ARRAY" && token.is_keyword("FLOORPLAN"))
         {
-            let nested = group_name(lexer, path, &token.text)?;
-            skip_named_metadata_group(lexer, path, &token.text, Some(&nested), false)?;
+            let nested_kind = token.as_str();
+            let nested = group_name(lexer, path, &nested_kind)?;
+            skip_named_metadata_group(lexer, path, &nested_kind, Some(&nested), false)?;
         } else if kind == "ARRAY" && token.is_keyword("DEFAULTCAP") {
             lexer.required(missing)?; // Number of entries.
             skip_named_metadata_group(lexer, path, "DEFAULTCAP", None, false)?;
@@ -878,8 +1475,8 @@ fn skip_named_metadata_group<R: Read>(
 
 /// Consume unrequested PIN, PORT, OBS, or DENSITY contents with the raw
 /// statement skipper. A named PIN may contain nested bare-END PORTs.
-fn skip_metadata_group<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn skip_metadata_group(
+    lexer: &mut LefLexer<'_>,
     end_name: Option<&str>,
     ctx: &impl Fn() -> String,
 ) -> LefResult<()> {
@@ -893,13 +1490,14 @@ fn skip_metadata_group<R: Read>(
         } else if token.is_keyword("BEGINEXT") {
             lexer.skip_extension(|| format!("{}unterminated BEGINEXT", ctx()))?;
         } else if !token.is_keyword(";") {
-            lexer.skip_statement(|| format!("{}unterminated {} statement", ctx(), token.text))?;
+            lexer
+                .skip_statement(|| format!("{}unterminated {} statement", ctx(), token.as_str()))?;
         }
     }
 }
 
-fn parse_macro_body<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn parse_macro_body(
+    lexer: &mut LefLexer<'_>,
     path: &Path,
     macro_name: &str,
     mode: MacroMode,
@@ -912,7 +1510,7 @@ fn parse_macro_body<R: Read>(
     let mut class = None;
     let mut site = None;
     let mut pins: Vec<Arc<PinData>> = Vec::new();
-    let mut pin_index: HashMap<String, usize> = HashMap::new();
+    let mut pin_index: FastHashMap<String, usize> = FastHashMap::with_hasher(FxBuildHasher);
     let mut obstructions = Vec::new();
     let mut deferred_pins = Vec::new();
     let mut deferred_obs = Vec::new();
@@ -921,14 +1519,13 @@ fn parse_macro_body<R: Read>(
         let Some(token) = lexer.next()? else {
             return value_error(format!("{}missing END", ctx()));
         };
-        if token.text.eq_ignore_ascii_case("END") {
+        if token.eq_ignore_ascii_case("END") {
             lexer.consume_end_name(Some(macro_name))?;
             break;
         }
-        if token.text.eq_ignore_ascii_case("PIN") {
-            let pin_name = lexer
-                .required(|| format!("{}expected pin name after PIN", ctx()))?
-                .text;
+        if token.eq_ignore_ascii_case("PIN") {
+            let pin_tok = lexer.required(|| format!("{}expected pin name after PIN", ctx()))?;
+            let pin_name = pin_tok.as_str();
             match mode {
                 MacroMode::Full
                 | MacroMode::Metadata { include_pins: true }
@@ -969,7 +1566,7 @@ fn parse_macro_body<R: Read>(
             }
             continue;
         }
-        if token.text.eq_ignore_ascii_case("OBS") || token.text.eq_ignore_ascii_case("DENSITY") {
+        if token.eq_ignore_ascii_case("OBS") || token.eq_ignore_ascii_case("DENSITY") {
             if token.is_keyword("OBS")
                 && let MacroMode::Targeted(opts) = mode
             {
@@ -985,9 +1582,11 @@ fn parse_macro_body<R: Read>(
                     obstructions.push(obs);
                 }
             } else if metadata {
-                skip_metadata_group(lexer, None, &|| format!("{}{}: ", ctx(), token.text))?;
+                let kind = token.as_str();
+                skip_metadata_group(lexer, None, &|| format!("{}{}: ", ctx(), kind))?;
             } else {
-                consume_group(lexer, None, path, &token.text, macro_name)?;
+                let kind = token.as_str();
+                consume_group(lexer, None, path, &kind, macro_name)?;
             }
             continue;
         }
@@ -999,13 +1598,13 @@ fn parse_macro_body<R: Read>(
             }
             continue;
         }
-        if token.text.eq_ignore_ascii_case("ORIGIN") {
+        if token.eq_ignore_ascii_case("ORIGIN") {
             origin_x = parse_number(lexer, &ctx, "ORIGIN x")?;
             origin_y = parse_number(lexer, &ctx, "ORIGIN y")?;
             lexer.consume_statement(|| format!("{}unterminated ORIGIN", ctx()))?;
             continue;
         }
-        if token.text.eq_ignore_ascii_case("SIZE") {
+        if token.eq_ignore_ascii_case("SIZE") {
             size = Some(parse_size(lexer, &ctx)?);
             continue;
         }
@@ -1019,17 +1618,19 @@ fn parse_macro_body<R: Read>(
                 if name.is_keyword(";") {
                     return value_error(format!("{}expected SITE name", ctx()));
                 }
-                site = Some(name.text);
+                site = Some(name.to_owned_string());
             }
             if token.is_keyword("BEGINEXT") {
                 lexer.skip_extension(|| format!("{}unterminated BEGINEXT", ctx()))?;
             } else {
-                lexer
-                    .skip_statement(|| format!("{}unterminated {} statement", ctx(), token.text))?;
+                lexer.skip_statement(|| {
+                    format!("{}unterminated {} statement", ctx(), token.as_str())
+                })?;
             }
         } else {
-            lexer
-                .consume_statement(|| format!("{}unterminated {} statement", ctx(), token.text))?;
+            lexer.consume_statement(|| {
+                format!("{}unterminated {} statement", ctx(), token.as_str())
+            })?;
         }
     }
 
@@ -1065,27 +1666,28 @@ fn parse_macro_body<R: Read>(
     })
 }
 
-fn parse_size<R: Read>(
-    lexer: &mut LefLexer<R>,
-    ctx: &impl Fn() -> String,
-) -> LefResult<(f64, f64)> {
+fn parse_size(lexer: &mut LefLexer<'_>, ctx: &impl Fn() -> String) -> LefResult<(f64, f64)> {
     let width = parse_number(lexer, ctx, "SIZE width")?;
     let by = lexer.required(|| format!("{}expected BY in SIZE", ctx()))?;
-    if !by.text.eq_ignore_ascii_case("BY") {
-        return value_error(format!("{}expected BY in SIZE, got '{}'", ctx(), by.text));
+    if !by.eq_ignore_ascii_case("BY") {
+        return value_error(format!(
+            "{}expected BY in SIZE, got '{}'",
+            ctx(),
+            by.as_str()
+        ));
     }
     let height = parse_number(lexer, ctx, "SIZE height")?;
     lexer.consume_statement(|| format!("{}unterminated SIZE", ctx()))?;
     Ok((width, height))
 }
 
-fn parse_class<R: Read>(lexer: &mut LefLexer<R>, ctx: &impl Fn() -> String) -> LefResult<String> {
+fn parse_class(lexer: &mut LefLexer<'_>, ctx: &impl Fn() -> String) -> LefResult<String> {
     let missing = || format!("{}expected CLASS value", ctx());
     let first = lexer.required(missing)?;
     if first.is_keyword(";") {
         return value_error(missing());
     }
-    let mut class = first.text;
+    let mut class = first.to_owned_string();
     loop {
         let token = lexer.required(|| format!("{}unterminated CLASS", ctx()))?;
         if token.is_keyword(";") {
@@ -1093,7 +1695,7 @@ fn parse_class<R: Read>(lexer: &mut LefLexer<R>, ctx: &impl Fn() -> String) -> L
             return Ok(class);
         }
         class.push(' ');
-        class.push_str(&token.text);
+        class.push_str(&token.as_str());
     }
 }
 
@@ -1126,8 +1728,8 @@ fn block_geometry_mode(class: Option<&str>) -> GeometryMode {
     }
 }
 
-fn read_geometry_group<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn read_geometry_group(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
     mode: GeometryMode,
     pending: &mut Vec<Vec<u8>>,
@@ -1141,8 +1743,8 @@ fn read_geometry_group<R: Read>(
 }
 
 /// Preserve raw statements until their macro class or pin use is known.
-fn capture_geometry_group<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn capture_geometry_group(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
 ) -> LefResult<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -1155,18 +1757,11 @@ fn capture_geometry_group<R: Read>(
         if token.is_keyword("BEGINEXT") {
             lexer.skip_extension(|| format!("{}unterminated BEGINEXT", ctx()))?;
         } else if !token.is_keyword(";") {
-            bytes.extend_from_slice(token.text.as_bytes());
+            bytes.extend_from_slice(token.bytes);
             bytes.push(b' ');
-            lexer
-                .lexer
-                .read_until_semicolon(&mut bytes)
-                .map_err(|err| {
-                    if err.kind() == io::ErrorKind::UnexpectedEof {
-                        LefError::Value(format!("{}unterminated {} statement", ctx(), token.text))
-                    } else {
-                        LefError::Io(err)
-                    }
-                })?;
+            lexer.read_until_semicolon_into(&mut bytes, || {
+                format!("{}unterminated {} statement", ctx(), token.as_str())
+            })?;
             bytes.push(b';');
         }
     }
@@ -1179,24 +1774,22 @@ fn parse_captured_geometry(
     groups
         .into_iter()
         .map(|bytes| {
-            let mut lexer = LefLexer {
-                lexer: Lexer::with_buffer_limit(bytes.as_slice(), bytes.len()),
-                pushed: None,
-            };
+            let mut lexer = LefLexer::new(&bytes);
             parse_geometry_group(&mut lexer, ctx)
         })
         .collect()
 }
 
-fn parse_geometry_group<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn parse_geometry_group(
+    lexer: &mut LefLexer<'_>,
     ctx: &impl Fn() -> String,
 ) -> LefResult<PortData> {
     let mut data = PortData::default();
-    let mut layer = None;
+    let mut layer: Option<&str> = None;
+    let mut owned_layer: Option<String> = None;
     loop {
         let token = lexer.required(|| format!("{}missing END", ctx()))?;
-        let missing = || format!("{}unterminated {} statement", ctx(), token.text);
+        let missing = || format!("{}unterminated {} statement", ctx(), token.as_str());
         if token.is_keyword("END") {
             return Ok(data);
         }
@@ -1205,11 +1798,20 @@ fn parse_geometry_group<R: Read>(
             if name.is_keyword(";") {
                 return value_error(format!("{}expected LAYER name", ctx()));
             }
-            layer = Some(name.text);
+            match name.as_str() {
+                Cow::Borrowed(s) => {
+                    owned_layer = None;
+                    layer = Some(s);
+                }
+                Cow::Owned(s) => {
+                    layer = None;
+                    owned_layer = Some(s);
+                }
+            }
             lexer.skip_statement(missing)?;
         } else if token.is_keyword("RECT") || token.is_keyword("POLYGON") {
-            let Some(layer) = layer.as_ref() else {
-                return value_error(format!("{}{} appears before LAYER", ctx(), token.text));
+            let Some(layer_name) = layer.or(owned_layer.as_deref()) else {
+                return value_error(format!("{}{} appears before LAYER", ctx(), token.as_str()));
             };
             let kind = if token.is_keyword("RECT") {
                 "RECT"
@@ -1223,7 +1825,7 @@ fn parse_geometry_group<R: Read>(
             if shape.points.is_empty() {
                 let [x0, y0, x1, y1] = shape.bbox;
                 data.rects.push(Arc::new(RectData {
-                    layer: layer.clone(),
+                    layer: layer_name.to_owned(),
                     mask: shape.mask,
                     x0,
                     y0,
@@ -1232,7 +1834,7 @@ fn parse_geometry_group<R: Read>(
                 }));
             } else {
                 data.polygons.push(PolygonData {
-                    layer: layer.clone(),
+                    layer: layer_name.to_owned(),
                     mask: shape.mask,
                     bbox: shape.bbox,
                     points: shape.points,
@@ -1247,8 +1849,8 @@ fn parse_geometry_group<R: Read>(
     }
 }
 
-fn parse_pin_body<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn parse_pin_body(
+    lexer: &mut LefLexer<'_>,
     path: &Path,
     macro_name: &str,
     pin_name: &str,
@@ -1264,11 +1866,11 @@ fn parse_pin_body<R: Read>(
         let Some(token) = lexer.next()? else {
             return value_error(format!("{}missing END", ctx()));
         };
-        if token.text.eq_ignore_ascii_case("END") {
+        if token.eq_ignore_ascii_case("END") {
             lexer.consume_end_name(Some(pin_name))?;
             break;
         }
-        if token.text.eq_ignore_ascii_case("PORT") {
+        if token.eq_ignore_ascii_case("PORT") {
             match mode {
                 PinMode::Legacy => ports.push(Arc::new(parse_port_body(lexer, &ctx)?)),
                 _ => {
@@ -1288,19 +1890,19 @@ fn parse_pin_body<R: Read>(
             }
             continue;
         }
-        if token.text.eq_ignore_ascii_case("DIRECTION") {
+        if token.eq_ignore_ascii_case("DIRECTION") {
             let value = lexer.required(|| format!("{}expected DIRECTION value", ctx()))?;
-            direction = Some(value.text.to_ascii_lowercase());
+            direction = Some(value.as_str().to_ascii_lowercase());
             lexer.consume_statement(|| format!("{}unterminated DIRECTION", ctx()))?;
             continue;
         }
-        if token.text.eq_ignore_ascii_case("USE") {
+        if token.eq_ignore_ascii_case("USE") {
             let value = lexer.required(|| format!("{}expected USE value", ctx()))?;
-            use_kind = Some(value.text.to_ascii_lowercase());
+            use_kind = Some(value.as_str().to_ascii_lowercase());
             lexer.consume_statement(|| format!("{}unterminated USE", ctx()))?;
             continue;
         }
-        let missing = || format!("{}unterminated {} statement", ctx(), token.text);
+        let missing = || format!("{}unterminated {} statement", ctx(), token.as_str());
         if matches!(mode, PinMode::Legacy) {
             lexer.consume_statement(missing)?;
         } else if token.is_keyword("BEGINEXT") {
@@ -1332,11 +1934,9 @@ fn parse_pin_body<R: Read>(
     ))
 }
 
-fn parse_port_body<R: Read, F: Fn() -> String>(
-    lexer: &mut LefLexer<R>,
-    ctx: &F,
-) -> LefResult<PortData> {
-    let mut layer: Option<String> = None;
+fn parse_port_body<F: Fn() -> String>(lexer: &mut LefLexer<'_>, ctx: &F) -> LefResult<PortData> {
+    let mut layer: Option<&str> = None;
+    let mut owned_layer: Option<String> = None;
     let mut rects: Vec<Arc<RectData>> = Vec::new();
     let mut polygons: Vec<PolygonData> = Vec::new();
     let mut unsupported = false;
@@ -1345,25 +1945,34 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
         let Some(token) = lexer.next()? else {
             return value_error(format!("{}PORT missing END", ctx()));
         };
-        if token.text.eq_ignore_ascii_case("END") {
+        if token.eq_ignore_ascii_case("END") {
             break;
         }
-        if token.text.eq_ignore_ascii_case("LAYER") {
+        if token.eq_ignore_ascii_case("LAYER") {
             let value = lexer.required(|| format!("{}expected LAYER name", ctx()))?;
-            layer = Some(value.text);
+            match value.as_str() {
+                Cow::Borrowed(s) => {
+                    owned_layer = None;
+                    layer = Some(s);
+                }
+                Cow::Owned(s) => {
+                    layer = None;
+                    owned_layer = Some(s);
+                }
+            }
             lexer.consume_statement(|| format!("{}unterminated LAYER", ctx()))?;
             continue;
         }
-        if token.text.eq_ignore_ascii_case("RECT") {
-            let Some(layer_name) = layer.as_deref() else {
+        if token.eq_ignore_ascii_case("RECT") {
+            let Some(layer_name) = layer.or(owned_layer.as_deref()) else {
                 return value_error(format!("{}RECT appears before LAYER", ctx()));
             };
             let mut first = lexer.required(|| format!("{}truncated RECT", ctx()))?;
-            if first.text.eq_ignore_ascii_case("MASK") {
+            if first.eq_ignore_ascii_case("MASK") {
                 let _mask = lexer.required(|| format!("{}expected RECT MASK number", ctx()))?;
                 first = lexer.required(|| format!("{}truncated RECT", ctx()))?;
             }
-            if first.text.eq_ignore_ascii_case("ITERATE") {
+            if first.eq_ignore_ascii_case("ITERATE") {
                 unsupported = true;
                 lexer.consume_statement(|| format!("{}unterminated RECT", ctx()))?;
                 continue;
@@ -1373,7 +1982,7 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
             let (x1, y1) = parse_rect_point(lexer, first, ctx)?;
             lexer.consume_statement(|| format!("{}unterminated RECT", ctx()))?;
             rects.push(Arc::new(RectData {
-                layer: layer_name.to_string(),
+                layer: layer_name.to_owned(),
                 mask: None,
                 x0: x0.min(x1),
                 y0: y0.min(y1),
@@ -1382,8 +1991,8 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
             }));
             continue;
         }
-        if token.text.eq_ignore_ascii_case("POLYGON") {
-            let Some(layer_name) = layer.as_deref() else {
+        if token.eq_ignore_ascii_case("POLYGON") {
+            let Some(layer_name) = layer.or(owned_layer.as_deref()) else {
                 return value_error(format!("{}POLYGON appears before LAYER", ctx()));
             };
             let Some(shape) = parse_geometry(lexer, ctx, "POLYGON")? else {
@@ -1391,19 +2000,20 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
                 continue;
             };
             polygons.push(PolygonData {
-                layer: layer_name.to_string(),
+                layer: layer_name.to_owned(),
                 mask: shape.mask,
                 bbox: shape.bbox,
                 points: shape.points,
             });
             continue;
         }
-        if token.text.eq_ignore_ascii_case("PATH") || token.text.eq_ignore_ascii_case("VIA") {
+        if token.eq_ignore_ascii_case("PATH") || token.eq_ignore_ascii_case("VIA") {
             unsupported = true;
-            lexer.consume_statement(|| format!("{}unterminated {}", ctx(), token.text))?;
+            lexer.consume_statement(|| format!("{}unterminated {}", ctx(), token.as_str()))?;
             continue;
         }
-        lexer.consume_statement(|| format!("{}unterminated {} statement", ctx(), token.text))?;
+        lexer
+            .consume_statement(|| format!("{}unterminated {} statement", ctx(), token.as_str()))?;
     }
 
     Ok(PortData {
@@ -1415,8 +2025,8 @@ fn parse_port_body<R: Read, F: Fn() -> String>(
 
 /// Skip a group without allocating its contents, tracking nested groups so the
 /// terminating `END` is matched at the right level.
-fn consume_group<R: Read>(
-    lexer: &mut LefLexer<R>,
+fn consume_group(
+    lexer: &mut LefLexer<'_>,
     end_name: Option<&str>,
     path: &Path,
     kind: &str,
@@ -1426,36 +2036,38 @@ fn consume_group<R: Read>(
         let Some(token) = lexer.next()? else {
             return value_error(format!("{}: unterminated {kind} {label}", path.display()));
         };
-        if token.text.eq_ignore_ascii_case("END") {
+        if token.eq_ignore_ascii_case("END") {
             lexer.consume_end_name(end_name)?;
             return Ok(());
         }
-        if token.text.eq_ignore_ascii_case("PIN") {
-            let pin_name = lexer
-                .required(|| format!("{}: expected pin name after PIN", path.display()))?
-                .text;
+        if token.eq_ignore_ascii_case("PIN") {
+            let pin_tok =
+                lexer.required(|| format!("{}: expected pin name after PIN", path.display()))?;
+            let pin_name = pin_tok.as_str();
             consume_group(lexer, Some(&pin_name), path, "PIN", &pin_name)?;
             continue;
         }
-        if token.text.eq_ignore_ascii_case("PORT")
-            || token.text.eq_ignore_ascii_case("OBS")
-            || token.text.eq_ignore_ascii_case("DENSITY")
+        if token.eq_ignore_ascii_case("PORT")
+            || token.eq_ignore_ascii_case("OBS")
+            || token.eq_ignore_ascii_case("DENSITY")
         {
-            consume_group(lexer, None, path, &token.text, label)?;
+            let nested_kind = token.as_str();
+            consume_group(lexer, None, path, &nested_kind, label)?;
             continue;
         }
         lexer.consume_statement(|| {
             format!(
                 "{}: unterminated {} statement in {kind} {label}",
                 path.display(),
-                token.text
+                token.as_str()
             )
         })?;
     }
 }
 
-pub(super) fn parse_number<R: Read, F: Fn() -> String>(
-    lexer: &mut LefLexer<R>,
+#[inline]
+pub(super) fn parse_number<F: Fn() -> String>(
+    lexer: &mut LefLexer<'_>,
     ctx: &F,
     what: &str,
 ) -> LefResult<f64> {
@@ -1463,67 +2075,76 @@ pub(super) fn parse_number<R: Read, F: Fn() -> String>(
     parse_number_token(lexer, token, ctx, what)
 }
 
-pub(super) fn parse_number_token<R: Read, F: Fn() -> String>(
-    lexer: &mut LefLexer<R>,
-    mut token: Token,
+#[inline]
+pub(super) fn parse_number_token<'a, F: Fn() -> String>(
+    lexer: &mut LefLexer<'a>,
+    token: SliceToken<'a>,
     ctx: &F,
     what: &str,
 ) -> LefResult<f64> {
     // The shared lexer treats '+' as a DEF delimiter. In a LEF number it
     // can also be an exponent sign adjacent to the mantissa's E.
-    if token.text.ends_with(['E', 'e'])
+    let mut num_bytes = token.bytes;
+    if matches!(num_bytes.last(), Some(b'E' | b'e'))
         && let Some(exponent) = lexer.next()?
     {
-        if exponent.offset == token.offset + token.text.len() as u64
-            && exponent.text.starts_with('+')
+        if exponent.offset == token.offset + num_bytes.len() as u64
+            && exponent.bytes.starts_with(b"+")
         {
-            token.text.push_str(&exponent.text);
+            let start = token.offset as usize;
+            let end = exponent.offset as usize + exponent.bytes.len();
+            num_bytes = &lexer.bytes[start..end];
         } else {
             lexer.push(exponent);
         }
     }
-    match token.text.parse::<f64>() {
-        Ok(value) if value.is_finite() => Ok(value),
-        _ => value_error(format!("{}invalid {what}: '{}'", ctx(), token.text)),
+    match parse_ascii_f64_trimmed(num_bytes) {
+        Some(value) if value.is_finite() => Ok(value),
+        _ => value_error(format!(
+            "{}invalid {what}: '{}'",
+            ctx(),
+            String::from_utf8_lossy(num_bytes)
+        )),
     }
 }
 
-fn parse_rect_coordinate<R: Read, F: Fn() -> String>(
-    lexer: &mut LefLexer<R>,
-    ctx: &F,
-) -> LefResult<f64> {
+#[inline]
+fn parse_rect_coordinate<F: Fn() -> String>(lexer: &mut LefLexer<'_>, ctx: &F) -> LefResult<f64> {
     let token = lexer.required(|| format!("{}truncated RECT", ctx()))?;
-    parse_coordinate(&token, ctx)
+    parse_coordinate(token, ctx)
 }
+
 /// Read one PORT `RECT` point, written either `x y` or `( x y )`.
-fn parse_rect_point<R: Read, F: Fn() -> String>(
-    lexer: &mut LefLexer<R>,
-    first: Token,
+#[inline]
+fn parse_rect_point<'a, F: Fn() -> String>(
+    lexer: &mut LefLexer<'a>,
+    first: SliceToken<'a>,
     ctx: &F,
 ) -> LefResult<(f64, f64)> {
-    if first.text == "(" {
+    if first.bytes == b"(" {
         let x = parse_rect_coordinate(lexer, ctx)?;
         let y = parse_rect_coordinate(lexer, ctx)?;
         let close = lexer.required(|| format!("{}truncated RECT", ctx()))?;
-        if close.text != ")" {
+        if close.bytes != b")" {
             return value_error(format!("{}expected ')' in RECT", ctx()));
         }
         Ok((x, y))
     } else {
         Ok((
-            parse_coordinate(&first, ctx)?,
+            parse_coordinate(first, ctx)?,
             parse_rect_coordinate(lexer, ctx)?,
         ))
     }
 }
 
-fn parse_coordinate<F: Fn() -> String>(token: &Token, ctx: &F) -> LefResult<f64> {
-    match token.text.parse::<f64>() {
-        Ok(value) if value.is_finite() => Ok(value),
+#[inline]
+fn parse_coordinate<F: Fn() -> String>(token: SliceToken<'_>, ctx: &F) -> LefResult<f64> {
+    match parse_ascii_f64_trimmed(token.bytes) {
+        Some(value) if value.is_finite() => Ok(value),
         _ => value_error(format!(
             "{}malformed RECT coordinate '{}'",
             ctx(),
-            token.text
+            token.as_str()
         )),
     }
 }
@@ -1642,6 +2263,109 @@ mod tests {
         assert_eq!(library.macros.len(), 1);
         assert_eq!(library.macros[0].name, "KEEP");
     }
+
+    #[test]
+    fn parallel_intra_file_lef_matches_1t_with_adversarial_macro_lookalikes() {
+        use std::fmt::Write as _;
+
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = crate::threads::set_threads(None);
+            }
+        }
+        let _restore = Restore;
+
+        let mut text = String::with_capacity(300 * 1024);
+        text.push_str(
+            "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             SITE core\n  CLASS CORE ;\n  SIZE 0.46 BY 2.72 ;\nEND core\n\
+             LAYER met1\n  TYPE ROUTING ;\n  DIRECTION HORIZONTAL ;\n  PITCH 0.34 ;\nEND met1\n",
+        );
+
+        let count = 900usize;
+        for i in 0..count {
+            if i == 250 {
+                // False `\nMACRO` inside a line comment
+                text.push_str("# comment line\n# MACRO FAKE_COMMENT\n");
+            }
+            if i == 500 {
+                // False `\nMACRO` inside BEGINEXT ... ENDEXT
+                text.push_str("BEGINEXT \"custom\"\nMACRO FAKE_IN_EXT\n  SIZE 9 BY 9 ;\nEND FAKE_IN_EXT\nENDEXT\n");
+            }
+            if i == 650 {
+                // Mid-file SITE declaration between macros
+                text.push_str("SITE dbl\n  CLASS CORE ;\n  SIZE 0.46 BY 5.44 ;\nEND dbl\n");
+            }
+            let _ = writeln!(text, "MACRO CELL_{i}");
+            let _ = writeln!(text, "  CLASS CORE ;");
+            let _ = writeln!(
+                text,
+                "  ORIGIN -1.25e-1 2.5e+00 ;\n  SIZE {:.3} BY {:.3} ;\n  SITE core ;",
+                1.0 + (i as f64) * 0.01,
+                2.72
+            );
+            if i == 375 {
+                // False `\nMACRO` inside a quoted PROPERTY value
+                text.push_str("  PROPERTY note \"line1\nMACRO FAKE_IN_QUOTE\n  SIZE 8 BY 8 ;\nEND FAKE_IN_QUOTE\" ;\n");
+            }
+            let _ = writeln!(
+                text,
+                "  PIN A\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n    PORT\n      LAYER met1 ;\n      RECT ( 0.1 0.2 ) ( 0.5 0.6 ) ;\n      POLYGON 0 0 1 0 1 1 ;\n    END\n  END A\n  OBS\n    LAYER met1 ;\n    RECT 0 0 0.4 0.4 ;\n  END\nEND CELL_{i}"
+            );
+        }
+        text.push_str("END LIBRARY\n");
+        assert!(text.len() > PARALLEL_LEF_MIN_BYTES);
+
+        let path = tempfile_path();
+        std::fs::write(&path, &text).unwrap();
+
+        let opts = LefParseOptions {
+            parse_layers: true,
+            parse_vias: true,
+            pin_geometry: PinGeometryFilter::All,
+            parse_obs: ObsFilter::All,
+        };
+
+        crate::threads::set_threads(Some(1)).unwrap();
+        let lib_1t = parse_lef_with_options(std::slice::from_ref(&path), &opts).unwrap();
+        let sizes_1t = macro_sizes(std::slice::from_ref(&path)).unwrap();
+
+        crate::threads::set_threads(Some(4)).unwrap();
+        let lib_4t = parse_lef_with_options(std::slice::from_ref(&path), &opts).unwrap();
+        let sizes_4t = macro_sizes(std::slice::from_ref(&path)).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(lib_1t.macros().len(), count);
+        assert_eq!(lib_4t.macros().len(), count);
+        assert_eq!(lib_1t.sites().len(), 2);
+        assert_eq!(lib_4t.sites().len(), 2);
+        assert_eq!(lib_1t.layers().len(), 1);
+        assert_eq!(lib_4t.layers().len(), 1);
+        assert_eq!(sizes_1t, sizes_4t);
+
+        for (m1, m4) in lib_1t.macros().iter().zip(lib_4t.macros().iter()) {
+            assert_eq!(m1.name, m4.name);
+            assert_eq!(m1.width, m4.width);
+            assert_eq!(m1.height, m4.height);
+            assert_eq!(m1.origin_x, m4.origin_x);
+            assert_eq!(m1.origin_y, m4.origin_y);
+            assert_eq!(m1.pins().len(), m4.pins().len());
+            assert_eq!(m1.obstructions().len(), m4.obstructions().len());
+            assert_eq!(
+                m1.pins()[0].ports[0].rects[0].x1,
+                m4.pins()[0].ports[0].rects[0].x1
+            );
+            assert_eq!(
+                m1.pins()[0].ports[0].polygons[0].points,
+                m4.pins()[0].ports[0].polygons[0].points
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,8 +2463,16 @@ fn parse_metadata_library(
     let files = parse_lef_files(paths, |path| {
         parse_metadata_file(path, mode, selection, parse_sites, parse_layers, parse_vias)
     });
+    let mut parsed_files = Vec::with_capacity(files.len());
+    let mut total_macros = 0usize;
     for file in files {
         let file = file?;
+        total_macros += file.macros.len();
+        parsed_files.push(file);
+    }
+    library.macros.reserve(total_macros);
+    library.macro_index.reserve(total_macros);
+    for file in parsed_files {
         for data in file.macros {
             library.insert(data);
         }
