@@ -1,5 +1,6 @@
 use flate2::write::GzEncoder;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -8,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 mod clock_roles;
+mod simd_scan;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
 
 /// Unit scales resolved from the library header and inherited by every cell
@@ -670,6 +672,161 @@ pub struct ElectromigrationData {
     pub tables: Vec<TimingTableData>,
 }
 
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct CcsVectorEntry {
+    /// `reference_time` when bit 3 of `flags_and_template` is set.
+    pub reference_time: f64,
+    /// Start index in [`CcsVectorSet::pool`] where
+    /// `[index_1.., index_2.., index_3.., values..]` are laid out contiguously.
+    pub data_start: u32,
+    pub values_len: u32,
+    pub index_1_len: u16,
+    pub index_2_len: u16,
+    pub index_3_len: u16,
+    /// Bits 0..=2: `local_axes` (local `index_1`/`index_2`/`index_3` present).
+    /// Bit 3: `has_reference_time`.
+    /// Bits 4..=15: `template_slot` (`0` = `None`, `k` = `templates[k - 1]`).
+    pub flags_and_template: u16,
+}
+
+/// Flat contiguous storage for CCS `vector` sub-tables (`output_current_*`,
+/// `output_voltage_*`). Packs all vector floats into one `Vec<f64>`, all
+/// descriptors into 24-byte `CcsVectorEntry` records, and deduplicates
+/// template names / axis roles per wave container (~100x fewer heap
+/// allocations than `Vec<TimingTableData>`).
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct CcsVectorSet {
+    pub pool: Vec<f64>,
+    pub entries: Vec<CcsVectorEntry>,
+    pub templates: Vec<(String, [Option<String>; 3], [Vec<f64>; 3])>,
+}
+
+impl CcsVectorSet {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn intern_template(&mut self, name: &str) -> Option<u16> {
+        for (i, (existing, _, _)) in self.templates.iter().enumerate() {
+            if existing == name {
+                return Some((i + 1) as u16);
+            }
+        }
+        if self.templates.len() >= 4095 {
+            return None;
+        }
+        self.templates.push((
+            name.to_owned(),
+            [None, None, None],
+            [Vec::new(), Vec::new(), Vec::new()],
+        ));
+        Some(self.templates.len() as u16)
+    }
+
+    fn resolve_templates(
+        &mut self,
+        templates: &[(String, [Option<String>; 3])],
+        template_axes: &[[Vec<f64>; 3]],
+        index: &TemplateIndex<'_>,
+    ) {
+        if self.templates.is_empty() {
+            return;
+        }
+        let mut missing_axes_mask: u8 = 0;
+        for entry in &self.entries {
+            missing_axes_mask |= (!entry.flags_and_template) as u8 & 0x7;
+            if missing_axes_mask == 0x7 {
+                break;
+            }
+        }
+        for (name, axis_vars, inherited_axes) in &mut self.templates {
+            if let Some(pos) = index.get(name) {
+                *axis_vars = templates[pos].1.clone();
+                if missing_axes_mask != 0 {
+                    for (axis_idx, dst) in inherited_axes.iter_mut().enumerate() {
+                        if (missing_axes_mask & (1 << axis_idx)) != 0 {
+                            dst.clone_from(&template_axes[pos][axis_idx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn materialize_one(&self, idx: usize) -> TimingTableData {
+        let entry = self.entries[idx];
+        let mut off = entry.data_start as usize;
+        let n1 = entry.index_1_len as usize;
+        let n2 = entry.index_2_len as usize;
+        let n3 = entry.index_3_len as usize;
+        let nv = entry.values_len as usize;
+        let mut index_1 = self.pool[off..off + n1].to_vec();
+        off += n1;
+        let mut index_2 = self.pool[off..off + n2].to_vec();
+        off += n2;
+        let mut index_3 = self.pool[off..off + n3].to_vec();
+        off += n3;
+        let values = self.pool[off..off + nv].to_vec();
+
+        let local_axes = [
+            (entry.flags_and_template & 0x1) != 0,
+            (entry.flags_and_template & 0x2) != 0,
+            (entry.flags_and_template & 0x4) != 0,
+        ];
+        let reference_time = if (entry.flags_and_template & 0x8) != 0 {
+            Some(entry.reference_time)
+        } else {
+            None
+        };
+        let slot = (entry.flags_and_template >> 4) as usize;
+        let (template, axis_vars) = if slot > 0 {
+            let (tname, avars, taxes) = &self.templates[slot - 1];
+            if !local_axes[0] {
+                index_1.clone_from(&taxes[0]);
+            }
+            if !local_axes[1] {
+                index_2.clone_from(&taxes[1]);
+            }
+            if !local_axes[2] {
+                index_3.clone_from(&taxes[2]);
+            }
+            (Some(tname.clone()), avars.clone())
+        } else {
+            (None, [None, None, None])
+        };
+
+        TimingTableData {
+            name: String::from("vector"),
+            sigma_type: None,
+            index_1,
+            index_2,
+            index_3,
+            values,
+            template,
+            axis_vars,
+            reference_time,
+            vectors: Vec::new(),
+            compact_vectors: CcsVectorSet::default(),
+            local_axes,
+        }
+    }
+
+    pub fn materialize_all(&self) -> Vec<TimingTableData> {
+        (0..self.entries.len())
+            .map(|i| self.materialize_one(i))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CcsnStageData {
     pub name: String,
@@ -684,6 +841,10 @@ pub struct CcsnStageData {
     pub dc_current: Option<TimingTableData>,
     pub output_voltage_rise: Vec<TimingTableData>,
     pub output_voltage_fall: Vec<TimingTableData>,
+    #[doc(hidden)]
+    pub compact_output_voltage_rise: CcsVectorSet,
+    #[doc(hidden)]
+    pub compact_output_voltage_fall: CcsVectorSet,
 }
 
 #[derive(Debug, Clone)]
@@ -703,7 +864,76 @@ pub struct TimingTableData {
     pub axis_vars: [Option<String>; 3],
     pub reference_time: Option<f64>,
     pub vectors: Vec<TimingTableData>,
+    #[doc(hidden)]
+    pub compact_vectors: CcsVectorSet,
     local_axes: [bool; 3],
+}
+
+impl TimingTableData {
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_vectors(&self) -> bool {
+        !self.vectors.is_empty() || !self.compact_vectors.is_empty()
+    }
+
+    pub(crate) fn materialize_compact_vectors(&mut self) {
+        if !self.compact_vectors.is_empty() {
+            self.vectors = self.compact_vectors.materialize_all();
+            self.compact_vectors = CcsVectorSet::default();
+        }
+        for v in &mut self.vectors {
+            v.materialize_compact_vectors();
+        }
+    }
+}
+
+impl CellData {
+    pub(crate) fn materialize_compact_vectors(&mut self) {
+        fn mat_stages(stages: &mut [CcsnStageData]) {
+            for stage in stages {
+                if let Some(dc) = stage.dc_current.as_mut() {
+                    dc.materialize_compact_vectors();
+                }
+                if !stage.compact_output_voltage_rise.is_empty() {
+                    stage.output_voltage_rise = stage.compact_output_voltage_rise.materialize_all();
+                    stage.compact_output_voltage_rise = CcsVectorSet::default();
+                }
+                if !stage.compact_output_voltage_fall.is_empty() {
+                    stage.output_voltage_fall = stage.compact_output_voltage_fall.materialize_all();
+                    stage.compact_output_voltage_fall = CcsVectorSet::default();
+                }
+            }
+        }
+        fn mat_arcs(arcs: &mut [TimingArcData]) {
+            for arc in arcs {
+                for t in &mut arc.tables {
+                    t.materialize_compact_vectors();
+                }
+                for t in &mut arc.sigma_tables {
+                    t.materialize_compact_vectors();
+                }
+                mat_stages(&mut arc.ccsn_stages);
+            }
+        }
+        fn mat_pins(pins: &mut [PinData]) {
+            for pin in pins {
+                mat_arcs(&mut pin.timing_arcs);
+                mat_stages(&mut pin.ccsn_stages);
+            }
+        }
+        mat_pins(&mut self.pins);
+        for bus in &mut self.buses {
+            mat_pins(&mut bus.pins);
+            mat_arcs(&mut bus.timing_arcs);
+        }
+        for bundle in &mut self.bundles {
+            mat_pins(&mut bundle.pins);
+            mat_arcs(&mut bundle.timing_arcs);
+        }
+        if let Some(tc) = self.test_cell.as_mut() {
+            mat_pins(&mut tc.pins);
+        }
+    }
 }
 
 /// Minimum decompressed input size before engaging parallel cell parsing.
@@ -717,17 +947,10 @@ pub fn parse_file_document(
     filter: Option<HashSet<String>>,
     skip_tables: bool,
 ) -> Result<Document, ParseLoadError> {
-    if crate::threads::budget() <= 1 {
-        let reader = open_input(path).map_err(ParseLoadError::Io)?;
-        let mut parser = Parser::new(reader, filter, skip_tables).map_err(ParseLoadError::Parse)?;
-        let mut document = parser.parse_document().map_err(ParseLoadError::Parse)?;
-        document.source_path = Some(path.to_string());
-        return Ok(document);
-    }
-
+    let parallel = crate::threads::budget() > 1;
     let data = read_to_memory(Path::new(path)).map_err(ParseLoadError::Io)?;
-    let mut document =
-        parse_slice_document(&data, filter, skip_tables).map_err(ParseLoadError::Parse)?;
+    let mut document = parse_slice_document(&data, filter, skip_tables, parallel)
+        .map_err(ParseLoadError::Parse)?;
     document.source_path = Some(path.to_string());
     Ok(document)
 }
@@ -736,12 +959,13 @@ fn parse_slice_document(
     data: &[u8],
     filter: Option<HashSet<String>>,
     skip_tables: bool,
+    parallel: bool,
 ) -> Result<Document, ParseError> {
-    if data.len() < PARALLEL_MIN_BYTES {
+    if !parallel || data.len() < PARALLEL_MIN_BYTES {
         let mut parser = Parser::from_slice(data, filter, skip_tables)?;
         let mut document = parser.parse_document()?;
         document.source_len = data.len();
-        document.source_hash = fnv1a(data);
+        document.source_hash = simd_scan::fast_source_hash(data, false);
         return Ok(document);
     }
 
@@ -760,9 +984,10 @@ fn parse_slice_document(
     let units = document.units;
     let templates = &document.templates;
     let template_axes = &document.template_axes;
+    let template_index = TemplateIndex::new(templates);
 
-    if deferred.len() < PARALLEL_MIN_CELLS {
-        document.source_hash = fnv1a(data);
+    if deferred.len() + deferred_scaled.len() < PARALLEL_MIN_CELLS {
+        document.source_hash = simd_scan::fast_source_hash(data, true);
         let mut cells = Vec::with_capacity(deferred.len());
         for cell in deferred {
             cells.push(parse_deferred_cell(
@@ -772,6 +997,7 @@ fn parse_slice_document(
                 units,
                 templates,
                 template_axes,
+                &template_index,
             )?);
         }
         document.cells = cells;
@@ -784,6 +1010,7 @@ fn parse_slice_document(
                 units,
                 templates,
                 template_axes,
+                &template_index,
             )?);
         }
         document.scaled_cells = scaled_cells;
@@ -800,7 +1027,7 @@ fn parse_slice_document(
 
     let (source_hash, (cell_results, scaled_results)) = crate::threads::install(|| {
         rayon::join(
-            || fnv1a(data),
+            || simd_scan::fast_source_hash(data, true),
             || {
                 rayon::join(
                     || {
@@ -814,6 +1041,7 @@ fn parse_slice_document(
                                     units,
                                     templates,
                                     template_axes,
+                                    &template_index,
                                 )
                             })
                             .collect::<Vec<Result<CellData, ParseError>>>()
@@ -829,6 +1057,7 @@ fn parse_slice_document(
                                     units,
                                     templates,
                                     template_axes,
+                                    &template_index,
                                 )
                             })
                             .collect::<Vec<Result<(String, CellData), ParseError>>>()
@@ -867,11 +1096,17 @@ fn parse_deferred_cell(
     units: UnitContext,
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
+    template_index: &TemplateIndex<'_>,
 ) -> Result<CellData, ParseError> {
     let mut parser = Parser::from_subslice(data, cell.body_start, cell.body_end, skip_tables)?;
     let (mut parsed, _) = parser.parse_cell_body(cell.name)?;
     apply_units(std::slice::from_mut(&mut parsed), units);
-    resolve_table_templates(std::slice::from_mut(&mut parsed), templates, template_axes);
+    resolve_table_templates_indexed(
+        std::slice::from_mut(&mut parsed),
+        templates,
+        template_axes,
+        template_index,
+    );
     Ok(parsed)
 }
 
@@ -882,6 +1117,7 @@ fn parse_deferred_scaled_cell(
     units: UnitContext,
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
+    template_index: &TemplateIndex<'_>,
 ) -> Result<(String, CellData), ParseError> {
     let operating_condition = cell.operating_condition;
     let parsed = parse_deferred_cell(
@@ -896,6 +1132,7 @@ fn parse_deferred_scaled_cell(
         units,
         templates,
         template_axes,
+        template_index,
     )?;
     Ok((operating_condition, parsed))
 }
@@ -929,6 +1166,7 @@ pub fn lex_all(reader: Box<dyn Read + '_>) -> Result<Vec<String>, ParseError> {
     while let Some(tok) = lexer.next_token()? {
         match tok.kind {
             TokenKind::Word(v) => out.push(format!("W{v}")),
+            TokenKind::Borrowed(b) => out.push(format!("W{}", String::from_utf8_lossy(b))),
             TokenKind::Symbol(b) => out.push(format!("S{}", b as char)),
         }
     }
@@ -1495,7 +1733,9 @@ pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
         return Ok(buf);
     }
     let mut file = File::open(path)?;
-    let file_len = file.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+    let meta = file.metadata().ok();
+    let file_len = meta.as_ref().map(|m| m.len() as usize).unwrap_or(0);
+    let is_regular = meta.as_ref().is_some_and(|m| m.is_file());
     let mut header = [0u8; 2];
     let mut header_len = 0;
     while header_len < header.len() {
@@ -1515,7 +1755,50 @@ pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
         decoder.read_to_end(&mut buf)?;
         Ok(buf)
     } else {
-        let mut buf = Vec::with_capacity(file_len.max(header_len));
+        #[cfg(unix)]
+        {
+            const PARALLEL_READ_MIN_BYTES: usize = 8 * 1024 * 1024;
+            const PARALLEL_READ_CHUNK: usize = 4 * 1024 * 1024;
+            if is_regular && file_len >= PARALLEL_READ_MIN_BYTES && crate::threads::budget() > 1 {
+                use std::os::unix::fs::FileExt;
+                // On Linux glibc, `vec![0u8; file_len]` for large sizes uses
+                // `mmap(MAP_ANONYMOUS)`, so pages are faulted in parallel by
+                // each worker thread alongside `pread` from the page cache.
+                let mut buf = vec![0u8; file_len];
+                buf[..header_len].copy_from_slice(&header[..header_len]);
+                let results: Vec<io::Result<usize>> = crate::threads::install(|| {
+                    buf[header_len..]
+                        .par_chunks_mut(PARALLEL_READ_CHUNK)
+                        .enumerate()
+                        .map(|(chunk_idx, slot)| {
+                            let base_offset = (header_len + chunk_idx * PARALLEL_READ_CHUNK) as u64;
+                            let mut filled = 0usize;
+                            while filled < slot.len() {
+                                match file.read_at(&mut slot[filled..], base_offset + filled as u64)
+                                {
+                                    Ok(0) => break,
+                                    Ok(n) => filled += n,
+                                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            Ok(filled)
+                        })
+                        .collect()
+                });
+                let mut total = header_len;
+                for res in results {
+                    total += res?;
+                }
+                buf.truncate(total);
+                return Ok(buf);
+            }
+        }
+        // +1 spare byte prevents `read_to_end` from growing/reallocating the
+        // entire buffer just to probe EOF after reading `file_len` bytes.
+        let mut buf = Vec::with_capacity(file_len.saturating_add(1).max(header_len));
         buf.extend_from_slice(&header[..header_len]);
         file.read_to_end(&mut buf)?;
         Ok(buf)
@@ -1697,30 +1980,11 @@ fn skip_bare_word(d: &[u8], start: usize, symbol: impl Fn(u8) -> bool) -> usize 
 }
 
 /// At `d[i] == '{'`, return the index just past the matching `}`.
-pub(crate) fn match_braces(d: &[u8], mut i: usize) -> usize {
-    let mut depth = 0usize;
-    while let Some(&byte) = d.get(i) {
-        match byte {
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return i;
-                }
-            }
-            b'"' | b'\'' => i = skip_quoted(d, i),
-            b'#' => i = skip_trivia(d, i),
-            b'/' if matches!(d.get(i + 1), Some(b'/' | b'*')) => i = skip_trivia(d, i),
-            b'\\' if matches!(d.get(i + 1), Some(b'\n' | b'\r')) => i += 2,
-            byte if byte.is_ascii_whitespace() || is_symbol(byte) => i += 1,
-            _ => i = skip_bare_word(d, i, is_symbol),
-        }
+pub(crate) fn match_braces(d: &[u8], i: usize) -> usize {
+    if d.get(i) != Some(&b'{') {
+        return i;
     }
-    i
+    simd_scan::skip_braces_fast(d, i + 1, d.len(), 1).unwrap_or(d.len())
 }
 
 pub(crate) fn skip_to_semicolon(d: &[u8], mut i: usize) -> usize {
@@ -1784,6 +2048,25 @@ pub(crate) fn index_cells(d: &[u8]) -> LibraryScan {
             continue;
         }
         let tok_start = i;
+        if crate::threads::budget() > 1
+            && n.saturating_sub(tok_start) >= simd_scan::PARALLEL_SCAN_MIN_BYTES
+            && tok_start + 4 <= n
+            && &d[tok_start..tok_start + 4] == b"cell"
+            && (tok_start + 4 == n
+                || !(d[tok_start + 4].is_ascii_alphanumeric() || d[tok_start + 4] == b'_'))
+        {
+            let (scanned, end_pos) = simd_scan::parallel_scan_deferred_cells(d, tok_start, n, None);
+            if end_pos > tok_start {
+                if !scanned.is_empty() && first_cell.is_none() {
+                    first_cell = Some(tok_start);
+                }
+                for cell in scanned {
+                    cells.push((cell.name, cell.item_start, cell.body_end));
+                }
+                i = end_pos;
+                continue;
+            }
+        }
         let (name, j) = read_token(d, i);
         if name.is_empty() {
             i += 1;
@@ -1898,24 +2181,37 @@ impl LibraryIndex {
             .ranges
             .get(name)
             .ok_or_else(|| CellLookupError::Unknown(name.to_string()))?;
-        let mut doc = parse_slice_as_library(&self.library_name, &self.data[start..end], false)
-            .map_err(CellLookupError::Parse)?;
-        // The cell slice is parsed on its own, so the library header's units
-        // and templates have to be applied to it here.
-        if let Some(cell) = doc.cells.first_mut() {
-            apply_units(std::slice::from_mut(cell), self.header.units);
-            resolve_table_templates(
-                std::slice::from_mut(cell),
-                &self.header.templates,
-                &self.header.template_axes,
-            );
-            let style = self.header.bus_naming_style();
-            resolve_bus_types(std::slice::from_mut(cell), &self.header.bus_types, &style);
+        let mut parser =
+            Parser::from_subslice(&self.data, start, end, false).map_err(CellLookupError::Parse)?;
+        let group = parser.take_word().map_err(CellLookupError::Parse)?;
+        if group != "cell" {
+            return Err(CellLookupError::Empty(name.to_string()));
         }
-        doc.cells
+        parser.expect_symbol(b'(').map_err(CellLookupError::Parse)?;
+        let cell_name = parser
+            .read_args(&group)
+            .map_err(CellLookupError::Parse)?
             .into_iter()
             .next()
-            .ok_or_else(|| CellLookupError::Empty(name.to_string()))
+            .unwrap_or_default();
+        parser.expect_symbol(b'{').map_err(CellLookupError::Parse)?;
+        let (mut cell, _) = parser
+            .parse_cell_body(cell_name)
+            .map_err(CellLookupError::Parse)?;
+        apply_units(std::slice::from_mut(&mut cell), self.header.units);
+        resolve_table_templates(
+            std::slice::from_mut(&mut cell),
+            &self.header.templates,
+            &self.header.template_axes,
+        );
+        let style = self.header.bus_naming_style();
+        resolve_bus_types(
+            std::slice::from_mut(&mut cell),
+            &self.header.bus_types,
+            &style,
+        );
+        cell.materialize_compact_vectors();
+        Ok(cell)
     }
 
     pub(crate) fn cell_source_by_name(&self, name: &str) -> Result<String, CellSourceError> {
@@ -1962,15 +2258,66 @@ pub fn open_library_index(path: &str) -> Result<LibraryIndex, ParseLoadError> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TokenKind {
+#[derive(Debug, Clone)]
+pub(crate) enum TokenKind<'a> {
+    /// Zero-copy borrowed ASCII/UTF-8 word directly from an in-memory slice.
+    Borrowed(&'a [u8]),
     Word(String),
     Symbol(u8),
 }
 
+impl<'a> TokenKind<'a> {
+    #[inline]
+    fn word_bytes(&self) -> Option<&[u8]> {
+        match self {
+            TokenKind::Borrowed(b) => Some(b),
+            TokenKind::Word(s) => Some(s.as_bytes()),
+            TokenKind::Symbol(_) => None,
+        }
+    }
+
+    #[inline]
+    fn into_word_cow(self) -> Option<Cow<'a, str>> {
+        match self {
+            TokenKind::Borrowed(b) => Some(match std::str::from_utf8(b) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(b),
+            }),
+            TokenKind::Word(s) => Some(Cow::Owned(s)),
+            TokenKind::Symbol(_) => None,
+        }
+    }
+
+    #[inline]
+    fn word_cow(&self) -> Option<Cow<'_, str>> {
+        match self {
+            TokenKind::Borrowed(b) => Some(match std::str::from_utf8(b) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(b),
+            }),
+            TokenKind::Word(s) => Some(Cow::Borrowed(s.as_str())),
+            TokenKind::Symbol(_) => None,
+        }
+    }
+}
+
+impl PartialEq for TokenKind<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (TokenKind::Symbol(a), TokenKind::Symbol(b)) => a == b,
+            _ => match (self.word_bytes(), other.word_bytes()) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Eq for TokenKind<'_> {}
+
 #[derive(Debug, Clone)]
-pub(crate) struct Token {
-    kind: TokenKind,
+pub(crate) struct Token<'a> {
+    kind: TokenKind<'a>,
     line: usize,
     column: usize,
     /// Byte offset of the first byte of the token in the (decompressed) source.
@@ -2079,20 +2426,19 @@ fn skip_ws_and_comments_slice(bytes: &[u8], mut pos: usize, limit: usize) -> Res
     }
 }
 
-fn read_quoted_slice(
-    full: &[u8],
+fn read_quoted_slice<'a>(
+    full: &'a [u8],
     mut pos: usize,
     limit: usize,
     quote: u8,
     quote_start: usize,
-) -> Result<(String, usize), ParseError> {
+) -> Result<(TokenKind<'a>, usize), ParseError> {
     let Some(off) = memchr::memchr2(quote, b'\\', &full[pos..limit]) else {
         let (line, column) = line_col_at(full, quote_start);
         return Err(ParseError::new(line, column, "unterminated quoted string"));
     };
     if full[pos + off] == quote {
-        let value = String::from_utf8_lossy(&full[pos..pos + off]).into_owned();
-        return Ok((value, pos + off + 1));
+        return Ok((TokenKind::Borrowed(&full[pos..pos + off]), pos + off + 1));
     }
     let mut value = Vec::with_capacity(off + 16);
     loop {
@@ -2103,7 +2449,10 @@ fn read_quoted_slice(
         value.extend_from_slice(&full[pos..pos + off]);
         pos += off;
         if full[pos] == quote {
-            return Ok((String::from_utf8_lossy(&value).into_owned(), pos + 1));
+            return Ok((
+                TokenKind::Word(String::from_utf8_lossy(&value).into_owned()),
+                pos + 1,
+            ));
         }
         pos += 1;
         let Some(&esc) = full.get(pos).filter(|_| pos < limit) else {
@@ -2121,71 +2470,6 @@ fn read_quoted_slice(
             other => value.push(other),
         }
     }
-}
-
-fn skip_braces_slice(
-    full: &[u8],
-    mut pos: usize,
-    limit: usize,
-    mut depth: usize,
-) -> Result<usize, ParseError> {
-    while depth > 0 {
-        pos = skip_ws_and_comments_slice(full, pos, limit).map_err(|err_pos| {
-            let (line, column) = line_col_at(full, err_pos);
-            ParseError::new(line, column, "unterminated block comment")
-        })?;
-        if pos >= limit {
-            let (line, column) = line_col_at(full, pos);
-            return Err(ParseError::new(
-                line,
-                column,
-                "unexpected end of file while skipping group",
-            ));
-        }
-        let tok_start = pos;
-        let byte = full[pos];
-        pos += 1;
-        match byte {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b'"' | b'\'' => loop {
-                let Some(off) = memchr::memchr2(byte, b'\\', &full[pos..limit]) else {
-                    let (line, column) = line_col_at(full, tok_start);
-                    return Err(ParseError::new(line, column, "unterminated quoted string"));
-                };
-                pos += off;
-                if full[pos] == byte {
-                    pos += 1;
-                    break;
-                }
-                pos += 1;
-                if pos < limit {
-                    pos += 1;
-                }
-            },
-            other if is_symbol(other) => {}
-            _ => {
-                while pos < limit {
-                    let next = full[pos];
-                    if next.is_ascii_whitespace()
-                        || is_symbol(next)
-                        || (next == b'/' && pos + 1 < limit && matches!(full[pos + 1], b'*' | b'/'))
-                    {
-                        break;
-                    }
-                    pos += 1;
-                    if next == b'\\' && pos < limit {
-                        let esc = full[pos];
-                        pos += 1;
-                        if esc == b'\r' && pos < limit && full[pos] == b'\n' {
-                            pos += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(pos)
 }
 
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2226,10 +2510,14 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub fn position_of(&self, token: &Token) -> (usize, usize) {
+    pub fn position_of(&self, token: &Token<'_>) -> (usize, usize) {
+        self.position_at(token.start, token.line, token.column)
+    }
+
+    pub fn position_at(&self, start: usize, line: usize, column: usize) -> (usize, usize) {
         match self.backing {
-            LexerBacking::Slice { full, .. } => line_col_at(full, token.start),
-            LexerBacking::Stream { .. } => (token.line, token.column),
+            LexerBacking::Slice { full, .. } => line_col_at(full, start),
+            LexerBacking::Stream { .. } => (line, column),
         }
     }
 
@@ -2240,11 +2528,24 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    #[inline]
+    fn slice_backing(&self) -> Option<(&'a [u8], usize)> {
+        match self.backing {
+            LexerBacking::Slice { full, limit } => Some((full, limit)),
+            LexerBacking::Stream { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn set_slice_cursor(&mut self, pos: usize) {
+        self.cursor = pos;
+    }
+
     fn next_token_slice(
         &mut self,
         full: &'a [u8],
         limit: usize,
-    ) -> Result<Option<Token>, ParseError> {
+    ) -> Result<Option<Token<'a>>, ParseError> {
         let pos = skip_ws_and_comments_slice(full, self.cursor, limit).map_err(|err_pos| {
             let (line, column) = line_col_at(full, err_pos);
             ParseError::new(line, column, "unterminated block comment")
@@ -2268,10 +2569,10 @@ impl<'a> Lexer<'a> {
             }));
         }
         if byte == b'"' || byte == b'\'' {
-            let (value, end) = read_quoted_slice(full, pos, limit, byte, start)?;
+            let (kind, end) = read_quoted_slice(full, pos, limit, byte, start)?;
             self.cursor = end;
             return Ok(Some(Token {
-                kind: TokenKind::Word(value),
+                kind,
                 line: 0,
                 column: 0,
                 start,
@@ -2337,7 +2638,7 @@ impl<'a> Lexer<'a> {
 
         self.cursor = pos;
         Ok(Some(Token {
-            kind: TokenKind::Word(String::from_utf8_lossy(&full[start..pos]).into_owned()),
+            kind: TokenKind::Borrowed(&full[start..pos]),
             line: 0,
             column: 0,
             start,
@@ -2345,7 +2646,7 @@ impl<'a> Lexer<'a> {
         }))
     }
 
-    pub fn next_token(&mut self) -> Result<Option<Token>, ParseError> {
+    pub fn next_token(&mut self) -> Result<Option<Token<'a>>, ParseError> {
         if let LexerBacking::Slice { full, limit } = self.backing {
             return self.next_token_slice(full, limit);
         }
@@ -2525,7 +2826,7 @@ impl<'a> Lexer<'a> {
     /// hashes and positions every byte but allocates no tokens or values.
     pub fn skip_braces(&mut self, mut depth: usize) -> Result<(), ParseError> {
         if let LexerBacking::Slice { full, limit } = self.backing {
-            self.cursor = skip_braces_slice(full, self.cursor, limit, depth)?;
+            self.cursor = simd_scan::skip_braces_fast(full, self.cursor, limit, depth)?;
             return Ok(());
         }
         while depth > 0 {
@@ -2704,7 +3005,7 @@ pub(crate) struct LibraryUnits {
 
 pub(crate) struct Parser<'a> {
     lexer: Lexer<'a>,
-    current: Option<Token>,
+    current: Option<Token<'a>>,
     cell_filter: Option<HashSet<String>>,
     /// Skip floating-point table bodies (`cell_rise`, power, CCSN) without
     /// materializing them. Structural metadata (pins, arcs, scalars) is kept.
@@ -2972,6 +3273,34 @@ impl<'a> Parser<'a> {
     ) -> Result<(), ParseError> {
         while !self.consume_symbol(b'}')? {
             let item_start = self.current_offset();
+            if self.deferred_cells.is_some()
+                && crate::threads::budget() > 1
+                && matches!(
+                    self.current,
+                    Some(Token {
+                        kind: TokenKind::Borrowed(b"cell"),
+                        ..
+                    })
+                )
+                && let Some((full, limit)) = self.lexer.slice_backing()
+                && limit.saturating_sub(item_start) >= simd_scan::PARALLEL_SCAN_MIN_BYTES
+            {
+                let (scanned, end_pos) = simd_scan::parallel_scan_deferred_cells(
+                    full,
+                    item_start,
+                    limit,
+                    self.cell_filter.as_ref(),
+                );
+                if end_pos > item_start {
+                    if let Some(deferred) = self.deferred_cells.as_mut() {
+                        deferred.extend(scanned);
+                    }
+                    self.lexer.set_slice_cursor(end_pos);
+                    self.previous_end = end_pos;
+                    self.current = self.lexer.next_token()?;
+                    continue;
+                }
+            }
             let name = self.take_word()?;
             if self.consume_symbol(b'(')? {
                 let args = self.read_args(&name)?;
@@ -3991,69 +4320,95 @@ impl<'a> Parser<'a> {
         let mut electromigrations = Vec::new();
         let mut attributes = Vec::new();
         while !self.consume_symbol(b'}')? {
-            let item_name = self.take_word()?;
+            let item_name = self.take_word_cow()?;
             if self.consume_symbol(b'(')? {
-                let args = self.read_args(&item_name)?;
-                if self.consume_symbol(b'{')? {
-                    if item_name == "timing" {
-                        keep_nested(
-                            self.project_cells,
-                            &mut timing_arcs,
-                            self.parse_timing_body()?,
-                        );
-                    } else if item_name == "internal_power" {
-                        keep_nested(
-                            self.project_cells,
-                            &mut internal_powers,
-                            self.parse_internal_power_body()?,
-                        );
-                    } else if is_ccsn_stage_group(&item_name) {
-                        keep_nested(
-                            self.project_cells,
-                            &mut ccsn_stages,
-                            self.parse_ccsn_stage_body(item_name)?,
-                        );
-                    } else if item_name == "receiver_capacitance" {
-                        let mut nested = self.parse_receiver_capacitance_body()?;
-                        if !self.project_cells {
-                            receiver_capacitances.append(&mut nested);
+                match item_name.as_ref() {
+                    "timing" => {
+                        let _ = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
+                            keep_nested(
+                                self.project_cells,
+                                &mut timing_arcs,
+                                self.parse_timing_body()?,
+                            );
                         }
-                    } else if item_name == "memory_read" {
-                        let port = self.parse_memory_port_body()?;
-                        if !self.project_cells {
-                            memory_read = Some(port);
-                        }
-                    } else if item_name == "memory_write" {
-                        let port = self.parse_memory_port_body()?;
-                        if !self.project_cells {
-                            memory_write = Some(port);
-                        }
-                    } else if item_name == "electromigration" {
-                        let em = self.parse_electromigration_body()?;
-                        if !self.project_cells {
-                            electromigrations.push(em);
-                        }
-                    } else {
-                        self.skip_group_body()?;
+                        self.consume_symbol(b';')?;
                     }
-                    self.consume_symbol(b';')?;
-                } else {
-                    // Complex attribute, e.g. `rise_capacitance_range (0.55, 0.74)`.
-                    if !self.project_cells {
-                        attributes.push((item_name, args.join(", ")));
+                    "internal_power" => {
+                        let _ = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
+                            keep_nested(
+                                self.project_cells,
+                                &mut internal_powers,
+                                self.parse_internal_power_body()?,
+                            );
+                        }
+                        self.consume_symbol(b';')?;
                     }
-                    self.consume_symbol(b';')?;
+                    name if is_ccsn_stage_group(name) => {
+                        let _ = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
+                            keep_nested(
+                                self.project_cells,
+                                &mut ccsn_stages,
+                                self.parse_ccsn_stage_body(item_name.into_owned())?,
+                            );
+                        }
+                        self.consume_symbol(b';')?;
+                    }
+                    "receiver_capacitance" => {
+                        let _ = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
+                            let mut nested = self.parse_receiver_capacitance_body()?;
+                            if !self.project_cells {
+                                receiver_capacitances.append(&mut nested);
+                            }
+                        }
+                        self.consume_symbol(b';')?;
+                    }
+                    _ => {
+                        let args = self.read_args(&item_name)?;
+                        if self.consume_symbol(b'{')? {
+                            if item_name.as_ref() == "memory_read" {
+                                let port = self.parse_memory_port_body()?;
+                                if !self.project_cells {
+                                    memory_read = Some(port);
+                                }
+                            } else if item_name.as_ref() == "memory_write" {
+                                let port = self.parse_memory_port_body()?;
+                                if !self.project_cells {
+                                    memory_write = Some(port);
+                                }
+                            } else if item_name.as_ref() == "electromigration" {
+                                let em = self.parse_electromigration_body()?;
+                                if !self.project_cells {
+                                    electromigrations.push(em);
+                                }
+                            } else {
+                                self.skip_group_body_fast()?;
+                            }
+                            self.consume_symbol(b';')?;
+                        } else {
+                            // Complex attribute, e.g. `rise_capacitance_range (0.55, 0.74)`.
+                            if !self.project_cells {
+                                attributes.push((item_name.into_owned(), args.join(", ")));
+                            }
+                            self.consume_symbol(b';')?;
+                        }
+                    }
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
-                match item_name.as_str() {
+                match item_name.as_ref() {
                     "direction" => direction = Some(value.clone()),
                     "function" => function = Some(value.clone()),
                     "three_state" => three_state = Some(value.clone()),
                     "power_down_function" => power_down_function = Some(value.clone()),
                     _ => {}
                 }
-                keep_nested(self.project_cells, &mut attributes, (item_name, value));
+                if !self.project_cells {
+                    attributes.push((item_name.into_owned(), value));
+                }
             } else {
                 return Err(self.error_here("expected '(' or ':' after pin item name"));
             }
@@ -4084,47 +4439,62 @@ impl<'a> Parser<'a> {
         let mut tables = Vec::new();
         let mut sigma_tables = Vec::new();
         while !self.consume_symbol(b'}')? {
-            let item_name = self.take_word()?;
+            let item_name = self.take_word_cow()?;
             if self.consume_symbol(b'(')? {
-                let args = self.read_args(&item_name)?;
-                if self.consume_symbol(b'{')? {
-                    if is_power_table_group(&item_name) {
+                if is_power_table_group(&item_name) {
+                    let template = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
                         if self.skip_tables {
                             self.skip_group_body_fast()?;
                         } else {
-                            let template = args.first().cloned();
-                            tables.push(self.parse_timing_table_body(item_name, template)?);
+                            tables.push(
+                                self.parse_timing_table_body(item_name.into_owned(), template)?,
+                            );
                         }
-                    } else if is_sigma_table_group(&item_name) {
+                    } else if !self.project_cells {
+                        attributes.push((item_name.into_owned(), template.unwrap_or_default()));
+                    }
+                    self.consume_symbol(b';')?;
+                } else if is_sigma_table_group(&item_name) {
+                    let template = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
                         if self.skip_tables {
                             self.skip_group_body_fast()?;
                         } else {
-                            let template = args.first().cloned();
-                            let mut table = self.parse_timing_table_body(item_name, template)?;
+                            let mut table =
+                                self.parse_timing_table_body(item_name.into_owned(), template)?;
                             if table.sigma_type.is_none() {
                                 table.sigma_type = Some("early_and_late".to_string());
                             }
                             sigma_tables.push(table);
                         }
-                    } else {
-                        self.skip_group_body()?;
+                    } else if !self.project_cells {
+                        attributes.push((item_name.into_owned(), template.unwrap_or_default()));
                     }
                     self.consume_symbol(b';')?;
                 } else {
-                    if !self.project_cells {
-                        attributes.push((item_name, args.join(", ")));
+                    let args = self.read_args(&item_name)?;
+                    if self.consume_symbol(b'{')? {
+                        self.skip_group_body_fast()?;
+                        self.consume_symbol(b';')?;
+                    } else {
+                        if !self.project_cells {
+                            attributes.push((item_name.into_owned(), args.join(", ")));
+                        }
+                        self.consume_symbol(b';')?;
                     }
-                    self.consume_symbol(b';')?;
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
-                match item_name.as_str() {
+                match item_name.as_ref() {
                     "related_pin" => related_pin = Some(value.clone()),
                     "related_pg_pin" => related_pg_pin = Some(value.clone()),
                     "when" => when = Some(value.clone()),
                     _ => {}
                 }
-                keep_nested(self.project_cells, &mut attributes, (item_name, value));
+                if !self.project_cells {
+                    attributes.push((item_name.into_owned(), value));
+                }
             } else {
                 return Err(self.error_here("expected '(' or ':' after internal_power item name"));
             }
@@ -4436,13 +4806,28 @@ impl<'a> Parser<'a> {
         let mut vars: [Option<String>; 3] = [None, None, None];
         let mut axes = [Vec::new(), Vec::new(), Vec::new()];
         while !self.consume_symbol(b'}')? {
-            let item_name = self.take_word()?;
-            if self.consume_symbol(b'(')? {
+            let item_name = self.take_word_cow()?;
+            if !self.skip_tables
+                && matches!(item_name.as_ref(), "index_1" | "index_2" | "index_3")
+                && let Some(vals) = self.try_parse_float_parens()?
+            {
+                if self.consume_symbol(b'{')? {
+                    self.skip_group_body()?;
+                } else {
+                    match item_name.as_ref() {
+                        "index_1" => axes[0] = vals,
+                        "index_2" => axes[1] = vals,
+                        "index_3" => axes[2] = vals,
+                        _ => {}
+                    }
+                }
+                self.consume_symbol(b';')?;
+            } else if self.consume_symbol(b'(')? {
                 let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     self.skip_group_body()?;
                 } else if !self.skip_tables {
-                    match item_name.as_str() {
+                    match item_name.as_ref() {
                         "index_1" => axes[0] = parse_float_list(args.first()),
                         "index_2" => axes[1] = parse_float_list(args.first()),
                         "index_3" => axes[2] = parse_float_list(args.first()),
@@ -4452,7 +4837,7 @@ impl<'a> Parser<'a> {
                 self.consume_symbol(b';')?;
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
-                match item_name.as_str() {
+                match item_name.as_ref() {
                     "variable_1" => vars[0] = Some(value),
                     "variable_2" => vars[1] = Some(value),
                     "variable_3" => vars[2] = Some(value),
@@ -4517,52 +4902,67 @@ impl<'a> Parser<'a> {
         let mut sigma_tables = Vec::new();
         let mut ccsn_stages = Vec::new();
         while !self.consume_symbol(b'}')? {
-            let item_name = self.take_word()?;
+            let item_name = self.take_word_cow()?;
             if self.consume_symbol(b'(')? {
-                let args = self.read_args(&item_name)?;
-                if self.consume_symbol(b'{')? {
-                    if is_ccsn_stage_group(&item_name) {
+                if is_ccsn_stage_group(&item_name) {
+                    let _ = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
                         keep_nested(
                             self.project_cells,
                             &mut ccsn_stages,
-                            self.parse_ccsn_stage_body(item_name)?,
+                            self.parse_ccsn_stage_body(item_name.into_owned())?,
                         );
-                    } else if is_sigma_table_group(&item_name) {
+                    }
+                    self.consume_symbol(b';')?;
+                } else if is_sigma_table_group(&item_name) {
+                    let template = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
                         if self.skip_tables {
                             self.skip_group_body_fast()?;
                         } else {
-                            let template = args.first().cloned();
-                            let mut table = self.parse_timing_table_body(item_name, template)?;
+                            let mut table =
+                                self.parse_timing_table_body(item_name.into_owned(), template)?;
                             if table.sigma_type.is_none() {
                                 table.sigma_type = Some("early_and_late".to_string());
                             }
                             sigma_tables.push(table);
                         }
-                    } else if item_name == "receiver_capacitance" {
-                        // The four receiver tables ride inside a wrapper in
-                        // some libraries; they join the arc's nominal tables.
-                        let mut nested = self.parse_receiver_capacitance_body()?;
-                        tables.append(&mut nested);
-                    } else if is_timing_table_group(&item_name) {
+                    }
+                    self.consume_symbol(b';')?;
+                } else if is_timing_table_group(&item_name) {
+                    let template = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
                         if self.skip_tables {
                             self.skip_group_body_fast()?;
                         } else {
-                            let template = args.first().cloned();
-                            tables.push(self.parse_timing_table_body(item_name, template)?);
+                            tables.push(
+                                self.parse_timing_table_body(item_name.into_owned(), template)?,
+                            );
                         }
-                    } else {
-                        self.skip_group_body()?;
+                    }
+                    self.consume_symbol(b';')?;
+                } else if item_name.as_ref() == "receiver_capacitance" {
+                    let _ = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
+                        let mut nested = self.parse_receiver_capacitance_body()?;
+                        tables.append(&mut nested);
                     }
                     self.consume_symbol(b';')?;
                 } else {
-                    if !self.project_cells {
-                        attributes.push((item_name, args.join(", ")));
+                    let args = self.read_args(&item_name)?;
+                    if self.consume_symbol(b'{')? {
+                        self.skip_group_body_fast()?;
+                        self.consume_symbol(b';')?;
+                    } else {
+                        if !self.project_cells {
+                            attributes.push((item_name.into_owned(), args.join(", ")));
+                        }
+                        self.consume_symbol(b';')?;
                     }
-                    self.consume_symbol(b';')?;
                 }
             } else if self.consume_symbol(b':')? {
                 let value = self.read_simple_attribute_value()?;
-                match item_name.as_str() {
+                match item_name.as_ref() {
                     "related_pin" => related_pin = Some(value.clone()),
                     "timing_type" => timing_type = Some(value.clone()),
                     "when" => when = Some(value.clone()),
@@ -4570,7 +4970,9 @@ impl<'a> Parser<'a> {
                     "timing_sense" => timing_sense = Some(value.clone()),
                     _ => {}
                 }
-                keep_nested(self.project_cells, &mut attributes, (item_name, value));
+                if !self.project_cells {
+                    attributes.push((item_name.into_owned(), value));
+                }
             } else {
                 return Err(self.error_here("expected '(' or ':' after timing item name"));
             }
@@ -4600,61 +5002,90 @@ impl<'a> Parser<'a> {
         let mut dc_current = None;
         let mut output_voltage_rise = Vec::new();
         let mut output_voltage_fall = Vec::new();
+        let mut compact_output_voltage_rise = CcsVectorSet::default();
+        let mut compact_output_voltage_fall = CcsVectorSet::default();
         while !self.consume_symbol(b'}')? {
-            let item_name = self.take_word()?;
+            let item_name = self.take_word_cow()?;
             if self.consume_symbol(b'(')? {
-                let args = self.read_args(&item_name)?;
-                if self.consume_symbol(b'{')? {
-                    match item_name.as_str() {
-                        "dc_current" => {
+                match item_name.as_ref() {
+                    "dc_current" => {
+                        let template = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
                             if self.skip_tables {
                                 self.skip_group_body_fast()?;
                             } else {
-                                let template = args.first().cloned();
-                                dc_current =
-                                    Some(self.parse_timing_table_body(item_name, template)?);
+                                dc_current = Some(
+                                    self.parse_timing_table_body(item_name.into_owned(), template)?,
+                                );
                             }
+                            self.consume_symbol(b';')?;
+                        } else {
+                            self.consume_symbol(b';')?;
                         }
-                        "output_voltage_rise" => {
-                            if self.skip_tables {
-                                self.skip_group_body_fast()?;
-                            } else {
-                                let table = self.parse_timing_table_body(item_name, None)?;
-                                output_voltage_rise = table.vectors;
-                            }
-                        }
-                        "output_voltage_fall" => {
-                            if self.skip_tables {
-                                self.skip_group_body_fast()?;
-                            } else {
-                                let table = self.parse_timing_table_body(item_name, None)?;
-                                output_voltage_fall = table.vectors;
-                            }
-                        }
-                        "propagated_noise_high" | "propagated_noise_low" => {
-                            // TODO: deferred 4D propagated-noise parsing.
-                            self.skip_group_body()?;
-                        }
-                        _ => self.skip_group_body()?,
                     }
-                    self.consume_symbol(b';')?;
-                } else {
-                    self.consume_symbol(b';')?;
-                    if item_name == "mode" {
-                        mode = Some(args.join(", "));
+                    "output_voltage_rise" => {
+                        let _ = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
+                            if self.skip_tables {
+                                self.skip_group_body_fast()?;
+                            } else {
+                                let table = self.parse_timing_table_body(String::new(), None)?;
+                                output_voltage_rise = table.vectors;
+                                compact_output_voltage_rise = table.compact_vectors;
+                            }
+                            self.consume_symbol(b';')?;
+                        } else {
+                            self.consume_symbol(b';')?;
+                        }
+                    }
+                    "output_voltage_fall" => {
+                        let _ = self.read_single_optional_arg()?;
+                        if self.consume_symbol(b'{')? {
+                            if self.skip_tables {
+                                self.skip_group_body_fast()?;
+                            } else {
+                                let table = self.parse_timing_table_body(String::new(), None)?;
+                                output_voltage_fall = table.vectors;
+                                compact_output_voltage_fall = table.compact_vectors;
+                            }
+                            self.consume_symbol(b';')?;
+                        } else {
+                            self.consume_symbol(b';')?;
+                        }
+                    }
+                    "propagated_noise_high" | "propagated_noise_low" => {
+                        let _ = self.read_args(&item_name)?;
+                        if self.consume_symbol(b'{')? {
+                            // TODO: deferred 4D propagated-noise parsing.
+                            self.skip_group_body_fast()?;
+                        }
+                        self.consume_symbol(b';')?;
+                    }
+                    _ => {
+                        let args = self.read_args(&item_name)?;
+                        if self.consume_symbol(b'{')? {
+                            self.skip_group_body_fast()?;
+                            self.consume_symbol(b';')?;
+                        } else {
+                            self.consume_symbol(b';')?;
+                            if item_name == "mode" {
+                                mode = Some(args.join(", "));
+                            }
+                        }
                     }
                 }
             } else if self.consume_symbol(b':')? {
-                let value = self.read_simple_attribute_value()?;
-                match item_name.as_str() {
-                    "is_inverting" => is_inverting = Some(value),
-                    "is_needed" => is_needed = Some(value),
-                    "is_pass_gate" => is_pass_gate = Some(value),
-                    "stage_type" => stage_type = Some(value),
-                    "miller_cap_rise" => miller_cap_rise = parse_number(&value),
-                    "miller_cap_fall" => miller_cap_fall = parse_number(&value),
-                    "when" => when = Some(value),
-                    _ => {}
+                match item_name.as_ref() {
+                    "miller_cap_rise" => miller_cap_rise = self.read_simple_f64()?,
+                    "miller_cap_fall" => miller_cap_fall = self.read_simple_f64()?,
+                    "is_inverting" => is_inverting = Some(self.read_simple_attribute_value()?),
+                    "is_needed" => is_needed = Some(self.read_simple_attribute_value()?),
+                    "is_pass_gate" => is_pass_gate = Some(self.read_simple_attribute_value()?),
+                    "stage_type" => stage_type = Some(self.read_simple_attribute_value()?),
+                    "when" => when = Some(self.read_simple_attribute_value()?),
+                    _ => {
+                        self.skip_simple_attribute_value()?;
+                    }
                 }
             } else {
                 return Err(self.error_here("expected '(' or ':' after ccsn stage item name"));
@@ -4673,53 +5104,94 @@ impl<'a> Parser<'a> {
             dc_current,
             output_voltage_rise,
             output_voltage_fall,
+            compact_output_voltage_rise,
+            compact_output_voltage_fall,
         })
     }
 
     pub fn parse_timing_table_body(
         &mut self,
         mut name: String,
-        template: Option<String>,
+        mut template: Option<String>,
     ) -> Result<TimingTableData, ParseError> {
+        if let Some((full, limit)) = self.lexer.slice_backing() {
+            let start = self.current_offset();
+            match simd_scan::try_parse_timing_table_slice(full, start, limit, name, template) {
+                Ok((table, after_close)) => {
+                    self.lexer.set_slice_cursor(after_close);
+                    self.previous_end = after_close;
+                    self.current = self.lexer.next_token()?;
+                    return Ok(table);
+                }
+                Err((returned_name, returned_template)) => {
+                    name = returned_name;
+                    template = returned_template;
+                }
+            }
+        }
         let mut axes = [None, None, None];
         let mut sigma_type = None;
         let mut values = Vec::new();
         let mut reference_time = None;
         let mut vectors = Vec::new();
         while !self.consume_symbol(b'}')? {
-            let item_name = self.take_word()?;
-            if self.consume_symbol(b'(')? {
-                let args = self.read_args(&item_name)?;
+            let item_name = self.take_word_cow()?;
+            if matches!(
+                item_name.as_ref(),
+                "index_1" | "index_2" | "index_3" | "values"
+            ) && let Some(parsed_vals) = self.try_parse_float_parens()?
+            {
                 if self.consume_symbol(b'{')? {
-                    // A nested group: CCS `output_current_*` / `ccsn_*` tables
-                    // contain `vector` sub-groups, each a current-vs-time wave.
-                    if item_name == "vector" {
-                        let vtemplate = args.first().cloned();
-                        vectors.push(self.parse_timing_table_body(item_name, vtemplate)?);
-                    } else {
-                        self.skip_group_body()?;
-                    }
-                    self.consume_symbol(b';')?;
+                    self.skip_group_body_fast()?;
                 } else {
-                    self.consume_symbol(b';')?;
-                    match item_name.as_str() {
-                        "index_1" => axes[0] = Some(parse_float_list(args.first())),
-                        "index_2" => axes[1] = Some(parse_float_list(args.first())),
-                        "index_3" => axes[2] = Some(parse_float_list(args.first())),
-                        "values" => values = parse_float_args(&args),
+                    match item_name.as_ref() {
+                        "index_1" => axes[0] = Some(parsed_vals),
+                        "index_2" => axes[1] = Some(parsed_vals),
+                        "index_3" => axes[2] = Some(parsed_vals),
+                        "values" => values = parsed_vals,
                         _ => {}
                     }
                 }
+                self.consume_symbol(b';')?;
+            } else if self.consume_symbol(b'(')? {
+                if item_name.as_ref() == "vector" {
+                    let vtemplate = self.read_single_optional_arg()?;
+                    if self.consume_symbol(b'{')? {
+                        if vectors.is_empty() {
+                            vectors.reserve(16);
+                        }
+                        vectors
+                            .push(self.parse_timing_table_body(item_name.into_owned(), vtemplate)?);
+                    }
+                    self.consume_symbol(b';')?;
+                } else {
+                    let args = self.read_args(&item_name)?;
+                    if self.consume_symbol(b'{')? {
+                        self.skip_group_body_fast()?;
+                        self.consume_symbol(b';')?;
+                    } else {
+                        self.consume_symbol(b';')?;
+                        match item_name.as_ref() {
+                            "index_1" => axes[0] = Some(parse_float_list(args.first())),
+                            "index_2" => axes[1] = Some(parse_float_list(args.first())),
+                            "index_3" => axes[2] = Some(parse_float_list(args.first())),
+                            "values" => values = parse_float_args(&args),
+                            _ => {}
+                        }
+                    }
+                }
             } else if self.consume_symbol(b':')? {
-                let value = self.read_simple_attribute_value()?;
-                if item_name == "reference_time" {
-                    reference_time = parse_number(&value);
-                } else if item_name == "sigma_type" {
-                    sigma_type = Some(value);
-                } else if item_name == "driver_waveform_name" {
-                    // normalized_driver_waveform groups name themselves here, not
-                    // in the group header (which holds the template name).
-                    name = value;
+                match item_name.as_ref() {
+                    "reference_time" => reference_time = self.read_simple_f64()?,
+                    "sigma_type" => sigma_type = Some(self.read_simple_attribute_value()?),
+                    "driver_waveform_name" => {
+                        // normalized_driver_waveform groups name themselves here, not
+                        // in the group header (which holds the template name).
+                        name = self.read_simple_attribute_value()?;
+                    }
+                    _ => {
+                        self.skip_simple_attribute_value()?;
+                    }
                 }
             } else {
                 return Err(self.error_here("expected '(' or ':' after table item name"));
@@ -4738,26 +5210,13 @@ impl<'a> Parser<'a> {
             axis_vars: [None, None, None],
             reference_time,
             vectors,
+            compact_vectors: CcsVectorSet::default(),
             local_axes,
         })
     }
 
     pub fn skip_group_body(&mut self) -> Result<(), ParseError> {
-        let mut depth = 1usize;
-        while let Some(token) = self.current.clone() {
-            self.advance()?;
-            match token.kind {
-                TokenKind::Symbol(b'{') => depth += 1,
-                TokenKind::Symbol(b'}') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                _ => {}
-            }
-        }
-        Err(self.error_here("unexpected end of file while skipping group"))
+        self.skip_group_body_fast()
     }
 
     /// Skip a group at the byte level instead of tokenizing its body.
@@ -4832,34 +5291,146 @@ impl<'a> Parser<'a> {
         Ok(indexed_value(&base, Some(&index)))
     }
 
-    pub fn read_simple_attribute_value(&mut self) -> Result<String, ParseError> {
-        let mut parts = Vec::new();
+    /// Fast path for `index_1/2/3 (...)` and `values (...)` in slice mode:
+    /// parses floats straight from `&[u8]` without allocating any `String` or
+    /// `Vec<String>`. Returns `Ok(None)` when the next token is not `(` or when
+    /// running on a streaming reader.
+    fn try_parse_float_parens(&mut self) -> Result<Option<Vec<f64>>, ParseError> {
+        let Some((full, limit)) = self.lexer.slice_backing() else {
+            return Ok(None);
+        };
+        let Some(Token {
+            kind: TokenKind::Symbol(b'('),
+            end: open_end,
+            ..
+        }) = self.current
+        else {
+            return Ok(None);
+        };
+        let (vals, after_close) = simd_scan::parse_float_parens_slice(full, open_end, limit)?;
+        self.lexer.set_slice_cursor(after_close);
+        self.previous_end = after_close;
+        self.current = self.lexer.next_token()?;
+        Ok(Some(vals))
+    }
+
+    /// Read `(arg)` or `()` returning the first argument without allocating a
+    /// `Vec<String>` when there are 0 or 1 arguments (the common case for
+    /// `vector (template) { ... }`).
+    fn read_single_optional_arg(&mut self) -> Result<Option<String>, ParseError> {
+        if self.consume_symbol(b')')? {
+            return Ok(None);
+        }
+        let first = self.read_value()?;
+        if self.consume_symbol(b')')? {
+            return Ok(Some(first));
+        }
+        while !self.consume_symbol(b')')? {
+            self.expect_symbol(b',')?;
+            let _ = self.read_value()?;
+        }
+        Ok(Some(first))
+    }
+
+    /// Parse a single-token scalar float attribute up to `;` without allocating
+    /// a `String` on the common slice fast path.
+    fn read_simple_f64(&mut self) -> Result<Option<f64>, ParseError> {
+        if let Some(Token {
+            kind: TokenKind::Borrowed(bytes),
+            ..
+        }) = self.current
+        {
+            self.advance()?;
+            if self.consume_symbol(b';')? {
+                return Ok(simd_scan::parse_ascii_f64(bytes));
+            }
+            while !self.consume_symbol(b';')? {
+                if self.current.is_none() {
+                    return Err(self.error_here("unexpected end of file in attribute value"));
+                }
+                self.advance()?;
+            }
+            return Ok(None);
+        }
+        let value = self.read_simple_attribute_value()?;
+        Ok(parse_number(&value))
+    }
+
+    /// Skip an unused simple attribute value up to `;` without allocating.
+    fn skip_simple_attribute_value(&mut self) -> Result<(), ParseError> {
         while !self.consume_symbol(b';')? {
             if self.current.is_none() {
                 return Err(self.error_here("unexpected end of file in attribute value"));
             }
-            parts.push(self.token_to_string()?);
             self.advance()?;
         }
-        Ok(parts.join(" "))
+        Ok(())
+    }
+
+    pub fn read_simple_attribute_value(&mut self) -> Result<String, ParseError> {
+        if self.consume_symbol(b';')? {
+            return Ok(String::new());
+        }
+        if self.current.is_none() {
+            return Err(self.error_here("unexpected end of file in attribute value"));
+        }
+        let first = self.token_to_string()?;
+        self.advance()?;
+        if self.consume_symbol(b';')? {
+            return Ok(first);
+        }
+        let mut out = first;
+        while !self.consume_symbol(b';')? {
+            if self.current.is_none() {
+                return Err(self.error_here("unexpected end of file in attribute value"));
+            }
+            out.push(' ');
+            self.append_token_to_string(&mut out)?;
+            self.advance()?;
+        }
+        Ok(out)
+    }
+
+    fn take_word_cow(&mut self) -> Result<Cow<'a, str>, ParseError> {
+        match self.current.take() {
+            Some(token) => {
+                let Token {
+                    kind,
+                    line,
+                    column,
+                    start,
+                    end,
+                } = token;
+                if let Some(word) = kind.into_word_cow() {
+                    self.previous_end = end;
+                    self.current = self.lexer.next_token()?;
+                    Ok(word)
+                } else {
+                    let (line, column) = self.lexer.position_at(start, line, column);
+                    Err(ParseError::new(
+                        line,
+                        column,
+                        "expected identifier or value",
+                    ))
+                }
+            }
+            None => Err(self.error_here("unexpected end of file")),
+        }
     }
 
     pub fn take_word(&mut self) -> Result<String, ParseError> {
-        match self.current.clone() {
-            Some(Token {
-                kind: TokenKind::Word(value),
-                ..
-            }) => {
-                self.advance()?;
-                Ok(value)
-            }
-            Some(token) => {
-                let (line, column) = self.lexer.position_of(&token);
-                Err(ParseError::new(
-                    line,
-                    column,
-                    "expected identifier or value",
-                ))
+        self.take_word_cow().map(Cow::into_owned)
+    }
+
+    fn append_token_to_string(&self, out: &mut String) -> Result<(), ParseError> {
+        match &self.current {
+            Some(Token { kind, .. }) => {
+                if let Some(word) = kind.word_cow() {
+                    out.push_str(&word);
+                } else if let TokenKind::Symbol(byte) = kind {
+                    out.push(*byte as char);
+                }
+                Ok(())
             }
             None => Err(self.error_here("unexpected end of file")),
         }
@@ -4867,14 +5438,15 @@ impl<'a> Parser<'a> {
 
     pub fn token_to_string(&self) -> Result<String, ParseError> {
         match &self.current {
-            Some(Token {
-                kind: TokenKind::Word(value),
-                ..
-            }) => Ok(value.clone()),
-            Some(Token {
-                kind: TokenKind::Symbol(byte),
-                ..
-            }) => Ok((*byte as char).to_string()),
+            Some(Token { kind, .. }) => {
+                if let Some(word) = kind.word_cow() {
+                    Ok(word.into_owned())
+                } else if let TokenKind::Symbol(byte) = kind {
+                    Ok((*byte as char).to_string())
+                } else {
+                    unreachable!()
+                }
+            }
             None => Err(self.error_here("unexpected end of file")),
         }
     }
@@ -5030,7 +5602,7 @@ pub fn unit_scale(value: &str) -> Option<f64> {
 }
 
 pub(crate) fn parse_number(value: &str) -> Option<f64> {
-    value.parse::<f64>().ok()
+    simd_scan::parse_ascii_f64(value.as_bytes())
 }
 
 /// Position of a coordinate on an axis, allowing for floating point noise.
@@ -5127,16 +5699,6 @@ pub fn parse_first_number(value: &str) -> Option<f64> {
         .split(',')
         .next()
         .and_then(|item| item.trim().parse::<f64>().ok())
-}
-
-/// FNV-1a hash of a byte slice (must match the lexer's running hash).
-pub(crate) fn fnv1a(data: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    for byte in data {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
 }
 
 // ---- writer ---------------------------------------------------------------
@@ -5263,7 +5825,7 @@ pub fn read_source_text(
 ) -> Result<String, WriteError> {
     let path = source_path.ok_or(WriteError::NoSource)?;
     let data = read_to_memory(Path::new(path)).map_err(|err| WriteError::Io(err.to_string()))?;
-    if data.len() != source_len || fnv1a(&data) != source_hash {
+    if data.len() != source_len || simd_scan::fast_source_hash(&data, false) != source_hash {
         return Err(WriteError::Changed(format!(
             "source file {path:?} changed since it was parsed; re-parse it before writing"
         )));
@@ -5382,32 +5944,31 @@ pub(crate) struct SourceGroup {
 
 /// The first argument of a group header, reassembled the way the parser does
 /// it: `A[0]` is lexed as the words `A` and `0` and the symbols `[` and `]`.
-pub(crate) fn group_argument(tokens: &[Token], first: usize) -> Option<String> {
-    let base = match tokens.get(first).map(|token| &token.kind) {
-        Some(TokenKind::Word(value)) => value.clone(),
-        _ => return None,
-    };
+pub(crate) fn group_argument(tokens: &[Token<'_>], first: usize) -> Option<String> {
+    let base = tokens
+        .get(first)
+        .and_then(|token| token.kind.word_cow())?
+        .into_owned();
     let index = match tokens.get(first + 1).map(|token| &token.kind) {
-        Some(TokenKind::Symbol(b'[')) => match tokens.get(first + 2).map(|token| &token.kind) {
-            Some(TokenKind::Word(index)) => {
+        Some(TokenKind::Symbol(b'[')) => {
+            if let Some(index) = tokens.get(first + 2).and_then(|t| t.kind.word_cow()) {
                 // A slice argument `D[7:0]` carries its second bound after a
                 // ':' token; reassemble it so the full name can resolve.
                 let second = match tokens.get(first + 3).map(|token| &token.kind) {
-                    Some(TokenKind::Symbol(b':')) => {
-                        match tokens.get(first + 4).map(|token| &token.kind) {
-                            Some(TokenKind::Word(second)) => Some(second.clone()),
-                            _ => None,
-                        }
-                    }
+                    Some(TokenKind::Symbol(b':')) => tokens
+                        .get(first + 4)
+                        .and_then(|t| t.kind.word_cow())
+                        .map(Cow::into_owned),
                     _ => None,
                 };
                 Some(match second {
                     Some(second) => format!("{index}:{second}"),
-                    None => index.clone(),
+                    None => index.into_owned(),
                 })
+            } else {
+                None
             }
-            _ => None,
-        },
+        }
         _ => None,
     };
     Some(indexed_value(&base, index.as_deref()))
@@ -5428,7 +5989,7 @@ pub(crate) struct SourceAttribute {
 pub(crate) fn scan_source_groups(
     text: &str,
 ) -> Result<(Vec<SourceGroup>, Vec<SourceAttribute>), ParseError> {
-    let mut lexer = Lexer::new(Box::new(io::Cursor::new(text.as_bytes().to_vec())))?;
+    let mut lexer = Lexer::from_subslice(text.as_bytes(), 0, text.len());
     let mut tokens = Vec::new();
     while let Some(token) = lexer.next_token()? {
         tokens.push(token);
@@ -5442,91 +6003,90 @@ pub(crate) fn scan_source_groups(
     let mut open: Vec<usize> = Vec::new();
     let mut index = 0usize;
     while index < tokens.len() {
-        match &tokens[index].kind {
-            TokenKind::Symbol(b'}') => {
-                if let Some(group) = open.pop() {
-                    groups[group].close = tokens[index].start;
-                }
-                index += 1;
+        if matches!(tokens[index].kind, TokenKind::Symbol(b'}')) {
+            if let Some(group) = open.pop() {
+                groups[group].close = tokens[index].start;
             }
-            TokenKind::Word(word) => {
-                let is_paren = matches!(
-                    tokens.get(index + 1).map(|token| &token.kind),
-                    Some(TokenKind::Symbol(b'('))
-                );
-                if is_paren {
-                    // Find the matching ')'.
-                    let mut depth = 0i32;
-                    let mut cursor = index + 1;
-                    let mut close = tokens.len().saturating_sub(1);
-                    while cursor < tokens.len() {
-                        match tokens[cursor].kind {
-                            TokenKind::Symbol(b'(') => depth += 1,
-                            TokenKind::Symbol(b')') => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    close = cursor;
-                                    break;
-                                }
+            index += 1;
+        } else if let Some(word) = tokens[index].kind.word_cow() {
+            let word = word.into_owned();
+            let is_paren = matches!(
+                tokens.get(index + 1).map(|token| &token.kind),
+                Some(TokenKind::Symbol(b'('))
+            );
+            if is_paren {
+                // Find the matching ')'.
+                let mut depth = 0i32;
+                let mut cursor = index + 1;
+                let mut close = tokens.len().saturating_sub(1);
+                while cursor < tokens.len() {
+                    match tokens[cursor].kind {
+                        TokenKind::Symbol(b'(') => depth += 1,
+                        TokenKind::Symbol(b')') => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = cursor;
+                                break;
                             }
-                            _ => {}
                         }
-                        cursor += 1;
+                        _ => {}
                     }
-                    let opens_group = matches!(
-                        tokens.get(close + 1).map(|token| &token.kind),
-                        Some(TokenKind::Symbol(b'{'))
-                    );
-                    if opens_group {
-                        let arg = group_argument(&tokens, index + 2);
-                        groups.push(SourceGroup {
-                            keyword: word.clone(),
-                            arg,
-                            start: tokens[index].start,
-                            close: 0,
-                        });
-                        open.push(groups.len() - 1);
-                        index = close + 2;
-                        continue;
-                    }
-                    attributes.push(SourceAttribute {
-                        group: open.last().copied().unwrap_or(0),
-                        key: word.clone(),
-                        start: tokens[index].start,
-                        end: tokens[close].end,
-                        complex: true,
-                    });
-                    index = close + 1;
-                    continue;
+                    cursor += 1;
                 }
-                let is_colon = matches!(
-                    tokens.get(index + 1).map(|token| &token.kind),
-                    Some(TokenKind::Symbol(b':'))
+                let opens_group = matches!(
+                    tokens.get(close + 1).map(|token| &token.kind),
+                    Some(TokenKind::Symbol(b'{'))
                 );
-                if is_colon {
-                    // Simple attribute: the value runs to the ';'.
-                    let mut cursor = index + 2;
-                    let mut end = tokens[index].end;
-                    while cursor < tokens.len() {
-                        if matches!(tokens[cursor].kind, TokenKind::Symbol(b';')) {
-                            break;
-                        }
-                        end = tokens[cursor].end;
-                        cursor += 1;
-                    }
-                    attributes.push(SourceAttribute {
-                        group: open.last().copied().unwrap_or(0),
-                        key: word.clone(),
+                if opens_group {
+                    let arg = group_argument(&tokens, index + 2);
+                    groups.push(SourceGroup {
+                        keyword: word,
+                        arg,
                         start: tokens[index].start,
-                        end,
-                        complex: false,
+                        close: 0,
                     });
-                    index = cursor;
+                    open.push(groups.len() - 1);
+                    index = close + 2;
                     continue;
                 }
-                index += 1;
+                attributes.push(SourceAttribute {
+                    group: open.last().copied().unwrap_or(0),
+                    key: word,
+                    start: tokens[index].start,
+                    end: tokens[close].end,
+                    complex: true,
+                });
+                index = close + 1;
+                continue;
             }
-            _ => index += 1,
+            let is_colon = matches!(
+                tokens.get(index + 1).map(|token| &token.kind),
+                Some(TokenKind::Symbol(b':'))
+            );
+            if is_colon {
+                // Simple attribute: the value runs to the ';'.
+                let mut cursor = index + 2;
+                let mut end = tokens[index].end;
+                while cursor < tokens.len() {
+                    if matches!(tokens[cursor].kind, TokenKind::Symbol(b';')) {
+                        break;
+                    }
+                    end = tokens[cursor].end;
+                    cursor += 1;
+                }
+                attributes.push(SourceAttribute {
+                    group: open.last().copied().unwrap_or(0),
+                    key: word,
+                    start: tokens[index].start,
+                    end,
+                    complex: false,
+                });
+                index = cursor;
+                continue;
+            }
+            index += 1;
+        } else {
+            index += 1;
         }
     }
     Ok((groups, attributes))
@@ -5968,33 +6528,71 @@ pub fn pin_index_for_name(pins: &[PinData], name: &str) -> Option<usize> {
     })
 }
 
+/// O(1) lookup index over a library's templates (first-declaration wins,
+/// matching `templates.iter().position(...)`).
+struct TemplateIndex<'a> {
+    by_name: HashMap<&'a str, usize>,
+}
+
+impl<'a> TemplateIndex<'a> {
+    fn new(templates: &'a [(String, [Option<String>; 3])]) -> Self {
+        let mut by_name = HashMap::with_capacity(templates.len());
+        for (idx, (name, _)) in templates.iter().enumerate() {
+            by_name.entry(name.as_str()).or_insert(idx);
+        }
+        Self { by_name }
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+}
+
 /// Resolve roles and inherited coordinates, including CCS vector sub-tables.
-fn resolve_table_templates_in(
+fn resolve_table_templates_in_indexed(
     tables: &mut [TimingTableData],
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
+    index: &TemplateIndex<'_>,
 ) {
     for table in tables {
         if let Some(name) = &table.template
-            && let Some(position) = templates.iter().position(|(template, _)| template == name)
+            && let Some(position) = index.get(name)
         {
             table.axis_vars = templates[position].1.clone();
             // A wave container's coordinates belong to its individual vectors.
-            let wave_container = !table.vectors.is_empty()
+            let wave_container = table.has_vectors()
                 || (table.name.starts_with("output_current_")
                     && table.values.is_empty()
                     && !table.local_axes.contains(&true));
             if !wave_container {
                 let axes = [&mut table.index_1, &mut table.index_2, &mut table.index_3];
-                for (index, axis) in axes.into_iter().enumerate() {
-                    if !table.local_axes[index] {
-                        axis.clone_from(&template_axes[position][index]);
+                for (axis_idx, axis) in axes.into_iter().enumerate() {
+                    if !table.local_axes[axis_idx] {
+                        axis.clone_from(&template_axes[position][axis_idx]);
                     }
                 }
             }
         }
-        resolve_table_templates_in(&mut table.vectors, templates, template_axes);
+        if !table.vectors.is_empty() {
+            resolve_table_templates_in_indexed(&mut table.vectors, templates, template_axes, index);
+        }
+        if !table.compact_vectors.is_empty() {
+            table
+                .compact_vectors
+                .resolve_templates(templates, template_axes, index);
+        }
     }
+}
+
+fn resolve_table_templates_in(
+    tables: &mut [TimingTableData],
+    templates: &[(String, [Option<String>; 3])],
+    template_axes: &[[Vec<f64>; 3]],
+) {
+    let index = TemplateIndex::new(templates);
+    resolve_table_templates_in_indexed(tables, templates, template_axes, &index);
 }
 
 /// Resolve the template of every table reachable from the cells.
@@ -6003,52 +6601,102 @@ fn resolve_table_templates(
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
 ) {
+    let index = TemplateIndex::new(templates);
+    resolve_table_templates_indexed(cells, templates, template_axes, &index);
+}
+
+fn resolve_table_templates_indexed(
+    cells: &mut [CellData],
+    templates: &[(String, [Option<String>; 3])],
+    template_axes: &[[Vec<f64>; 3]],
+    index: &TemplateIndex<'_>,
+) {
     fn resolve_stages(
         stages: &mut [CcsnStageData],
         templates: &[(String, [Option<String>; 3])],
         template_axes: &[[Vec<f64>; 3]],
+        index: &TemplateIndex<'_>,
     ) {
         for stage in stages {
             if let Some(table) = stage.dc_current.as_mut() {
-                resolve_table_templates_in(std::slice::from_mut(table), templates, template_axes);
+                resolve_table_templates_in_indexed(
+                    std::slice::from_mut(table),
+                    templates,
+                    template_axes,
+                    index,
+                );
             }
-            resolve_table_templates_in(&mut stage.output_voltage_rise, templates, template_axes);
-            resolve_table_templates_in(&mut stage.output_voltage_fall, templates, template_axes);
+            resolve_table_templates_in_indexed(
+                &mut stage.output_voltage_rise,
+                templates,
+                template_axes,
+                index,
+            );
+            resolve_table_templates_in_indexed(
+                &mut stage.output_voltage_fall,
+                templates,
+                template_axes,
+                index,
+            );
+            stage
+                .compact_output_voltage_rise
+                .resolve_templates(templates, template_axes, index);
+            stage
+                .compact_output_voltage_fall
+                .resolve_templates(templates, template_axes, index);
         }
     }
     fn resolve_powers(
         powers: &mut [InternalPowerData],
         templates: &[(String, [Option<String>; 3])],
         template_axes: &[[Vec<f64>; 3]],
+        index: &TemplateIndex<'_>,
     ) {
         for group in powers {
-            resolve_table_templates_in(&mut group.tables, templates, template_axes);
-            resolve_table_templates_in(&mut group.sigma_tables, templates, template_axes);
+            resolve_table_templates_in_indexed(&mut group.tables, templates, template_axes, index);
+            resolve_table_templates_in_indexed(
+                &mut group.sigma_tables,
+                templates,
+                template_axes,
+                index,
+            );
         }
     }
     fn resolve_arcs(
         arcs: &mut [TimingArcData],
         templates: &[(String, [Option<String>; 3])],
         template_axes: &[[Vec<f64>; 3]],
+        index: &TemplateIndex<'_>,
     ) {
         for arc in arcs {
-            resolve_table_templates_in(&mut arc.tables, templates, template_axes);
-            resolve_table_templates_in(&mut arc.sigma_tables, templates, template_axes);
-            resolve_stages(&mut arc.ccsn_stages, templates, template_axes);
+            resolve_table_templates_in_indexed(&mut arc.tables, templates, template_axes, index);
+            resolve_table_templates_in_indexed(
+                &mut arc.sigma_tables,
+                templates,
+                template_axes,
+                index,
+            );
+            resolve_stages(&mut arc.ccsn_stages, templates, template_axes, index);
         }
     }
     fn resolve_pins(
         pins: &mut [PinData],
         templates: &[(String, [Option<String>; 3])],
         template_axes: &[[Vec<f64>; 3]],
+        index: &TemplateIndex<'_>,
     ) {
         for pin in pins {
-            resolve_arcs(&mut pin.timing_arcs, templates, template_axes);
-            resolve_powers(&mut pin.internal_powers, templates, template_axes);
-            resolve_stages(&mut pin.ccsn_stages, templates, template_axes);
-            resolve_table_templates_in(&mut pin.receiver_capacitances, templates, template_axes);
+            resolve_arcs(&mut pin.timing_arcs, templates, template_axes, index);
+            resolve_powers(&mut pin.internal_powers, templates, template_axes, index);
+            resolve_stages(&mut pin.ccsn_stages, templates, template_axes, index);
+            resolve_table_templates_in_indexed(
+                &mut pin.receiver_capacitances,
+                templates,
+                template_axes,
+                index,
+            );
             for em in &mut pin.electromigrations {
-                resolve_table_templates_in(&mut em.tables, templates, template_axes);
+                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
             }
         }
     }
@@ -6057,40 +6705,53 @@ fn resolve_table_templates(
         bundles: &mut [BundleData],
         templates: &[(String, [Option<String>; 3])],
         template_axes: &[[Vec<f64>; 3]],
+        index: &TemplateIndex<'_>,
     ) {
         for bus in buses {
-            resolve_arcs(&mut bus.timing_arcs, templates, template_axes);
-            resolve_pins(&mut bus.pins, templates, template_axes);
-            resolve_powers(&mut bus.internal_powers, templates, template_axes);
+            resolve_arcs(&mut bus.timing_arcs, templates, template_axes, index);
+            resolve_pins(&mut bus.pins, templates, template_axes, index);
+            resolve_powers(&mut bus.internal_powers, templates, template_axes, index);
             for em in &mut bus.electromigrations {
-                resolve_table_templates_in(&mut em.tables, templates, template_axes);
+                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
             }
         }
         for bundle in bundles {
-            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes);
-            resolve_pins(&mut bundle.pins, templates, template_axes);
-            resolve_powers(&mut bundle.internal_powers, templates, template_axes);
+            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes, index);
+            resolve_pins(&mut bundle.pins, templates, template_axes, index);
+            resolve_powers(&mut bundle.internal_powers, templates, template_axes, index);
             for em in &mut bundle.electromigrations {
-                resolve_table_templates_in(&mut em.tables, templates, template_axes);
+                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
             }
         }
     }
     for cell in cells {
-        resolve_pins(&mut cell.pins, templates, template_axes);
-        resolve_containers(&mut cell.buses, &mut cell.bundles, templates, template_axes);
+        resolve_pins(&mut cell.pins, templates, template_axes, index);
+        resolve_containers(
+            &mut cell.buses,
+            &mut cell.bundles,
+            templates,
+            template_axes,
+            index,
+        );
         if let Some(test_cell) = cell.test_cell.as_mut() {
-            resolve_pins(&mut test_cell.pins, templates, template_axes);
+            resolve_pins(&mut test_cell.pins, templates, template_axes, index);
             resolve_containers(
                 &mut test_cell.buses,
                 &mut test_cell.bundles,
                 templates,
                 template_axes,
+                index,
             );
         }
         for dynamic in &mut cell.dynamic_currents {
             for group in &mut dynamic.switching_groups {
                 for current in &mut group.pg_currents {
-                    resolve_table_templates_in(&mut current.vectors, templates, template_axes);
+                    resolve_table_templates_in_indexed(
+                        &mut current.vectors,
+                        templates,
+                        template_axes,
+                        index,
+                    );
                 }
             }
         }

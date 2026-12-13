@@ -2055,7 +2055,7 @@ impl InternalPower {
                     .iter()
                     .rposition(|axis| !axis.is_empty())
                     .map_or(0, |idx| idx + 1);
-                (table.name.as_str(), ndim, !table.vectors.is_empty())
+                (table.name.as_str(), ndim, table.has_vectors())
             })
             .collect()
     }
@@ -2843,17 +2843,37 @@ impl CcsnStage {
     }
 
     fn output_voltage_rise(&self) -> Vec<TimingTable> {
-        self.data
-            .children(|data| &data.output_voltage_rise)
-            .map(TimingTable::from)
-            .collect()
+        if !self.data.compact_output_voltage_rise.is_empty() {
+            (0..self.data.compact_output_voltage_rise.len())
+                .map(|i| {
+                    TimingTable::from(Shared::new(
+                        self.data.compact_output_voltage_rise.materialize_one(i),
+                    ))
+                })
+                .collect()
+        } else {
+            self.data
+                .children(|data| &data.output_voltage_rise)
+                .map(TimingTable::from)
+                .collect()
+        }
     }
 
     fn output_voltage_fall(&self) -> Vec<TimingTable> {
-        self.data
-            .children(|data| &data.output_voltage_fall)
-            .map(TimingTable::from)
-            .collect()
+        if !self.data.compact_output_voltage_fall.is_empty() {
+            (0..self.data.compact_output_voltage_fall.len())
+                .map(|i| {
+                    TimingTable::from(Shared::new(
+                        self.data.compact_output_voltage_fall.materialize_one(i),
+                    ))
+                })
+                .collect()
+        } else {
+            self.data
+                .children(|data| &data.output_voltage_fall)
+                .map(TimingTable::from)
+                .collect()
+        }
     }
 }
 impl TimingTable {
@@ -2964,10 +2984,18 @@ impl TimingTable {
 
     /// CCS `vector` sub-tables (current-vs-time waves). Empty for NLDM tables.
     fn vectors(&self) -> Vec<TimingTable> {
-        self.data
-            .children(|data| &data.vectors)
-            .map(TimingTable::from)
-            .collect()
+        if !self.data.compact_vectors.is_empty() {
+            (0..self.data.compact_vectors.len())
+                .map(|i| {
+                    TimingTable::from(Shared::new(self.data.compact_vectors.materialize_one(i)))
+                })
+                .collect()
+        } else {
+            self.data
+                .children(|data| &data.vectors)
+                .map(TimingTable::from)
+                .collect()
+        }
     }
 
     /// Number of axes the table has (1, 2 or 3).
