@@ -43,6 +43,158 @@ const WORD_END: [bool; 256] = {
     table
 };
 
+/// Single-pass SIMD finder for the first byte in `{ ';', '"', '#', '\\' }`.
+/// Replaces the double `memchr3(b';', b'"', b'#')` + `memchr(b'\\')` scan on
+/// every DEF record.
+#[inline]
+pub(crate) fn find_delim4(chunk: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if chunk.len() >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            return unsafe { find_delim4_avx2(chunk) };
+        }
+    }
+    let d3 = memchr3(b';', b'"', b'#', chunk);
+    memchr(b'\\', &chunk[..d3.unwrap_or(chunk.len())]).or(d3)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_delim4_avx2(chunk: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let v_semi = _mm256_set1_epi8(b';' as i8);
+    let v_quote = _mm256_set1_epi8(b'"' as i8);
+    let v_hash = _mm256_set1_epi8(b'#' as i8);
+    let v_bs = _mm256_set1_epi8(b'\\' as i8);
+
+    let len = chunk.len();
+    let ptr = chunk.as_ptr();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let m0 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_semi), _mm256_cmpeq_epi8(v, v_quote));
+        let m1 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_hash), _mm256_cmpeq_epi8(v, v_bs));
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(m0, m1)) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+
+    if i < len {
+        let tail = &chunk[i..];
+        let d3 = memchr3(b';', b'"', b'#', tail);
+        return memchr(b'\\', &tail[..d3.unwrap_or(tail.len())])
+            .or(d3)
+            .map(|off| i + off);
+    }
+    None
+}
+
+/// Single-pass SIMD finder for the first byte in `{ ';', '"', '#', '\\', '+' }`.
+/// Prevents quadratic buffer rescans when skipping connection lists that contain
+/// frequent backslash escapes (`\[0\]`) before a distant `+` routing clause.
+#[inline]
+pub(crate) fn find_delim5(chunk: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if chunk.len() >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            return unsafe { find_delim5_avx2(chunk) };
+        }
+    }
+    let d3 = memchr3(b';', b'"', b'#', chunk);
+    let prefix = &chunk[..d3.unwrap_or(chunk.len())];
+    memchr2(b'\\', b'+', prefix).or(d3)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_delim5_avx2(chunk: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let v_semi = _mm256_set1_epi8(b';' as i8);
+    let v_quote = _mm256_set1_epi8(b'"' as i8);
+    let v_hash = _mm256_set1_epi8(b'#' as i8);
+    let v_bs = _mm256_set1_epi8(b'\\' as i8);
+    let v_plus = _mm256_set1_epi8(b'+' as i8);
+
+    let len = chunk.len();
+    let ptr = chunk.as_ptr();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let m0 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_semi), _mm256_cmpeq_epi8(v, v_quote));
+        let m1 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_hash), _mm256_cmpeq_epi8(v, v_bs));
+        let m2 = _mm256_cmpeq_epi8(v, v_plus);
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(m0, m1), m2)) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+
+    if i < len {
+        let tail = &chunk[i..];
+        let d3 = memchr3(b';', b'"', b'#', tail);
+        let prefix = &tail[..d3.unwrap_or(tail.len())];
+        return memchr2(b'\\', b'+', prefix).or(d3).map(|off| i + off);
+    }
+    None
+}
+
+/// Count `(` and `)` bytes in `chunk` in a single AVX2 pass.
+#[inline]
+fn count_parens(chunk: &[u8]) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if chunk.len() >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above.
+            return unsafe { count_parens_avx2(chunk) };
+        }
+    }
+    (
+        memchr::memchr_iter(b'(', chunk).count(),
+        memchr::memchr_iter(b')', chunk).count(),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_parens_avx2(chunk: &[u8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    let v_open = _mm256_set1_epi8(b'(' as i8);
+    let v_close = _mm256_set1_epi8(b')' as i8);
+    let len = chunk.len();
+    let ptr = chunk.as_ptr();
+    let mut i = 0usize;
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let mo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_open)) as u32;
+        let mc = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_close)) as u32;
+        opens += mo.count_ones() as usize;
+        closes += mc.count_ones() as usize;
+        i += 32;
+    }
+
+    for &b in &chunk[i..] {
+        opens += usize::from(b == b'(');
+        closes += usize::from(b == b')');
+    }
+    (opens, closes)
+}
+
 pub struct Lexer<R: Read> {
     reader: R,
     buffer: Vec<u8>,
@@ -67,51 +219,78 @@ impl<R: Read> Lexer<R> {
         }
     }
 
+    pub(crate) fn byte_offset(&self) -> u64 {
+        self.base + self.pos as u64
+    }
+
+    pub(crate) fn with_base_offset(mut self, base: u64) -> Self {
+        self.base = base;
+        self
+    }
+
     pub fn next_token(&mut self) -> io::Result<Option<Token>> {
+        let mut scratch = Vec::with_capacity(16);
+        let Some((offset, quoted)) = self.next_token_into(&mut scratch)? else {
+            return Ok(None);
+        };
+        Ok(Some(Token {
+            text: into_text(scratch),
+            offset,
+            quoted,
+        }))
+    }
+
+    /// Zero-allocation tokenizer: writes the next token's bytes into `out`
+    /// (clearing it first) and returns `Ok(Some((offset, quoted)))`.
+    pub(crate) fn next_token_into(&mut self, out: &mut Vec<u8>) -> io::Result<Option<(u64, bool)>> {
+        out.clear();
         loop {
-            let (byte, offset) = match self.next_byte()? {
-                Some(item) => item,
-                None => return Ok(None),
-            };
+            while self.pos < self.end && self.buffer[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos >= self.end && !self.refill()? {
+                return Ok(None);
+            }
+            let byte = self.buffer[self.pos];
+            if byte.is_ascii_whitespace() {
+                self.pos += 1;
+                continue;
+            }
             if byte == b'#' {
+                self.pos += 1;
                 self.skip_comment()?;
                 continue;
             }
-            if byte.is_ascii_whitespace() {
-                continue;
-            }
+            let offset = self.base + self.pos as u64;
+            self.pos += 1;
             if matches!(byte, b'+' | b'-') {
                 if let Some((next, _)) = self.next_byte()? {
                     self.unread();
                     if next.is_ascii_digit() || next == b'.' {
-                        return self.read_word(byte, offset);
+                        self.read_word_into(byte, out)?;
+                        return Ok(Some((offset, false)));
                     }
                 }
-                return Ok(Some(Token {
-                    text: (byte as char).to_string(),
-                    offset,
-                    quoted: false,
-                }));
+                out.push(byte);
+                return Ok(Some((offset, false)));
             }
             if matches!(byte, b'(' | b')' | b';') {
-                return Ok(Some(Token {
-                    text: (byte as char).to_string(),
-                    offset,
-                    quoted: false,
-                }));
+                out.push(byte);
+                return Ok(Some((offset, false)));
             }
             if byte == b'"' {
-                return self.read_quoted(offset);
+                self.read_quoted_into(out)?;
+                return Ok(Some((offset, true)));
             }
-            return self.read_word(byte, offset);
+            self.read_word_into(byte, out)?;
+            return Ok(Some((offset, false)));
         }
     }
 
-    fn read_word(&mut self, first: u8, offset: u64) -> io::Result<Option<Token>> {
-        let mut bytes = Vec::with_capacity(16);
+    fn read_word_into(&mut self, first: u8, bytes: &mut Vec<u8>) -> io::Result<()> {
         bytes.push(first);
         if first == b'\\' {
-            self.copy_escaped_byte(Some(&mut bytes))?;
+            self.copy_escaped_byte(Some(bytes))?;
         }
         loop {
             if self.pos >= self.end && !self.refill()? {
@@ -135,7 +314,7 @@ impl<R: Read> Lexer<R> {
                     b'\\' => {
                         self.pos += 1;
                         bytes.push(b'\\');
-                        self.copy_escaped_byte(Some(&mut bytes))?;
+                        self.copy_escaped_byte(Some(bytes))?;
                         continue;
                     }
                     _ => {}
@@ -143,15 +322,10 @@ impl<R: Read> Lexer<R> {
                 break;
             }
         }
-        Ok(Some(Token {
-            text: into_text(bytes),
-            offset,
-            quoted: false,
-        }))
+        Ok(())
     }
 
-    fn read_quoted(&mut self, offset: u64) -> io::Result<Option<Token>> {
-        let mut bytes = Vec::new();
+    fn read_quoted_into(&mut self, bytes: &mut Vec<u8>) -> io::Result<()> {
         loop {
             if self.pos >= self.end && !self.refill()? {
                 break;
@@ -166,7 +340,7 @@ impl<R: Read> Lexer<R> {
                         break;
                     }
                     bytes.push(b'\\');
-                    self.copy_escaped_byte(Some(&mut bytes))?;
+                    self.copy_escaped_byte(Some(bytes))?;
                 }
                 None => {
                     bytes.extend_from_slice(chunk);
@@ -174,11 +348,225 @@ impl<R: Read> Lexer<R> {
                 }
             }
         }
-        Ok(Some(Token {
-            text: into_text(bytes),
-            offset,
-            quoted: true,
-        }))
+        Ok(())
+    }
+
+    /// Zero-allocation fast path for finding the next `-` record start inside a
+    /// `-`-record DEF section, consuming `END <section>` and returning `None`
+    /// at the section end.
+    pub(crate) fn next_record_start(
+        &mut self,
+        section: &str,
+        strict: bool,
+    ) -> io::Result<Option<u64>> {
+        let mut scratch = Vec::new();
+        loop {
+            while self.pos < self.end && self.buffer[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos + 1 < self.end {
+                let b = self.buffer[self.pos];
+                if b == b'-' {
+                    let next = self.buffer[self.pos + 1];
+                    if !(next.is_ascii_digit() || next == b'.') {
+                        let offset = self.base + self.pos as u64;
+                        self.pos += 1;
+                        return Ok(Some(offset));
+                    }
+                }
+            }
+            let Some((offset, quoted)) = self.next_token_into(&mut scratch)? else {
+                if strict {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected END {section}"),
+                    ));
+                }
+                return Ok(None);
+            };
+            if !quoted && scratch.as_slice() == b"-" {
+                return Ok(Some(offset));
+            }
+            if !quoted && scratch.eq_ignore_ascii_case(b"END") {
+                let Some((_, sec_quoted)) = self.next_token_into(&mut scratch)? else {
+                    return if strict {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("expected END {section}"),
+                        ))
+                    } else {
+                        Ok(None)
+                    };
+                };
+                if !sec_quoted && scratch.eq_ignore_ascii_case(section.as_bytes()) {
+                    return Ok(None);
+                }
+                if strict {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected END {section}"),
+                    ));
+                }
+                return Ok(None);
+            }
+            if strict {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected DEF {section} record at byte {offset}"),
+                ));
+            }
+        }
+    }
+
+    /// Skip an entire `-`-record DEF section (e.g. `COMPONENTS`, `SPECIALNETS`,
+    /// `NETS`, `FILLS`, `PINS`) up through `END <section>` using single-pass
+    /// AVX2 delimiter scanning and zero per-record heap allocations.
+    pub(crate) fn skip_section_fast(&mut self, section: &str) -> io::Result<()> {
+        let mut scratch = Vec::new();
+        loop {
+            while self.pos < self.end && self.buffer[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            while self.pos + 1 < self.end
+                && self.buffer[self.pos] == b'-'
+                && !(self.buffer[self.pos + 1].is_ascii_digit()
+                    || self.buffer[self.pos + 1] == b'.')
+            {
+                self.pos += 1;
+                if let Some(idx) = find_delim4(&self.buffer[self.pos..self.end])
+                    && self.buffer[self.pos + idx] == b';'
+                {
+                    self.pos += idx + 1;
+                } else {
+                    self.scan_record(None, false)?;
+                }
+                while self.pos < self.end && self.buffer[self.pos].is_ascii_whitespace() {
+                    self.pos += 1;
+                }
+            }
+            let Some((offset, quoted)) = self.next_token_into(&mut scratch)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected END {section}"),
+                ));
+            };
+            if !quoted && scratch.as_slice() == b"-" {
+                self.scan_record(None, false)?;
+                continue;
+            }
+            if !quoted && scratch.eq_ignore_ascii_case(b"END") {
+                if self
+                    .next_token_into(&mut scratch)?
+                    .is_some_and(|(_, q)| !q && scratch.eq_ignore_ascii_case(section.as_bytes()))
+                {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected END {section}"),
+                ));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected DEF {section} record at byte {offset}"),
+            ));
+        }
+    }
+
+    /// Read up to `max_items` `- ... ;` records of `section` directly into a
+    /// flat contiguous `data` buffer + `(start, end, file_offset)` `spans`,
+    /// with zero per-record heap allocations and single-pass AVX2 delimiter
+    /// scanning. Returns `Ok(true)` when `END <section>` is reached.
+    pub(crate) fn read_records_into_flat_batch(
+        &mut self,
+        max_items: usize,
+        section: &str,
+        strict: bool,
+        data: &mut Vec<u8>,
+        spans: &mut Vec<(usize, usize, u64)>,
+    ) -> io::Result<bool> {
+        const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+        let mut scratch = Vec::new();
+        while spans.len() < max_items && data.len() < MAX_BATCH_BYTES {
+            while self.pos < self.end && self.buffer[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            while spans.len() < max_items
+                && data.len() < MAX_BATCH_BYTES
+                && self.pos + 1 < self.end
+                && self.buffer[self.pos] == b'-'
+                && !(self.buffer[self.pos + 1].is_ascii_digit()
+                    || self.buffer[self.pos + 1] == b'.')
+            {
+                let offset = self.base + self.pos as u64;
+                self.pos += 1;
+                let start = data.len();
+                data.push(b'-');
+                if let Some(idx) = find_delim4(&self.buffer[self.pos..self.end])
+                    && self.buffer[self.pos + idx] == b';'
+                {
+                    data.extend_from_slice(&self.buffer[self.pos..self.pos + idx]);
+                    self.pos += idx + 1;
+                } else {
+                    self.scan_record(Some(data), false)?;
+                }
+                spans.push((start, data.len(), offset));
+                while self.pos < self.end && self.buffer[self.pos].is_ascii_whitespace() {
+                    self.pos += 1;
+                }
+            }
+            if spans.len() >= max_items || data.len() >= MAX_BATCH_BYTES {
+                return Ok(false);
+            }
+            let Some((offset, quoted)) = self.next_token_into(&mut scratch)? else {
+                return Err(io::Error::new(
+                    if strict {
+                        io::ErrorKind::InvalidData
+                    } else {
+                        io::ErrorKind::UnexpectedEof
+                    },
+                    if strict {
+                        format!("expected END {section}")
+                    } else {
+                        format!("missing END {section}")
+                    },
+                ));
+            };
+            if !quoted && scratch.as_slice() == b"-" {
+                let start = data.len();
+                data.push(b'-');
+                self.scan_record(Some(data), false)?;
+                spans.push((start, data.len(), offset));
+                continue;
+            }
+            if !quoted && scratch.eq_ignore_ascii_case(b"END") {
+                let is_section = self
+                    .next_token_into(&mut scratch)?
+                    .is_some_and(|(_, q)| !q && scratch.eq_ignore_ascii_case(section.as_bytes()));
+                if is_section {
+                    return Ok(true);
+                }
+                return Err(io::Error::new(
+                    if strict {
+                        io::ErrorKind::InvalidData
+                    } else {
+                        io::ErrorKind::UnexpectedEof
+                    },
+                    if strict {
+                        format!("expected END {section}")
+                    } else {
+                        format!("missing END {section}")
+                    },
+                ));
+            }
+            if strict {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected DEF {section} record at byte {offset}"),
+                ));
+            }
+        }
+        Ok(false)
     }
 
     fn copy_escaped_byte(&mut self, out: Option<&mut Vec<u8>>) -> io::Result<()> {
@@ -310,22 +698,14 @@ impl<R: Read> Lexer<R> {
                 }
                 continue;
             }
-            let delimiter = if stop_at_plus {
-                // Hop to the next `+` or the next other delimiter, whichever
-                // comes first; parentheses are counted only in the skipped
-                // bytes, when a `+` needs a depth.
-                let plus = memchr(b'+', chunk);
-                let limit = plus.unwrap_or(chunk.len());
-                memchr3(b';', b'"', b'#', &chunk[..limit]).or(plus)
+            let hit = if stop_at_plus {
+                find_delim5(chunk)
             } else {
-                memchr3(b';', b'"', b'#', chunk)
+                find_delim4(chunk)
             };
-            // Escapes are consumed before interpreting the following byte.
-            let hit = memchr(b'\\', &chunk[..delimiter.unwrap_or(chunk.len())]).or(delimiter);
             let skipped = &chunk[..hit.unwrap_or(chunk.len())];
             if stop_at_plus {
-                let opens = memchr::memchr_iter(b'(', skipped).count();
-                let closes = memchr::memchr_iter(b')', skipped).count();
+                let (opens, closes) = count_parens(skipped);
                 depth = (depth + opens).saturating_sub(closes);
             }
             match hit {
@@ -508,5 +888,73 @@ mod tests {
         let mut out = Vec::new();
         let err = lexer.read_until_semicolon(&mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn simd_delim_finders_and_paren_counter_match_scalar_at_all_alignments() {
+        for len in 0..=96usize {
+            let mut buf = vec![b'a'; len];
+            assert_eq!(find_delim4(&buf), None);
+            assert_eq!(find_delim5(&buf), None);
+            assert_eq!(count_parens(&buf), (0, 0));
+
+            for pos in 0..len {
+                for &d in &[b';', b'"', b'#', b'\\', b'+'] {
+                    buf[pos] = d;
+                    let expected4 = if d == b'+' { None } else { Some(pos) };
+                    assert_eq!(find_delim4(&buf), expected4, "len={len} pos={pos} d={d}");
+                    assert_eq!(find_delim5(&buf), Some(pos), "len={len} pos={pos} d={d}");
+                    buf[pos] = b'a';
+                }
+            }
+
+            let mut exp_open = 0usize;
+            let mut exp_close = 0usize;
+            for (i, slot) in buf.iter_mut().enumerate() {
+                if i % 5 == 0 {
+                    *slot = b'(';
+                    exp_open += 1;
+                } else if i % 7 == 0 {
+                    *slot = b')';
+                    exp_close += 1;
+                }
+            }
+            assert_eq!(count_parens(&buf), (exp_open, exp_close), "len={len}");
+        }
+    }
+
+    #[test]
+    fn skip_section_fast_and_flat_batch_handle_quotes_comments_escapes_and_end_names() {
+        let section = concat!(
+            "  - END_cell M1 + PROPERTY p \"a;b # c\" # comment ; END COMPONENTS\n",
+            "    + PLACED ( 10 20 ) N ;\n",
+            "  - bus\\[0\\]\\;x M2 + FIXED ( -5 30 ) FS ;\n",
+            "END COMPONENTS\n",
+            "NETS 0 ;\n"
+        );
+        let bytes = section.as_bytes();
+        for step in [1, 3, 7, 31, bytes.len()] {
+            // skip_section_fast leaves the lexer positioned right at `NETS`
+            let mut lex = Lexer::with_buffer_limit(Trickle { data: bytes, step }, 37);
+            lex.skip_section_fast("COMPONENTS").unwrap();
+            assert_eq!(lex.next_token().unwrap().unwrap().text, "NETS");
+
+            // read_records_into_flat_batch preserves exact record text and file offsets
+            let mut lex = Lexer::with_buffer_limit(Trickle { data: bytes, step }, 37);
+            let mut data = Vec::new();
+            let mut spans = Vec::new();
+            let ended = lex
+                .read_records_into_flat_batch(10, "COMPONENTS", true, &mut data, &mut spans)
+                .unwrap();
+            assert!(ended, "step={step}");
+            assert_eq!(spans.len(), 2, "step={step}");
+            assert_eq!(spans[0].2, 2);
+            let r0 = &data[spans[0].0..spans[0].1];
+            let r1 = &data[spans[1].0..spans[1].1];
+            assert!(r0.starts_with(b"- END_cell M1"));
+            assert!(r0.ends_with(b"+ PLACED ( 10 20 ) N "));
+            assert_eq!(r1, br"- bus\[0\]\;x M2 + FIXED ( -5 30 ) FS ");
+            assert_eq!(lex.next_token().unwrap().unwrap().text, "NETS");
+        }
     }
 }

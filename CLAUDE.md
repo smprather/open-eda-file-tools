@@ -66,7 +66,12 @@ readers and `liberty_tools._text_input.open_text` for Python text-format
 readers. Both use the same gzip signature check. Code that already has the
 input bytes can call `has_gzip_magic` in Rust or `_native._has_gzip_magic` in
 Python. Compression detection is independent of parser selection and output
-naming.
+naming. For gzipped streams, `core/src/input.rs` uses direct `zlib-rs`
+(`flate2::Decompress::new_gzip`) with zero-copy inflation into large caller
+buffers (`FastGzReader`, 256 KiB input / 512 KiB output buffers, multi-member
+support) and streaming wave-based parallel block decompression (`BgzfStreamReader`)
+for RFC 1952 BGZF (`FEXTRA` `BC`) inputs when `threads::budget() > 1`, so
+early-exit scans stop without decompressing trailing sections.
 
 ## Documentation Synchronization Mandate (REQUIRED)
 
@@ -419,20 +424,34 @@ tests/gen/design_gen.py   synthetic LEF/DEF/SDC design generator
   everything else, `pub(crate)` or private. A new item starts in the third
   tier; promote it only when the bindings or the documented API need it, and
   a type that appears in a documented signature or field is documented too.
-- **Scan and parse overlap only within the limit.** `for_each_batch`
-  (`core/src/def.rs`) runs the sequential scanner on its own thread one batch ahead
-  and gives the parallel part `n - 1` workers; with `n = 1` nothing overlaps.
+- **Scan and parse overlap only within the limit.** `for_each_flat_batch`
+  (and `for_each_batch` in `core/src/def.rs`) runs the sequential scanner on
+  its own thread one batch ahead using a ping-pong pair of recycled
+  `FlatRecordBatch` contiguous buffers (eliminating per-record `Vec<u8>`
+  allocations) and gives the parallel part `n - 1` workers; with `n = 1`
+  nothing overlaps. On uncompressed local DEF files >= 4 MiB with
+  `threads::budget() > 1` and no custom opener, CSV and table writers use a
+  32 MiB windowed parallel `pread` direct-slice fast path (verifying no `"` or
+  `#` in the window, splitting on unescaped `;`, fusing parse + pure-integer
+  DBU-to-micron CSV rendering per slice, and overlapping file writes on a
+  dedicated writer thread), falling back seamlessly to `DefScanner` if quotes,
+  comments, or stray tokens appear.
 - **Output never depends on batching or thread count.** Batches parse in
   parallel chunks and are reassembled in record order; the first error in
   record order is the one reported. Long connection lists split only at a
   `(` that follows `)` (`split_connection_list`), never inside quotes.
-- **The tokenizer scans slices, not bytes.** `core/src/lef/lexer.rs` finds record
-  ends with memchr and word ends with a byte-class table; records the caller
-  does not need are consumed with `skip_until_semicolon` (no copy), and a
-  `-` record outside the sections a pass reads is skipped whole, so names
-  like `NETS` inside VIAS/PINS records are never read as section keywords.
-  The connectivity pass keeps only a net's connection list
-  (`read_until_plus_or_semicolon`), never its routing.
+- **The tokenizer scans slices with SIMD, not bytes.** `core/src/lef/lexer.rs`
+  uses runtime-dispatched single-pass AVX2 delimiter finders (`find_delim4` for
+  `;`/`"`/`#`/`\` and `find_delim5` adding `+` to prevent quadratic escape
+  rescans), single-pass AVX2 `count_parens`, zero-alloc `next_token_into`,
+  `skip_section_fast`, and `read_records_into_flat_batch`; records the caller
+  does not need are skipped without copying, and a `-` record outside the
+  sections a pass reads is skipped whole, so names like `NETS` inside
+  VIAS/PINS records are never read as section keywords. The connectivity pass
+  keeps only a net's connection list (`read_until_plus_or_semicolon`), never
+  its routing. Hot internal DEF tables (`MacroMap`, `net_map`, PDN layer/net
+  maps, and `ConnectivityBuilder` interners) use `hashbrown` with `FxBuildHasher`,
+  and `ConnectivityBuilder::add_nets` parallelizes within giant power nets.
 - **Section record counts are advisory.** Like the reference parser, DEF readers
   parse records to each section's `END` marker (`next_record` in `core/src/def/
   pdn.rs`); stale counts in `COMPONENTS`, `PINS`, `VIAS`, `NETS`, `SPECIALNETS`

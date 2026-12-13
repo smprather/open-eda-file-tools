@@ -11,9 +11,9 @@
 //! marks a `( PIN name )` connection.
 
 use rayon::prelude::*;
-use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 
+use crate::def::{FastHashMap, FxBuildHasher};
 use hashbrown::HashTable;
 
 /// Instance id of a `( PIN name )` connection.
@@ -110,10 +110,13 @@ impl Connectivity {
     }
 
     /// Component name to id; the last definition of a duplicate wins.
-    pub(crate) fn component_lookup(&self) -> HashMap<&str, u32> {
-        (0..self.component_count)
-            .map(|id| (self.instances.get(id), id))
-            .collect()
+    pub(crate) fn component_lookup(&self) -> FastHashMap<&str, u32> {
+        let mut map =
+            FastHashMap::with_capacity_and_hasher(self.component_count as usize, FxBuildHasher);
+        for id in 0..self.component_count {
+            map.insert(self.instances.get(id), id);
+        }
+        map
     }
 
     /// Per-instance `(net, pin)` lists in net order, then connection order.
@@ -171,7 +174,8 @@ struct Interner {
 }
 
 impl Interner {
-    fn find(&self, state: &RandomState, name: &str) -> Option<u32> {
+    #[inline]
+    fn find(&self, state: &FxBuildHasher, name: &str) -> Option<u32> {
         let hash = state.hash_one(name);
         self.index
             .find(hash, |&id| self.names.get(id) == name)
@@ -179,7 +183,8 @@ impl Interner {
     }
 
     /// The id of `name`, pushing it when new.
-    fn intern(&mut self, state: &RandomState, name: &str) -> u32 {
+    #[inline]
+    fn intern(&mut self, state: &FxBuildHasher, name: &str) -> u32 {
         let hash = state.hash_one(name);
         if let Some(&id) = self.index.find(hash, |&id| self.names.get(id) == name) {
             return id;
@@ -192,8 +197,14 @@ impl Interner {
     }
 
     /// Push `name` and make the lookup resolve to the new id (last wins).
-    fn push_last_wins(&mut self, state: &RandomState, name: &str) -> u32 {
+    #[inline]
+    fn push_last_wins(&mut self, state: &FxBuildHasher, name: &str) -> u32 {
         let hash = state.hash_one(name);
+        self.push_last_wins_with_hash(state, name, hash)
+    }
+
+    #[inline]
+    fn push_last_wins_with_hash(&mut self, state: &FxBuildHasher, name: &str, hash: u64) -> u32 {
         let id = self.names.push(name);
         let names = &self.names;
         match self.index.entry(
@@ -207,6 +218,13 @@ impl Interner {
             }
         }
         id
+    }
+
+    fn reserve(&mut self, additional: usize, state: &FxBuildHasher) {
+        let names = &self.names;
+        self.index
+            .reserve(additional, |&id| state.hash_one(names.get(id)));
+        self.names.ends.reserve(additional);
     }
 }
 
@@ -225,8 +243,12 @@ struct Resolved<'a> {
 /// Placeholder for a name that is not a component.
 const UNKNOWN: u32 = u32::MAX - 1;
 
+/// Connections per parallel task when splitting a giant net (e.g. power rails
+/// with millions of cell connections).
+const CONN_CHUNK: usize = 16_384;
+
 pub(crate) struct ConnectivityBuilder {
-    state: RandomState,
+    state: FxBuildHasher,
     instances: Interner,
     component_count: u32,
     macros: Interner,
@@ -247,7 +269,7 @@ impl Default for ConnectivityBuilder {
 impl ConnectivityBuilder {
     pub(crate) fn new() -> Self {
         Self {
-            state: RandomState::new(),
+            state: FxBuildHasher,
             instances: Interner::default(),
             component_count: 0,
             macros: Interner::default(),
@@ -269,22 +291,116 @@ impl ConnectivityBuilder {
         self.component_count += 1;
     }
 
+    /// Add a batch of COMPONENTS entries, pre-reserving the hash table and
+    /// precomputing instance hashes in parallel.
+    pub(crate) fn add_components_batch(&mut self, pairs: &[(&str, &str)]) {
+        debug_assert!(self.nets.is_empty(), "add_component after add_nets");
+        if pairs.is_empty() {
+            return;
+        }
+        let state = self.state;
+        self.instances.reserve(pairs.len(), &state);
+        self.instance_macro.reserve(pairs.len());
+        let text_bytes: usize = pairs.iter().map(|(inst, _)| inst.len()).sum();
+        self.instances.names.text.reserve(text_bytes);
+        if crate::threads::budget() == 1 || pairs.len() < 4096 {
+            for &(instance, macro_name) in pairs {
+                self.instances.push_last_wins(&state, instance);
+                let macro_id = self.macros.intern(&state, macro_name);
+                self.instance_macro.push(macro_id);
+            }
+        } else {
+            let hashes: Vec<u64> = crate::threads::install(|| {
+                pairs
+                    .par_iter()
+                    .map(|&(instance, _)| state.hash_one(instance))
+                    .collect()
+            });
+            for (&(instance, macro_name), hash) in pairs.iter().zip(hashes) {
+                self.instances
+                    .push_last_wins_with_hash(&state, instance, hash);
+                let macro_id = self.macros.intern(&state, macro_name);
+                self.instance_macro.push(macro_id);
+            }
+        }
+        self.component_count += pairs.len() as u32;
+    }
+
     /// Append nets. Names resolve in parallel chunks against the components;
-    /// the sequential merge assigns ids to unknown instances first-seen.
+    /// giant single nets (such as power rails with millions of cell pins) also
+    /// resolve their connection lists in parallel.
     pub(crate) fn add_nets(&mut self, nets: &[NetConns<'_>]) {
-        let state = &self.state;
+        let state = self.state;
+        let has_giant = nets.iter().any(|net| net.conns.len() > CONN_CHUNK);
+        if has_giant && crate::threads::budget() > 1 {
+            for net in nets {
+                if net.conns.len() > CONN_CHUNK {
+                    let instances = &self.instances;
+                    let parts: Vec<Resolved<'_>> = crate::threads::install(|| {
+                        net.conns
+                            .par_chunks(CONN_CHUNK)
+                            .map(|conns| resolve_conns_slice(&state, instances, conns))
+                            .collect()
+                    });
+                    self.conn_instance.reserve(net.conns.len());
+                    self.conn_pin.reserve(net.conns.len());
+                    for r in parts {
+                        self.append_resolved_conns(r);
+                    }
+                    self.nets.push(net.name);
+                    let last = *self.conn_start.last().unwrap();
+                    self.conn_start.push(last + net.conns.len());
+                } else {
+                    let r = resolve_chunk(&state, &self.instances, std::slice::from_ref(net));
+                    self.append_resolved_conns(r);
+                    self.nets.push(net.name);
+                    let last = *self.conn_start.last().unwrap();
+                    self.conn_start.push(last + net.conns.len());
+                }
+            }
+            return;
+        }
         let instances = &self.instances;
-        let resolved: Vec<Resolved<'_>> = crate::threads::install(|| {
-            nets.par_chunks(CHUNK)
-                .map(|chunk| resolve_chunk(state, instances, chunk))
+        let resolved: Vec<Resolved<'_>> = if crate::threads::budget() == 1 {
+            nets.chunks(CHUNK)
+                .map(|chunk| resolve_chunk(&state, instances, chunk))
                 .collect()
-        });
+        } else {
+            crate::threads::install(|| {
+                nets.par_chunks(CHUNK)
+                    .map(|chunk| resolve_chunk(&state, instances, chunk))
+                    .collect()
+            })
+        };
+        let total_conns: usize = resolved.iter().map(|r| r.instance.len()).sum();
+        self.conn_instance.reserve(total_conns);
+        self.conn_pin.reserve(total_conns);
         for (chunk, r) in nets.chunks(CHUNK).zip(resolved) {
-            let map: Vec<u32> = r
-                .pins
-                .iter()
-                .map(|name| self.pins.intern(&self.state, name))
-                .collect();
+            let lens = r.lens;
+            self.append_resolved_conns(Resolved {
+                pins: r.pins,
+                instance: r.instance,
+                pin: r.pin,
+                unknown: r.unknown,
+                lens: Vec::new(),
+            });
+            for (net, len) in chunk.iter().zip(&lens) {
+                self.nets.push(net.name);
+                let last = *self.conn_start.last().unwrap();
+                self.conn_start.push(last + len);
+            }
+        }
+    }
+
+    fn append_resolved_conns(&mut self, r: Resolved<'_>) {
+        let map: Vec<u32> = r
+            .pins
+            .iter()
+            .map(|name| self.pins.intern(&self.state, name))
+            .collect();
+        if r.unknown.is_empty() {
+            self.conn_instance.extend_from_slice(&r.instance);
+        } else {
             let mut unknown = r.unknown.iter();
             for &i in &r.instance {
                 self.conn_instance.push(if i == UNKNOWN {
@@ -293,13 +409,8 @@ impl ConnectivityBuilder {
                     i
                 });
             }
-            self.conn_pin.extend(r.pin.iter().map(|&p| map[p as usize]));
-            for (net, len) in chunk.iter().zip(&r.lens) {
-                self.nets.push(net.name);
-                let last = *self.conn_start.last().unwrap();
-                self.conn_start.push(last + len);
-            }
         }
+        self.conn_pin.extend(r.pin.iter().map(|&p| map[p as usize]));
     }
 
     pub(crate) fn finish(self) -> Connectivity {
@@ -317,16 +428,48 @@ impl ConnectivityBuilder {
     }
 }
 
-fn resolve_chunk<'a>(
-    state: &RandomState,
+fn resolve_conns_slice<'a>(
+    state: &FxBuildHasher,
     instances: &Interner,
-    nets: &[NetConns<'a>],
+    conns: &[Conn<'a>],
 ) -> Resolved<'a> {
     let mut pins = Interner::default();
     let mut out = Resolved {
         pins: NameTable::new(),
-        instance: Vec::new(),
-        pin: Vec::new(),
+        instance: Vec::with_capacity(conns.len()),
+        pin: Vec::with_capacity(conns.len()),
+        unknown: Vec::new(),
+        lens: Vec::new(),
+    };
+    for conn in conns {
+        let (instance, pin) = match *conn {
+            Conn::Port(name) => (PORT, name),
+            Conn::Pin { instance, pin } => match instances.find(state, instance) {
+                Some(id) => (id, pin),
+                None => {
+                    out.unknown.push(instance);
+                    (UNKNOWN, pin)
+                }
+            },
+        };
+        out.instance.push(instance);
+        out.pin.push(pins.intern(state, pin));
+    }
+    out.pins = pins.names;
+    out
+}
+
+fn resolve_chunk<'a>(
+    state: &FxBuildHasher,
+    instances: &Interner,
+    nets: &[NetConns<'a>],
+) -> Resolved<'a> {
+    let mut pins = Interner::default();
+    let total_conns: usize = nets.iter().map(|n| n.conns.len()).sum();
+    let mut out = Resolved {
+        pins: NameTable::new(),
+        instance: Vec::with_capacity(total_conns),
+        pin: Vec::with_capacity(total_conns),
         unknown: Vec::new(),
         lens: Vec::with_capacity(nets.len()),
     };

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{
     BATCH_SIZE, ColumnKind, ColumnSpec, DefScanner, InstanceBBox, MacroDef, RowRenderer,
-    for_each_batch, load_lef_macros, parse_components_scaled, write_instance_csv_rows,
+    for_each_flat_batch, load_lef_macros, parse_components_flat_scaled, write_instance_csv_rows,
     write_instance_table_rows,
 };
 use crate::{Error, Orient, input};
@@ -127,11 +127,12 @@ pub fn read_def_hierarchy(
     {
         let scale = common_dbu / scanner.dbu_per_micron;
         let mut instances = Vec::new();
-        for_each_batch(
-            || scanner.next_batch(BATCH_SIZE),
+        for_each_flat_batch(
+            BATCH_SIZE,
+            |batch| scanner.next_flat_batch(BATCH_SIZE, batch),
             |records, overlapped| {
                 let rows = crate::threads::install_for(overlapped, || {
-                    parse_components_scaled(&records, &macros, scale)
+                    parse_components_flat_scaled(records, &macros, scale)
                 })?;
                 instances.extend(rows.into_iter().map(|row| LocalInstance {
                     child: blocks.get(row.macro_name).copied(),

@@ -5,9 +5,9 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::{
-    BATCH_SIZE, ByteTokens, InstanceBBox, Lexer, RawRecord, SkippedRoutes, expect_semicolon,
+    BATCH_SIZE, ByteTokens, FlatRecordBatch, InstanceBBox, Lexer, SkippedRoutes, expect_semicolon,
     floorplan::{Floorplan, read_floorplan_item},
-    macro_sizes_in_dbu, open_input, process_record_batch, skip_unrequested_def_data,
+    macro_sizes_in_dbu, open_input, process_flat_record_batch, skip_unrequested_def_data,
     vias::{ViaId, ViaTable},
 };
 use crate::{Error, Orient, lef::LibraryData};
@@ -373,7 +373,7 @@ fn scan(
             continue;
         }
         if token.is_keyword("COMPONENTS") {
-            let _declared = section_count(&mut lexer, "COMPONENTS")?;
+            let declared = section_count(&mut lexer, "COMPONENTS")?;
             if instances_requested {
                 if component_scale.replace(floorplan.dbu_per_micron).is_some() {
                     return Err(invalid("multiple DEF COMPONENTS sections").into());
@@ -383,21 +383,26 @@ fn scan(
                     lef.expect("combined reader requires LEF"),
                     floorplan.dbu_per_micron,
                 )?;
-                let mut batch = Vec::with_capacity(BATCH_SIZE);
+                instances.reserve(declared.min(4_000_000));
+                let mut batch = FlatRecordBatch::with_capacity(BATCH_SIZE);
                 loop {
-                    let closed = fill_component_batch(&mut lexer, &mut batch);
+                    batch.clear();
+                    let closed = lexer.read_records_into_flat_batch(
+                        BATCH_SIZE,
+                        "COMPONENTS",
+                        true,
+                        &mut batch.data,
+                        &mut batch.spans,
+                    );
                     // If framing failed, parse the records that preceded it
                     // before reporting the scanner error.
-                    instances.extend(process_record_batch(&batch, &macros)?);
+                    instances.extend(process_flat_record_batch(&batch, &macros)?);
                     if closed? {
                         break;
                     }
-                    batch.clear();
                 }
             } else {
-                while next_record(&mut lexer, "COMPONENTS")?.is_some() {
-                    lexer.skip_until_semicolon()?;
-                }
+                lexer.skip_section_fast("COMPONENTS")?;
             }
         } else if token.is_keyword("VIAS") {
             if vias.is_some() {
@@ -471,24 +476,6 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-/// Frame one batch, leaving any complete records available on failure.
-/// True means `END COMPONENTS` has been consumed.
-fn fill_component_batch<R: Read>(
-    lexer: &mut Lexer<R>,
-    batch: &mut Vec<RawRecord>,
-) -> io::Result<bool> {
-    while batch.len() < BATCH_SIZE {
-        let Some(offset) = next_record(lexer, "COMPONENTS")? else {
-            return Ok(true);
-        };
-        let mut bytes = Vec::with_capacity(96);
-        bytes.push(b'-');
-        lexer.read_until_semicolon(&mut bytes)?;
-        batch.push(RawRecord { bytes, offset });
-    }
-    Ok(false)
-}
-
 fn section_count<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<usize> {
     let count = lexer
         .next_token()?
@@ -502,43 +489,14 @@ fn section_count<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<usi
 /// `None` at the section end. Declared record counts are advisory, so
 /// sections run to their `END` marker like the reference parser.
 pub(super) fn next_record<R: Read>(lexer: &mut Lexer<R>, section: &str) -> io::Result<Option<u64>> {
-    let Some(first) = lexer.next_token()? else {
-        return Err(invalid(format!("expected END {section}")));
-    };
-    if first.is_keyword("END") {
-        if !lexer
-            .next_token()?
-            .is_some_and(|token| token.is_keyword(section))
-        {
-            return Err(invalid(format!("expected END {section}")));
-        }
-        return Ok(None);
-    }
-    if !first.is_keyword("-") {
-        return Err(invalid(format!(
-            "expected DEF {section} record at byte {}",
-            first.offset
-        )));
-    }
-    Ok(Some(first.offset))
+    lexer.next_record_start(section, true)
 }
 
 fn skip_regular_nets<R: Read>(lexer: &mut Lexer<R>) -> io::Result<()> {
     section_count(lexer, "NETS")?;
-    while let Some(token) = lexer.next_token()? {
-        if token.is_keyword("-") {
-            lexer.skip_until_semicolon()?;
-        } else if token.is_keyword("END")
-            && lexer
-                .next_token()?
-                .is_some_and(|name| name.is_keyword("NETS"))
-        {
-            return Ok(());
-        } else {
-            break;
-        }
-    }
-    Err(invalid("expected DEF NETS record or END NETS"))
+    lexer
+        .skip_section_fast("NETS")
+        .map_err(|_| invalid("expected DEF NETS record or END NETS"))
 }
 
 pub(super) fn read_width_rules<R: Read>(

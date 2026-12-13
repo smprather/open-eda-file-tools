@@ -641,12 +641,13 @@ fn write_instance_parquet_impl(
         sequential,
         clock,
         |consume| {
-            core_def::for_each_batch(
-                || scanner.next_batch(chunk),
+            core_def::for_each_flat_batch(
+                chunk,
+                |batch| scanner.next_flat_batch(chunk, batch),
                 |batch, overlapped| {
                     let bboxes =
                         open_eda_file_tools_core::threads::install_for(overlapped, || {
-                            core_def::parse_components(&batch, &macros)
+                            core_def::parse_components_flat(batch, &macros)
                         })?;
                     consume(&bboxes)
                 },

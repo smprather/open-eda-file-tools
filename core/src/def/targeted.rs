@@ -6,8 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BATCH_SIZE, ByteTokens, InstanceBBox, Lexer, MacroDef, RawRecord, expect_semicolon,
-    macro_sizes_in_dbu, open_input, parse_components_with_fallback, parse_connection_list,
+    BATCH_SIZE, ByteTokens, FlatRecordBatch, InstanceBBox, Lexer, MacroDef, expect_semicolon,
+    macro_sizes_in_dbu, open_input, parse_components_flat_with_fallback, parse_connection_list,
     parse_def_units, skip_unrequested_def_data, unescaped,
 };
 use crate::Error;
@@ -136,25 +136,26 @@ fn scan_instances(
             })
         })
         .transpose()?;
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut batch = FlatRecordBatch::with_capacity(BATCH_SIZE);
+    let mut scratch = Vec::with_capacity(32);
     loop {
+        batch.clear();
         while batch.len() < BATCH_SIZE {
-            let Some(offset) = next_record(lexer, "COMPONENTS")? else {
+            let Some(offset) = next_record_with_buf(lexer, "COMPONENTS", &mut scratch)? else {
                 break;
             };
-            let mut bytes = Vec::with_capacity(96);
-            bytes.push(b'-');
-            lexer.read_until_semicolon(&mut bytes)?;
-            batch.push(RawRecord { bytes, offset });
+            let start = batch.data.len();
+            batch.data.push(b'-');
+            lexer.read_until_semicolon(&mut batch.data)?;
+            batch.spans.push((start, batch.data.len(), offset));
         }
         let complete = batch.len() < BATCH_SIZE;
-        for row in parse_components_with_fallback(&batch, &macros, fallback.as_ref())? {
+        for row in parse_components_flat_with_fallback(&batch, &macros, fallback.as_ref())? {
             visit(row.to_bbox())?;
         }
         if complete {
             return Ok(());
         }
-        batch.clear();
     }
 }
 
@@ -164,16 +165,21 @@ fn scan_nets(
     output: &mut Vec<ClockNetRecord>,
 ) -> Result<(), Error> {
     let _expected = section_count(lexer, "NETS")?;
-    while let Some(offset) = next_record(lexer, "NETS")? {
-        let name = lexer
-            .next_token()?
-            .filter(|token| !token.is_keyword(";"))
-            .ok_or_else(|| invalid("missing DEF net name"))?
-            .text;
-        if !wanted.contains(&unescaped(&name)) {
+    let mut scratch = Vec::with_capacity(64);
+    let mut name_buf = Vec::with_capacity(128);
+    while let Some(offset) = next_record_with_buf(lexer, "NETS", &mut scratch)? {
+        let Some((_, quoted)) = lexer.next_token_into(&mut name_buf)? else {
+            return Err(invalid("missing DEF net name").into());
+        };
+        if !quoted && name_buf.as_slice() == b";" {
+            return Err(invalid("missing DEF net name").into());
+        }
+        let name_str = String::from_utf8_lossy(&name_buf);
+        if !wanted.contains(&unescaped(name_str.as_ref())) {
             lexer.skip_until_semicolon()?;
             continue;
         }
+        let name = name_str.into_owned();
         let mut bytes = Vec::new();
         if lexer.read_until_plus_or_semicolon(&mut bytes)? {
             lexer.skip_until_semicolon()?;
@@ -229,22 +235,30 @@ fn row_pitch(lexer: &mut DefLexer, offset: u64) -> Result<Option<i64>, Error> {
 }
 
 fn next_record(lexer: &mut DefLexer, section: &str) -> io::Result<Option<u64>> {
-    let token = lexer.next_token()?.ok_or_else(|| {
+    let mut scratch = Vec::with_capacity(32);
+    next_record_with_buf(lexer, section, &mut scratch)
+}
+
+fn next_record_with_buf(
+    lexer: &mut DefLexer,
+    section: &str,
+    scratch: &mut Vec<u8>,
+) -> io::Result<Option<u64>> {
+    let (offset, quoted) = lexer.next_token_into(scratch)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!("missing END {section}"),
         )
     })?;
-    if token.is_keyword("-") {
-        return Ok(Some(token.offset));
+    if !quoted && scratch.as_slice() == b"-" {
+        return Ok(Some(offset));
     }
-    if token.is_keyword("END") {
-        expect_end(lexer, section, token.offset)?;
+    if !quoted && scratch.eq_ignore_ascii_case(b"END") {
+        expect_end(lexer, section, offset)?;
         return Ok(None);
     }
     Err(invalid(format!(
-        "expected {section} record near DEF byte {}",
-        token.offset
+        "expected {section} record near DEF byte {offset}"
     )))
 }
 

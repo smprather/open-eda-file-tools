@@ -163,8 +163,83 @@ pub(crate) const CONNECTIVITY_MAGIC: &[u8; 8] = b"LDTCNX1\0";
 const WIDTH_RULES_MAGIC: &[u8; 8] = b"LDTNDR1\0";
 pub(crate) const NET_INDEX_ENTRY_LEN: u64 = 25;
 
+const IO_BUF_SIZE: usize = 1024 * 1024;
+
+/// Fast non-cryptographic 64-bit word hasher (FxHash) for internal DEF tables
+/// (`MacroMap`, `net_map`, etc.) that process millions of ASCII EDA names.
+#[derive(Default)]
 #[doc(hidden)]
-pub type MacroMap = HashMap<String, MacroDef>;
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.hash;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+        self.hash = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.hash = (self.hash.rotate_left(5) ^ i as u64).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.hash = (self.hash.rotate_left(5) ^ i as u64).wrapping_mul(K);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+#[doc(hidden)]
+pub struct FxBuildHasher;
+
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = hashbrown::HashMap<K, V, FxBuildHasher>;
+
+#[doc(hidden)]
+pub type MacroMap = FastHashMap<String, MacroDef>;
 
 #[derive(Clone, Debug)]
 #[doc(hidden)]
@@ -180,6 +255,49 @@ pub struct MacroDef {
 pub struct RawRecord {
     pub bytes: Vec<u8>,
     pub offset: u64,
+}
+
+/// Contiguous batch of framed DEF records (`- ... ;`).
+///
+/// Stores all record bytes in one flat buffer with `(start, end, file_offset)`
+/// spans, eliminating per-record `Vec<u8>` allocations and glibc malloc
+/// contention across worker threads.
+#[derive(Default, Debug)]
+#[doc(hidden)]
+pub struct FlatRecordBatch {
+    pub data: Vec<u8>,
+    pub spans: Vec<(usize, usize, u64)>,
+}
+
+impl FlatRecordBatch {
+    pub fn with_capacity(records: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(records.saturating_mul(96)),
+            spans: Vec::with_capacity(records),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.spans.clear();
+    }
+
+    #[inline]
+    pub fn record(&self, index: usize) -> (&[u8], u64) {
+        let (start, end, offset) = self.spans[index];
+        (&self.data[start..end], offset)
+    }
 }
 
 #[derive(Debug)]
@@ -351,9 +469,10 @@ pub fn clock_tree_cells(
         }
         roles[c.instance_macro[instance as usize] as usize]
     };
-    let adjacency = c.adjacency();
-    let components = c.component_lookup();
-    let mut net_by_name: HashMap<&str, u32> = HashMap::new();
+    let adjacency = LazyCell::new(|| c.adjacency());
+    let components = LazyCell::new(|| c.component_lookup());
+    let mut net_by_name: FastHashMap<&str, u32> =
+        FastHashMap::with_capacity_and_hasher(c.nets.len(), FxBuildHasher);
     for net in 0..c.nets.len() as u32 {
         net_by_name.insert(c.nets.get(net), net);
     }
@@ -640,7 +759,7 @@ fn collect_root_nets(
     root: &str,
     c: &Connectivity,
     net_id: &impl Fn(&str) -> Option<u32>,
-    adjacency: &Adjacency,
+    adjacency: &LazyCell<Adjacency, impl FnOnce() -> Adjacency>,
     component_id: &impl Fn(&str) -> Option<u32>,
     roles: &[Option<&MacroPinRole>],
     seeds: &mut Vec<u32>,
@@ -852,17 +971,31 @@ pub(crate) fn instance_table_widths(
         return Ok((None, None));
     }
 
+    if let Some((instance_len, macro_len)) = try_instance_table_widths_parallel(def_path)? {
+        if let Some(width) = instance_width.as_mut() {
+            *width = (*width).max(instance_len);
+        }
+        if let Some(width) = macro_width.as_mut() {
+            *width = (*width).max(macro_len);
+        }
+        return Ok((instance_width, macro_width));
+    }
+
     let mut scanner = DefScanner::from_path(def_path).map_err(|e| e.to_string())?;
-    for_each_batch(
-        || scanner.next_batch(BATCH_SIZE),
+    for_each_flat_batch(
+        BATCH_SIZE,
+        |batch| scanner.next_flat_batch(BATCH_SIZE, batch),
         |batch, overlapped| {
             let (instance_len, macro_len) = crate::threads::install_for(overlapped, || {
                 let chunks: Vec<Result<(usize, usize), String>> = batch
+                    .spans
                     .par_chunks(CHUNK)
                     .map(|chunk| {
                         let mut longest = (0, 0);
-                        for record in chunk {
-                            if let Some((instance, macro_name)) = component_name_lengths(record)? {
+                        for &(start, end, offset) in chunk {
+                            if let Some((instance, macro_name)) =
+                                component_name_lengths_bytes(&batch.data[start..end], offset)?
+                            {
                                 longest = (longest.0.max(instance), longest.1.max(macro_name));
                             }
                         }
@@ -884,6 +1017,60 @@ pub(crate) fn instance_table_widths(
         },
     )?;
     Ok((instance_width, macro_width))
+}
+
+/// Like [`for_each_batch`], but recycles two [`FlatRecordBatch`] buffers in a
+/// ping-pong pipeline so scanning and parallel parsing overlap with zero
+/// per-record or per-batch heap allocations.
+#[doc(hidden)]
+pub fn for_each_flat_batch(
+    capacity: usize,
+    mut next: impl FnMut(&mut FlatRecordBatch) -> io::Result<()> + Send,
+    mut consume: impl FnMut(&FlatRecordBatch, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if !crate::threads::may_overlap() {
+        let mut batch = FlatRecordBatch::with_capacity(capacity);
+        loop {
+            batch.clear();
+            next(&mut batch).map_err(|e| e.to_string())?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            consume(&batch, false)?;
+        }
+    }
+    std::thread::scope(|scope| {
+        let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<io::Result<FlatRecordBatch>>(1);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<FlatRecordBatch>(2);
+        let _ = free_tx.send(FlatRecordBatch::with_capacity(capacity));
+        let _ = free_tx.send(FlatRecordBatch::with_capacity(capacity));
+        scope.spawn(move || {
+            while let Ok(mut batch) = free_rx.recv() {
+                batch.clear();
+                match next(&mut batch) {
+                    Ok(()) => {
+                        let empty = batch.is_empty();
+                        if full_tx.send(Ok(batch)).is_err() || empty {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = full_tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        for item in full_rx {
+            let batch = item.map_err(|e| e.to_string())?;
+            if batch.is_empty() {
+                break;
+            }
+            consume(&batch, true)?;
+            let _ = free_tx.send(batch);
+        }
+        Ok(())
+    })
 }
 
 /// Feed batches from `next` to `consume` in order until `next` returns an
@@ -935,17 +1122,20 @@ pub fn for_each_batch<T: Send>(
 ///
 /// Mirrors `parse_component_record`'s placement rules without looking up the
 /// macro: `+ UNPLACED` and records with no placement are skipped.
-pub(crate) fn component_name_lengths(record: &RawRecord) -> Result<Option<(usize, usize)>, String> {
-    let mut tokens = ByteTokens::new(&record.bytes);
-    tokens.expect(b"-", record.offset, "component record")?;
+pub(crate) fn component_name_lengths_bytes(
+    bytes: &[u8],
+    offset: u64,
+) -> Result<Option<(usize, usize)>, String> {
+    let mut tokens = ByteTokens::new(bytes);
+    tokens.expect(b"-", offset, "component record")?;
     let instance = tokens
         .next()
-        .ok_or_else(|| format!("expected component name near DEF byte {}", record.offset))?;
+        .ok_or_else(|| format!("expected component name near DEF byte {offset}"))?;
     let macro_name = tokens
         .next()
-        .ok_or_else(|| format!("expected component model near DEF byte {}", record.offset))?;
-    let instance_len = token_to_str(instance, record.offset, "component name")?.len();
-    let macro_len = token_to_str(macro_name, record.offset, "component model")?.len();
+        .ok_or_else(|| format!("expected component model near DEF byte {offset}"))?;
+    let instance_len = token_to_str(instance, offset, "component name")?.len();
+    let macro_len = token_to_str(macro_name, offset, "component model")?.len();
 
     let mut placed = false;
     while let Some(token) = tokens.next() {
@@ -1067,8 +1257,9 @@ fn write_instance_table_rows<W: Write>(
     Ok(count)
 }
 
-/// Parse every remaining component batch, render the placed rows in
-/// parallel and write them in file order. Returns the row count.
+/// Parse every remaining component batch, render the placed rows in a single
+/// fused parallel pass per chunk (no intermediate `Vec<Component>` materialization),
+/// and write them in file order. Returns the row count.
 pub(crate) fn write_component_rows<W: Write>(
     scanner: &mut DefScanner,
     macros: &MacroMap,
@@ -1076,21 +1267,625 @@ pub(crate) fn write_component_rows<W: Write>(
     out: &mut W,
 ) -> Result<usize, String> {
     let mut count = 0usize;
-    for_each_batch(
-        || scanner.next_batch(BATCH_SIZE),
+    for_each_flat_batch(
+        BATCH_SIZE,
+        |batch| scanner.next_flat_batch(BATCH_SIZE, batch),
         |batch, overlapped| {
-            let (rows, texts) = crate::threads::install_for(overlapped, || {
-                let rows = parse_components(&batch, macros)?;
-                Ok::<_, String>((rows.len(), render_rows(&rows, render)))
-            })?;
-            count += rows;
-            for text in &texts {
+            let render_chunk = |chunk: &[(usize, usize, u64)]| -> Result<(usize, String), String> {
+                let mut text = String::with_capacity(chunk.len() * 80);
+                let mut rows = 0usize;
+                for &(start, end, offset) in chunk {
+                    if let Some(row) =
+                        parse_component_bytes(&batch.data[start..end], offset, macros, None, 1)?
+                    {
+                        render(&mut text, &row);
+                        rows += 1;
+                    }
+                }
+                Ok((rows, text))
+            };
+            if crate::threads::budget() == 1 {
+                let (rows, text) = render_chunk(&batch.spans)?;
+                count += rows;
+                out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            let chunks: Vec<Result<(usize, String), String>> =
+                crate::threads::install_for(overlapped, || {
+                    batch.spans.par_chunks(CHUNK).map(render_chunk).collect()
+                });
+            for chunk in chunks {
+                let (rows, text) = chunk?;
+                count += rows;
                 out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
             }
             Ok(())
         },
     )?;
     Ok(count)
+}
+
+/// Direct parallel-window reader for large uncompressed local DEF files.
+///
+/// Reads `COMPONENTS` in 32 MiB windows via parallel `pread`, verifies no
+/// quotes or `#` comments exist in the window, splits on unescaped `;`
+/// terminators, and parses+renders directly from the window slices without
+/// copying records through the streaming `Lexer`. Falls back transparently to
+/// `DefScanner` if quotes, comments, or unexpected tokens appear.
+struct ParallelDefComponents {
+    file: File,
+    file_len: u64,
+    comp_start: u64,
+    dbu_per_micron: i64,
+}
+
+const PARALLEL_DEF_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+const PREAD_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn try_open_parallel_def_components(path: &Path) -> io::Result<Option<ParallelDefComponents>> {
+    if crate::threads::budget() <= 1 {
+        return Ok(None);
+    }
+    if crate::input::open_custom(path)?.is_some() {
+        return Ok(None);
+    }
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() < PARALLEL_DEF_MIN_BYTES {
+        return Ok(None);
+    }
+    let mut magic = [0u8; 2];
+    if file.read(&mut magic)? < 2 || magic == [0x1f, 0x8b] {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let header_file = file.try_clone()?;
+    let mut lexer: Lexer<Box<dyn Read + Send>> =
+        Lexer::new(Box::new(BufReader::with_capacity(256 * 1024, header_file)));
+    let (dbu_per_micron, found_components) = read_def_header(&mut lexer, None)?;
+    if !found_components {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DEF missing COMPONENTS section",
+        ));
+    }
+    read_component_count(&mut lexer)?;
+    let comp_start = lexer.byte_offset();
+    Ok(Some(ParallelDefComponents {
+        file,
+        file_len: meta.len(),
+        comp_start,
+        dbu_per_micron: dbu_per_micron.unwrap_or(1000),
+    }))
+}
+
+fn read_window_parallel(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        if buf.len() >= 2 * PREAD_CHUNK_BYTES && crate::threads::budget() > 1 {
+            return crate::threads::install(|| {
+                buf.par_chunks_mut(PREAD_CHUNK_BYTES)
+                    .enumerate()
+                    .try_for_each(|(i, chunk)| {
+                        file.read_exact_at(chunk, offset + (i * PREAD_CHUNK_BYTES) as u64)
+                    })
+            });
+        }
+        return file.read_exact_at(buf, offset);
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+}
+
+#[inline]
+fn is_unescaped(buf: &[u8], pos: usize) -> bool {
+    if pos == 0 || buf[pos - 1] != b'\\' {
+        return true;
+    }
+    let mut backslashes = 0usize;
+    let mut i = pos;
+    while i > 0 && buf[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes & 1 == 0
+}
+
+#[inline]
+fn find_unescaped_semicolon(buf: &[u8], mut from: usize) -> Option<usize> {
+    while from < buf.len() {
+        let rel = memchr::memchr(b';', &buf[from..])?;
+        let pos = from + rel;
+        if is_unescaped(buf, pos) {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
+fn find_last_unescaped_semicolon(buf: &[u8]) -> Option<usize> {
+    let mut end = buf.len();
+    while end > 0 {
+        let pos = memchr::memrchr(b';', &buf[..end])?;
+        if is_unescaped(buf, pos) {
+            return Some(pos);
+        }
+        end = pos;
+    }
+    None
+}
+
+fn window_has_quote_or_comment(window: &[u8]) -> bool {
+    crate::threads::install(|| {
+        window
+            .par_chunks(PREAD_CHUNK_BYTES)
+            .any(|chunk| memchr::memchr2(b'"', b'#', chunk).is_some())
+    })
+}
+
+fn compute_window_splits(window: &[u8], target_slices: usize) -> Vec<usize> {
+    let n = target_slices.clamp(1, 64);
+    let mut splits = Vec::with_capacity(n + 1);
+    splits.push(0);
+    for k in 1..n {
+        let approx = k * window.len() / n;
+        let last = *splits.last().unwrap();
+        if approx <= last {
+            continue;
+        }
+        if let Some(semi) = find_unescaped_semicolon(window, approx) {
+            let cut = semi + 1;
+            if cut > last && cut < window.len() {
+                splits.push(cut);
+            }
+        }
+    }
+    if *splits.last().unwrap() < window.len() {
+        splits.push(window.len());
+    }
+    splits
+}
+
+enum SliceOutcome<T> {
+    Done(T),
+    HitEnd(T),
+    Fallback,
+}
+
+#[inline]
+fn match_end_components(slice: &[u8], mut p: usize) -> Option<bool> {
+    let len = slice.len();
+    if p + 3 > len || !slice[p..p + 3].eq_ignore_ascii_case(b"END") {
+        return None;
+    }
+    if p + 3 < len && !slice[p + 3].is_ascii_whitespace() {
+        return None;
+    }
+    p += 3;
+    while p < len && slice[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    const SEC: &[u8] = b"COMPONENTS";
+    if p + SEC.len() <= len && slice[p..p + SEC.len()].eq_ignore_ascii_case(SEC) {
+        let after = p + SEC.len();
+        if after == len
+            || slice[after].is_ascii_whitespace()
+            || matches!(slice[after], b';' | b'(' | b')')
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn fallback_scanner_at(
+    file: &File,
+    offset: u64,
+    dbu_per_micron: i64,
+) -> Result<DefScanner, String> {
+    let mut f = file.try_clone().map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let lexer =
+        Lexer::new(Box::new(BufReader::with_capacity(256 * 1024, f)) as Box<dyn Read + Send>)
+            .with_base_offset(offset);
+    Ok(DefScanner {
+        lexer,
+        dbu_per_micron,
+        done: false,
+    })
+}
+
+fn write_component_rows_parallel_file<W: Write>(
+    fast: ParallelDefComponents,
+    macros: &MacroMap,
+    render: &RowRenderer<'_>,
+    out: &mut W,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    let mut file_pos = fast.comp_start;
+    let target_slices = (crate::threads::budget() * 2).clamp(2, 64);
+    let mut buf = Vec::new();
+
+    while file_pos < fast.file_len {
+        let to_read = ((fast.file_len - file_pos) as usize).min(PARALLEL_WINDOW_BYTES);
+        buf.resize(to_read, 0);
+        read_window_parallel(&fast.file, file_pos, &mut buf).map_err(|e| e.to_string())?;
+        let reached_eof = file_pos + to_read as u64 == fast.file_len;
+
+        if window_has_quote_or_comment(&buf) {
+            let mut scanner = fallback_scanner_at(&fast.file, file_pos, fast.dbu_per_micron)?;
+            count += write_component_rows(&mut scanner, macros, render, out)?;
+            return Ok(count);
+        }
+
+        let window_end = if reached_eof {
+            to_read
+        } else {
+            match find_last_unescaped_semicolon(&buf) {
+                Some(semi) => semi + 1,
+                None => {
+                    let mut scanner =
+                        fallback_scanner_at(&fast.file, file_pos, fast.dbu_per_micron)?;
+                    count += write_component_rows(&mut scanner, macros, render, out)?;
+                    return Ok(count);
+                }
+            }
+        };
+
+        let window = &buf[..window_end];
+        let splits = compute_window_splits(window, target_slices);
+
+        let results: Vec<Result<SliceOutcome<(usize, String)>, String>> =
+            crate::threads::install(|| {
+                splits
+                    .par_windows(2)
+                    .map(|pair| {
+                        let s_start = pair[0];
+                        let s_end = pair[1];
+                        let slice = &window[s_start..s_end];
+                        let base = file_pos + s_start as u64;
+                        let mut text = String::with_capacity(slice.len());
+                        let mut rows = 0usize;
+                        let mut p = 0usize;
+                        let len = slice.len();
+                        while p < len {
+                            while p < len && slice[p].is_ascii_whitespace() {
+                                p += 1;
+                            }
+                            if p >= len {
+                                break;
+                            }
+                            if slice[p] == b'-'
+                                && (p + 1 >= len
+                                    || !(slice[p + 1].is_ascii_digit() || slice[p + 1] == b'.'))
+                            {
+                                let Some(semi) = find_unescaped_semicolon(slice, p + 1) else {
+                                    return Ok(SliceOutcome::Fallback);
+                                };
+                                if let Some(comp) = parse_component_bytes(
+                                    &slice[p..semi],
+                                    base + p as u64,
+                                    macros,
+                                    None,
+                                    1,
+                                )? {
+                                    render(&mut text, &comp);
+                                    rows += 1;
+                                }
+                                p = semi + 1;
+                                continue;
+                            }
+                            if let Some(is_comp) = match_end_components(slice, p) {
+                                if is_comp {
+                                    return Ok(SliceOutcome::HitEnd((rows, text)));
+                                }
+                                return Ok(SliceOutcome::Fallback);
+                            }
+                            return Ok(SliceOutcome::Fallback);
+                        }
+                        Ok(SliceOutcome::Done((rows, text)))
+                    })
+                    .collect()
+            });
+
+        for (idx, item) in results.into_iter().enumerate() {
+            match item? {
+                SliceOutcome::Done((rows, text)) => {
+                    count += rows;
+                    if !text.is_empty() {
+                        out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                    }
+                }
+                SliceOutcome::HitEnd((rows, text)) => {
+                    count += rows;
+                    if !text.is_empty() {
+                        out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                    }
+                    return Ok(count);
+                }
+                SliceOutcome::Fallback => {
+                    let resume_offset = file_pos + splits[idx] as u64;
+                    let mut scanner =
+                        fallback_scanner_at(&fast.file, resume_offset, fast.dbu_per_micron)?;
+                    count += write_component_rows(&mut scanner, macros, render, out)?;
+                    return Ok(count);
+                }
+            }
+        }
+        file_pos += window_end as u64;
+    }
+
+    Err("missing END COMPONENTS".to_string())
+}
+
+/// Like [`write_component_rows_parallel_file`], but overlaps writing the
+/// rendered CSV/table text of window `k` on a dedicated writer thread while
+/// all worker cores `pread` + parse + render window `k + 1`.
+fn write_component_rows_parallel_overlapped<W: Write + Send>(
+    fast: ParallelDefComponents,
+    macros: &MacroMap,
+    render: &RowRenderer<'_>,
+    out: &mut W,
+) -> Result<usize, String> {
+    if !crate::threads::may_overlap() {
+        return write_component_rows_parallel_file(fast, macros, render, out);
+    }
+    let target_slices = (crate::threads::budget() * 2).clamp(2, 64);
+    let mut fallback_at: Option<u64> = None;
+    let mut count = 0usize;
+
+    let status: Result<bool, String> = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<String>>(2);
+        let writer_out = &mut *out;
+        let writer = scope.spawn(move || -> Result<(), String> {
+            for batch in rx {
+                for text in batch {
+                    if !text.is_empty() {
+                        writer_out
+                            .write_all(text.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let mut file_pos = fast.comp_start;
+        let mut buf = Vec::new();
+        let mut hit_end = false;
+        let mut producer_err: Option<String> = None;
+
+        'windows: while file_pos < fast.file_len {
+            let to_read = ((fast.file_len - file_pos) as usize).min(PARALLEL_WINDOW_BYTES);
+            buf.resize(to_read, 0);
+            if let Err(e) = read_window_parallel(&fast.file, file_pos, &mut buf) {
+                producer_err = Some(e.to_string());
+                break;
+            }
+            let reached_eof = file_pos + to_read as u64 == fast.file_len;
+            if window_has_quote_or_comment(&buf) {
+                fallback_at = Some(file_pos);
+                break;
+            }
+            let window_end = if reached_eof {
+                to_read
+            } else {
+                match find_last_unescaped_semicolon(&buf) {
+                    Some(semi) => semi + 1,
+                    None => {
+                        fallback_at = Some(file_pos);
+                        break;
+                    }
+                }
+            };
+            let window = &buf[..window_end];
+            let splits = compute_window_splits(window, target_slices);
+
+            let results: Vec<Result<SliceOutcome<(usize, String)>, String>> =
+                crate::threads::install_for(true, || {
+                    splits
+                        .par_windows(2)
+                        .map(|pair| {
+                            let s_start = pair[0];
+                            let s_end = pair[1];
+                            let slice = &window[s_start..s_end];
+                            let base = file_pos + s_start as u64;
+                            let mut text = String::with_capacity(slice.len());
+                            let mut rows = 0usize;
+                            let mut p = 0usize;
+                            let len = slice.len();
+                            while p < len {
+                                while p < len && slice[p].is_ascii_whitespace() {
+                                    p += 1;
+                                }
+                                if p >= len {
+                                    break;
+                                }
+                                if slice[p] == b'-'
+                                    && (p + 1 >= len
+                                        || !(slice[p + 1].is_ascii_digit() || slice[p + 1] == b'.'))
+                                {
+                                    let Some(semi) = find_unescaped_semicolon(slice, p + 1) else {
+                                        return Ok(SliceOutcome::Fallback);
+                                    };
+                                    if let Some(comp) = parse_component_bytes(
+                                        &slice[p..semi],
+                                        base + p as u64,
+                                        macros,
+                                        None,
+                                        1,
+                                    )? {
+                                        render(&mut text, &comp);
+                                        rows += 1;
+                                    }
+                                    p = semi + 1;
+                                    continue;
+                                }
+                                if let Some(is_comp) = match_end_components(slice, p) {
+                                    if is_comp {
+                                        return Ok(SliceOutcome::HitEnd((rows, text)));
+                                    }
+                                    return Ok(SliceOutcome::Fallback);
+                                }
+                                return Ok(SliceOutcome::Fallback);
+                            }
+                            Ok(SliceOutcome::Done((rows, text)))
+                        })
+                        .collect()
+                });
+
+            let mut texts = Vec::with_capacity(results.len());
+            for (idx, item) in results.into_iter().enumerate() {
+                match item {
+                    Ok(SliceOutcome::Done((rows, text))) => {
+                        count += rows;
+                        texts.push(text);
+                    }
+                    Ok(SliceOutcome::HitEnd((rows, text))) => {
+                        count += rows;
+                        texts.push(text);
+                        hit_end = true;
+                        break;
+                    }
+                    Ok(SliceOutcome::Fallback) => {
+                        fallback_at = Some(file_pos + splits[idx] as u64);
+                        break;
+                    }
+                    Err(err) => {
+                        producer_err = Some(err);
+                        break 'windows;
+                    }
+                }
+            }
+            if !texts.is_empty() && tx.send(texts).is_err() {
+                break;
+            }
+            if hit_end || fallback_at.is_some() {
+                break;
+            }
+            file_pos += window_end as u64;
+        }
+
+        drop(tx);
+        let write_res = writer.join().expect("writer thread panicked");
+        if let Some(err) = producer_err {
+            return Err(err);
+        }
+        write_res?;
+        Ok(hit_end)
+    });
+
+    let hit_end = status?;
+    if let Some(resume_offset) = fallback_at {
+        let mut scanner = fallback_scanner_at(&fast.file, resume_offset, fast.dbu_per_micron)?;
+        count += write_component_rows(&mut scanner, macros, render, out)?;
+        return Ok(count);
+    }
+    if !hit_end {
+        return Err("missing END COMPONENTS".to_string());
+    }
+    Ok(count)
+}
+
+fn try_instance_table_widths_parallel(def_path: &Path) -> Result<Option<(usize, usize)>, String> {
+    let Some(fast) = try_open_parallel_def_components(def_path).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let mut longest = (0usize, 0usize);
+    let mut file_pos = fast.comp_start;
+    let target_slices = (crate::threads::budget() * 2).clamp(2, 64);
+    let mut buf = Vec::new();
+
+    while file_pos < fast.file_len {
+        let to_read = ((fast.file_len - file_pos) as usize).min(PARALLEL_WINDOW_BYTES);
+        buf.resize(to_read, 0);
+        read_window_parallel(&fast.file, file_pos, &mut buf).map_err(|e| e.to_string())?;
+        let reached_eof = file_pos + to_read as u64 == fast.file_len;
+
+        if window_has_quote_or_comment(&buf) {
+            return Ok(None);
+        }
+        let window_end = if reached_eof {
+            to_read
+        } else {
+            match find_last_unescaped_semicolon(&buf) {
+                Some(semi) => semi + 1,
+                None => return Ok(None),
+            }
+        };
+        let window = &buf[..window_end];
+        let splits = compute_window_splits(window, target_slices);
+
+        let results: Vec<Result<SliceOutcome<(usize, usize)>, String>> =
+            crate::threads::install(|| {
+                splits
+                    .par_windows(2)
+                    .map(|pair| {
+                        let s_start = pair[0];
+                        let s_end = pair[1];
+                        let slice = &window[s_start..s_end];
+                        let base = file_pos + s_start as u64;
+                        let mut local = (0usize, 0usize);
+                        let mut p = 0usize;
+                        let len = slice.len();
+                        while p < len {
+                            while p < len && slice[p].is_ascii_whitespace() {
+                                p += 1;
+                            }
+                            if p >= len {
+                                break;
+                            }
+                            if slice[p] == b'-'
+                                && (p + 1 >= len
+                                    || !(slice[p + 1].is_ascii_digit() || slice[p + 1] == b'.'))
+                            {
+                                let Some(semi) = find_unescaped_semicolon(slice, p + 1) else {
+                                    return Ok(SliceOutcome::Fallback);
+                                };
+                                if let Some((inst, mac)) =
+                                    component_name_lengths_bytes(&slice[p..semi], base + p as u64)?
+                                {
+                                    local = (local.0.max(inst), local.1.max(mac));
+                                }
+                                p = semi + 1;
+                                continue;
+                            }
+                            if let Some(is_comp) = match_end_components(slice, p) {
+                                if is_comp {
+                                    return Ok(SliceOutcome::HitEnd(local));
+                                }
+                                return Ok(SliceOutcome::Fallback);
+                            }
+                            return Ok(SliceOutcome::Fallback);
+                        }
+                        Ok(SliceOutcome::Done(local))
+                    })
+                    .collect()
+            });
+
+        for item in results {
+            match item? {
+                SliceOutcome::Done((inst, mac)) => {
+                    longest = (longest.0.max(inst), longest.1.max(mac));
+                }
+                SliceOutcome::HitEnd((inst, mac)) => {
+                    longest = (longest.0.max(inst), longest.1.max(mac));
+                    return Ok(Some(longest));
+                }
+                SliceOutcome::Fallback => return Ok(None),
+            }
+        }
+        file_pos += window_end as u64;
+    }
+
+    Err("missing END COMPONENTS".to_string())
 }
 
 #[doc(hidden)]
@@ -1103,6 +1898,45 @@ pub fn write_instance_table_impl(
     clock: Option<&HashSet<String>>,
 ) -> Result<usize, String> {
     let (instance_width, macro_width) = instance_table_widths(def_path, columns)?;
+    if let Some(fast) = try_open_parallel_def_components(def_path).map_err(|e| e.to_string())? {
+        let (macros, duplicates) = parse_lef_files(lefs, fast.dbu_per_micron)?;
+        if !duplicates.is_empty() {
+            eprintln!(
+                "warning: duplicate LEF macros, last definition used: {}",
+                duplicates.join(", ")
+            );
+        }
+        return match output {
+            Some(path) => {
+                let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                write_instance_table_rows(
+                    fast.dbu_per_micron,
+                    columns,
+                    (instance_width, macro_width),
+                    sequential,
+                    clock,
+                    BufWriter::with_capacity(IO_BUF_SIZE, file),
+                    |out, render| {
+                        write_component_rows_parallel_overlapped(fast, &macros, render, out)
+                    },
+                )
+            }
+            None => {
+                let stdout = io::stdout();
+                let lock = stdout.lock();
+                write_instance_table_rows(
+                    fast.dbu_per_micron,
+                    columns,
+                    (instance_width, macro_width),
+                    sequential,
+                    clock,
+                    BufWriter::with_capacity(IO_BUF_SIZE, lock),
+                    |out, render| write_component_rows_parallel_file(fast, &macros, render, out),
+                )
+            }
+        };
+    }
+
     let mut scanner = DefScanner::from_path(def_path).map_err(|e| e.to_string())?;
     let (macros, duplicates) = parse_lef_files(lefs, scanner.dbu_per_micron)?;
     if !duplicates.is_empty() {
@@ -1123,7 +1957,7 @@ pub fn write_instance_table_impl(
                 macro_width,
                 sequential,
                 clock,
-                BufWriter::new(file),
+                BufWriter::with_capacity(IO_BUF_SIZE, file),
             )
         }
         None => {
@@ -1137,7 +1971,7 @@ pub fn write_instance_table_impl(
                 macro_width,
                 sequential,
                 clock,
-                BufWriter::new(lock),
+                BufWriter::with_capacity(IO_BUF_SIZE, lock),
             )
         }
     }
@@ -1180,7 +2014,6 @@ fn write_instance_csv_rows<W: Write>(
     out.write_all(header.as_bytes())
         .map_err(|e| e.to_string())?;
 
-    let dbu = dbu_per_micron as f64;
     let flag = |value: bool| if value { "true" } else { "false" };
     let render = |buffer: &mut String, row: &Component<'_>| {
         for (index, column) in columns.iter().enumerate() {
@@ -1200,10 +2033,10 @@ fn write_instance_csv_rows<W: Write>(
                     buffer,
                     flag(clock.is_some_and(|set| set.contains(row.instance))),
                 ),
-                ColumnKind::Llx => append_csv_micron(buffer, row.llx as f64 / dbu),
-                ColumnKind::Lly => append_csv_micron(buffer, row.lly as f64 / dbu),
-                ColumnKind::Urx => append_csv_micron(buffer, row.urx as f64 / dbu),
-                ColumnKind::Ury => append_csv_micron(buffer, row.ury as f64 / dbu),
+                ColumnKind::Llx => append_csv_dbu_micron(buffer, row.llx, dbu_per_micron),
+                ColumnKind::Lly => append_csv_dbu_micron(buffer, row.lly, dbu_per_micron),
+                ColumnKind::Urx => append_csv_dbu_micron(buffer, row.urx, dbu_per_micron),
+                ColumnKind::Ury => append_csv_dbu_micron(buffer, row.ury, dbu_per_micron),
             }
         }
         buffer.push('\n');
@@ -1222,6 +2055,43 @@ pub fn write_instance_bbox_csv_impl(
     sequential: Option<&HashSet<String>>,
     clock: Option<&HashSet<String>>,
 ) -> Result<usize, String> {
+    if let Some(fast) = try_open_parallel_def_components(def_path).map_err(|e| e.to_string())? {
+        let (macros, duplicates) = parse_lef_files(lefs, fast.dbu_per_micron)?;
+        if !duplicates.is_empty() {
+            eprintln!(
+                "warning: duplicate LEF macros, last definition used: {}",
+                duplicates.join(", ")
+            );
+        }
+        return match output {
+            Some(path) => {
+                let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                write_instance_csv_rows(
+                    fast.dbu_per_micron,
+                    columns,
+                    sequential,
+                    clock,
+                    BufWriter::with_capacity(IO_BUF_SIZE, file),
+                    |out, render| {
+                        write_component_rows_parallel_overlapped(fast, &macros, render, out)
+                    },
+                )
+            }
+            None => {
+                let stdout = io::stdout();
+                let lock = stdout.lock();
+                write_instance_csv_rows(
+                    fast.dbu_per_micron,
+                    columns,
+                    sequential,
+                    clock,
+                    BufWriter::with_capacity(IO_BUF_SIZE, lock),
+                    |out, render| write_component_rows_parallel_file(fast, &macros, render, out),
+                )
+            }
+        };
+    }
+
     let mut scanner = DefScanner::from_path(def_path).map_err(|e| e.to_string())?;
     let (macros, duplicates) = parse_lef_files(lefs, scanner.dbu_per_micron)?;
     if !duplicates.is_empty() {
@@ -1240,7 +2110,7 @@ pub fn write_instance_bbox_csv_impl(
                 columns,
                 sequential,
                 clock,
-                BufWriter::new(file),
+                BufWriter::with_capacity(IO_BUF_SIZE, file),
             )
         }
         None => {
@@ -1252,7 +2122,7 @@ pub fn write_instance_bbox_csv_impl(
                 columns,
                 sequential,
                 clock,
-                BufWriter::new(lock),
+                BufWriter::with_capacity(IO_BUF_SIZE, lock),
             )
         }
     }
@@ -1298,17 +2168,21 @@ fn build_def_cache(def_path: &Path, cache_dir: &Path) -> Result<(), String> {
     let net_index_path = cache_dir.join("nets.idx");
     let connectivity_path = cache_dir.join("connectivity.bin");
 
-    let mut components = BufWriter::new(
+    let mut components = BufWriter::with_capacity(
+        IO_BUF_SIZE,
         File::create(&components_path)
             .map_err(|e| format!("{}: {e}", components_path.display()))?,
     );
-    let mut net_data = BufWriter::new(
+    let mut net_data = BufWriter::with_capacity(
+        IO_BUF_SIZE,
         File::create(&net_data_path).map_err(|e| format!("{}: {e}", net_data_path.display()))?,
     );
-    let mut net_index = BufWriter::new(
+    let mut net_index = BufWriter::with_capacity(
+        IO_BUF_SIZE,
         File::create(&net_index_path).map_err(|e| format!("{}: {e}", net_index_path.display()))?,
     );
-    let mut connectivity = BufWriter::new(
+    let mut connectivity = BufWriter::with_capacity(
+        IO_BUF_SIZE,
         File::create(&connectivity_path)
             .map_err(|e| format!("{}: {e}", connectivity_path.display()))?,
     );
@@ -1323,7 +2197,7 @@ fn build_def_cache(def_path: &Path, cache_dir: &Path) -> Result<(), String> {
     let mut net_count = 0u64;
     let mut connectivity_count = 0u64;
     let mut data_offset = CACHE_HEADER_LEN;
-    let mut net_map: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut net_map: FastHashMap<String, Vec<u64>> = FastHashMap::default();
     let mut width_rules = WidthRules::new();
     let mut design_open = false;
 
@@ -1594,25 +2468,6 @@ pub fn parse_components<'a>(
     parse_components_impl(batch, macros, None, 1, std::convert::identity)
 }
 
-/// [`parse_components`] with `fallback` standing in for macros missing from
-/// `macros`.
-fn parse_components_with_fallback<'a>(
-    batch: &'a [RawRecord],
-    macros: &MacroMap,
-    fallback: Option<&MacroDef>,
-) -> Result<Vec<Component<'a>>, String> {
-    parse_components_impl(batch, macros, fallback, 1, std::convert::identity)
-}
-
-/// [`parse_components`] with placements multiplied by `scale`.
-fn parse_components_scaled<'a>(
-    batch: &'a [RawRecord],
-    macros: &MacroMap,
-    scale: i64,
-) -> Result<Vec<Component<'a>>, String> {
-    parse_components_impl(batch, macros, None, scale, std::convert::identity)
-}
-
 fn parse_components_impl<'a, T: Send>(
     batch: &'a [RawRecord],
     macros: &MacroMap,
@@ -1641,29 +2496,69 @@ fn parse_components_impl<'a, T: Send>(
     Ok(rows)
 }
 
-/// Render rows to text in parallel chunks, concatenated in row order.
-pub(crate) fn render_rows<T: Sync>(
-    rows: &[T],
-    render: impl Fn(&mut String, &T) + Sync,
-) -> Vec<String> {
-    crate::threads::install(|| {
-        rows.par_chunks(CHUNK)
-            .map(|chunk| {
-                let mut text = String::with_capacity(chunk.len() * 64);
-                for row in chunk {
-                    render(&mut text, row);
-                }
-                text
-            })
-            .collect()
-    })
+/// Parse a [`FlatRecordBatch`] into placed components, in record order.
+#[doc(hidden)]
+pub fn parse_components_flat<'a>(
+    batch: &'a FlatRecordBatch,
+    macros: &MacroMap,
+) -> Result<Vec<Component<'a>>, String> {
+    parse_components_flat_impl(batch, macros, None, 1, std::convert::identity)
 }
 
-pub(crate) fn process_record_batch(
-    batch: &[RawRecord],
+/// [`parse_components_flat`] with `fallback` standing in for macros missing
+/// from `macros`.
+pub(crate) fn parse_components_flat_with_fallback<'a>(
+    batch: &'a FlatRecordBatch,
+    macros: &MacroMap,
+    fallback: Option<&MacroDef>,
+) -> Result<Vec<Component<'a>>, String> {
+    parse_components_flat_impl(batch, macros, fallback, 1, std::convert::identity)
+}
+
+/// [`parse_components_flat`] with placements multiplied by `scale`.
+pub(crate) fn parse_components_flat_scaled<'a>(
+    batch: &'a FlatRecordBatch,
+    macros: &MacroMap,
+    scale: i64,
+) -> Result<Vec<Component<'a>>, String> {
+    parse_components_flat_impl(batch, macros, None, scale, std::convert::identity)
+}
+
+fn parse_components_flat_impl<'a, T: Send>(
+    batch: &'a FlatRecordBatch,
+    macros: &MacroMap,
+    fallback: Option<&MacroDef>,
+    scale: i64,
+    convert: impl Fn(Component<'a>) -> T + Sync,
+) -> Result<Vec<T>, String> {
+    let parse_chunk = |chunk: &[(usize, usize, u64)]| {
+        let mut rows = Vec::with_capacity(chunk.len());
+        for &(start, end, offset) in chunk {
+            if let Some(row) =
+                parse_component_bytes(&batch.data[start..end], offset, macros, fallback, scale)?
+            {
+                rows.push(convert(row));
+            }
+        }
+        Ok(rows)
+    };
+    if crate::threads::budget() == 1 {
+        return parse_chunk(&batch.spans);
+    }
+    let chunks: Vec<Result<Vec<T>, String>> =
+        crate::threads::install(|| batch.spans.par_chunks(CHUNK).map(parse_chunk).collect());
+    let mut rows = Vec::with_capacity(batch.len());
+    for chunk in chunks {
+        rows.extend(chunk?);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn process_flat_record_batch(
+    batch: &FlatRecordBatch,
     macros: &MacroMap,
 ) -> Result<Vec<InstanceBBox>, String> {
-    parse_components_impl(batch, macros, None, 1, Component::to_bbox)
+    parse_components_flat_impl(batch, macros, None, 1, Component::to_bbox)
 }
 
 pub(crate) fn process_net_record_batch(
@@ -1694,16 +2589,26 @@ fn parse_component_record<'a>(
     fallback: Option<&MacroDef>,
     scale: i64,
 ) -> Result<Option<Component<'a>>, String> {
-    let mut tokens = ByteTokens::new(&record.bytes);
-    tokens.expect(b"-", record.offset, "component record")?;
+    parse_component_bytes(&record.bytes, record.offset, macros, fallback, scale)
+}
+
+pub(crate) fn parse_component_bytes<'a>(
+    bytes: &'a [u8],
+    offset: u64,
+    macros: &MacroMap,
+    fallback: Option<&MacroDef>,
+    scale: i64,
+) -> Result<Option<Component<'a>>, String> {
+    let mut tokens = ByteTokens::new(bytes);
+    tokens.expect(b"-", offset, "component record")?;
     let instance = tokens
         .next()
-        .ok_or_else(|| format!("expected component name near DEF byte {}", record.offset))?;
+        .ok_or_else(|| format!("expected component name near DEF byte {offset}"))?;
     let macro_name = tokens
         .next()
-        .ok_or_else(|| format!("expected component model near DEF byte {}", record.offset))?;
-    let instance_str = token_to_str(instance, record.offset, "component name")?;
-    let macro_str = token_to_str(macro_name, record.offset, "component model")?;
+        .ok_or_else(|| format!("expected component model near DEF byte {offset}"))?;
+    let instance_str = token_to_str(instance, offset, "component name")?;
+    let macro_str = token_to_str(macro_name, offset, "component model")?;
     let mut placement = None;
 
     while let Some(token) = tokens.next() {
@@ -1715,30 +2620,25 @@ fn parse_component_record<'a>(
         };
         match keyword {
             b"PLACED" | b"FIXED" | b"COVER" => {
-                tokens.expect(b"(", record.offset, "placement point")?;
+                tokens.expect(b"(", offset, "placement point")?;
                 let x = tokens
-                    .next_i64(record.offset, "placement x")?
-                    .ok_or_else(|| {
-                        format!("expected placement x near DEF byte {}", record.offset)
-                    })?;
+                    .next_i64(offset, "placement x")?
+                    .ok_or_else(|| format!("expected placement x near DEF byte {offset}"))?;
                 let y = tokens
-                    .next_i64(record.offset, "placement y")?
-                    .ok_or_else(|| {
-                        format!("expected placement y near DEF byte {}", record.offset)
-                    })?;
-                tokens.expect(b")", record.offset, "placement point")?;
-                let orient = tokens.next().ok_or_else(|| {
-                    format!("expected orientation near DEF byte {}", record.offset)
-                })?;
+                    .next_i64(offset, "placement y")?
+                    .ok_or_else(|| format!("expected placement y near DEF byte {offset}"))?;
+                tokens.expect(b")", offset, "placement point")?;
+                let orient = tokens
+                    .next()
+                    .ok_or_else(|| format!("expected orientation near DEF byte {offset}"))?;
                 placement = Some(Placement {
                     status: placement_status(keyword),
                     x,
                     y,
                     orient: crate::Orient::from_bytes(orient).ok_or_else(|| {
                         format!(
-                            "unsupported orientation '{}' near DEF byte {}",
-                            String::from_utf8_lossy(orient),
-                            record.offset
+                            "unsupported orientation '{}' near DEF byte {offset}",
+                            String::from_utf8_lossy(orient)
                         )
                     })?,
                 });
@@ -1754,16 +2654,12 @@ fn parse_component_record<'a>(
 
     let macro_def = macros.get(macro_str).or(fallback).ok_or_else(|| {
         format!(
-            "missing LEF macro '{}' for instance '{}' near DEF byte {}",
-            macro_str, instance_str, record.offset
+            "missing LEF macro '{}' for instance '{}' near DEF byte {offset}",
+            macro_str, instance_str
         )
     })?;
-    let overflow = || {
-        format!(
-            "coordinate out of range for instance '{instance_str}' near DEF byte {}",
-            record.offset
-        )
-    };
+    let overflow =
+        || format!("coordinate out of range for instance '{instance_str}' near DEF byte {offset}");
     let x = placement.x.checked_mul(scale).ok_or_else(overflow)?;
     let y = placement.y.checked_mul(scale).ok_or_else(overflow)?;
     let size = (macro_def.width, macro_def.height);
@@ -1783,10 +2679,10 @@ fn parse_component_record<'a>(
     }))
 }
 
-pub(crate) fn parse_component_identity(
-    bytes: &[u8],
+pub(crate) fn parse_component_identity_slices<'a>(
+    bytes: &'a [u8],
     offset: u64,
-) -> Result<(String, String), String> {
+) -> Result<(&'a str, &'a str), String> {
     let mut tokens = ByteTokens::new(bytes);
     tokens.expect(b"-", offset, "component record")?;
     let instance = tokens
@@ -1796,9 +2692,18 @@ pub(crate) fn parse_component_identity(
         .next()
         .ok_or_else(|| format!("expected component model near DEF byte {offset}"))?;
     Ok((
-        token_to_str(instance, offset, "component name")?.to_string(),
-        token_to_str(macro_name, offset, "component model")?.to_string(),
+        token_to_str(instance, offset, "component name")?,
+        token_to_str(macro_name, offset, "component model")?,
     ))
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_component_identity(
+    bytes: &[u8],
+    offset: u64,
+) -> Result<(String, String), String> {
+    let (instance, macro_name) = parse_component_identity_slices(bytes, offset)?;
+    Ok((instance.to_string(), macro_name.to_string()))
 }
 
 fn parse_net_shapes_record(
@@ -2254,19 +3159,26 @@ pub(crate) fn read_route_point(
 pub(crate) const SPLIT_BYTES: usize = 1 << 20;
 
 pub(crate) fn parse_net_connections_record(record: &NetRecord) -> Result<NetConns<'_>, String> {
-    let mut tokens = ByteTokens::new(&record.bytes);
-    tokens.expect(b"-", record.offset, "net record")?;
+    parse_net_connections_bytes(&record.bytes, record.offset)
+}
+
+pub(crate) fn parse_net_connections_bytes<'a>(
+    bytes: &'a [u8],
+    offset: u64,
+) -> Result<NetConns<'a>, String> {
+    let mut tokens = ByteTokens::new(bytes);
+    tokens.expect(b"-", offset, "net record")?;
     let net = tokens
         .next()
-        .ok_or_else(|| format!("expected net name near DEF byte {}", record.offset))?;
-    let net_name = token_to_str(net, record.offset, "net name")?;
-    let body = &record.bytes[tokens.pos..];
+        .ok_or_else(|| format!("expected net name near DEF byte {offset}"))?;
+    let net_name = token_to_str(net, offset, "net name")?;
+    let body = &bytes[tokens.pos..];
     let conns = match split_connection_list(body) {
         Some(pieces) => {
             let parsed: Vec<Result<Vec<Conn<'_>>, String>> = crate::threads::install(|| {
                 pieces
                     .par_iter()
-                    .map(|piece| parse_connection_list(piece, record.offset))
+                    .map(|piece| parse_connection_list(piece, offset))
                     .collect()
             });
             let mut conns = Vec::new();
@@ -2275,7 +3187,7 @@ pub(crate) fn parse_net_connections_record(record: &NetRecord) -> Result<NetConn
             }
             conns
         }
-        None => parse_connection_list(body, record.offset)?,
+        None => parse_connection_list(body, offset)?,
     };
     Ok(NetConns {
         name: net_name,
@@ -2634,9 +3546,7 @@ fn skip_unrequested_def_data<R: Read>(lexer: &mut Lexer<R>, token: &Token) -> io
     .find(|section| token.is_keyword(section))
     {
         lexer.skip_until_semicolon()?;
-        while pdn::next_record(lexer, section)?.is_some() {
-            lexer.skip_until_semicolon()?;
-        }
+        lexer.skip_section_fast(section)?;
         return Ok(());
     }
     // Every other top-level statement ends in `;`. Its arguments can be
@@ -2720,22 +3630,63 @@ fn collect_component_section<R: Read>(
     lexer: &mut Lexer<R>,
     builder: &mut ConnectivityBuilder,
 ) -> Result<(), crate::Error> {
-    let mut bytes = Vec::with_capacity(256);
-    while let Some(token) = lexer.next_token()? {
-        if token.text.eq_ignore_ascii_case("END") {
-            let _section = lexer.next_token()?;
+    let mut batch = FlatRecordBatch::with_capacity(BATCH_SIZE);
+    loop {
+        batch.clear();
+        let closed = lexer.read_records_into_flat_batch(
+            BATCH_SIZE,
+            "COMPONENTS",
+            false,
+            &mut batch.data,
+            &mut batch.spans,
+        );
+        // If the section ended at EOF without END COMPONENTS, old code returned
+        // Ok(()) cleanly; preserve that exact leniency while parsing all records.
+        let done = match closed {
+            Ok(ended) => ended,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => true,
+            Err(err) => return Err(err.into()),
+        };
+        if !batch.is_empty() {
+            let pairs: Vec<(&str, &str)> = if crate::threads::budget() == 1 {
+                let mut out = Vec::with_capacity(batch.len());
+                for &(start, end, offset) in &batch.spans {
+                    out.push(parse_component_identity_slices(
+                        &batch.data[start..end],
+                        offset,
+                    )?);
+                }
+                out
+            } else {
+                let chunks: Vec<Result<Vec<(&str, &str)>, String>> =
+                    crate::threads::install(|| {
+                        batch
+                            .spans
+                            .par_chunks(CHUNK)
+                            .map(|chunk| {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &(start, end, offset) in chunk {
+                                    out.push(parse_component_identity_slices(
+                                        &batch.data[start..end],
+                                        offset,
+                                    )?);
+                                }
+                                Ok(out)
+                            })
+                            .collect()
+                    });
+                let mut out = Vec::with_capacity(batch.len());
+                for chunk in chunks {
+                    out.extend(chunk?);
+                }
+                out
+            };
+            builder.add_components_batch(&pairs);
+        }
+        if done {
             return Ok(());
         }
-        if token.text != "-" {
-            continue;
-        }
-        bytes.clear();
-        bytes.push(b'-');
-        lexer.read_until_semicolon(&mut bytes)?;
-        let (instance, macro_name) = parse_component_identity(&bytes, token.offset)?;
-        builder.add_component(&instance, &macro_name);
     }
-    Ok(())
 }
 
 /// Read one NETS/SPECIALNETS section, keeping each net's connection list.
@@ -2746,14 +3697,7 @@ fn collect_net_connectivity<R: Read>(
 ) -> Result<(), crate::Error> {
     let mut batch: Vec<NetRecord> = Vec::new();
     let mut batch_bytes = 0usize;
-    while let Some(token) = lexer.next_token()? {
-        if token.text.eq_ignore_ascii_case("END") {
-            let _section = lexer.next_token()?;
-            break;
-        }
-        if token.text != "-" {
-            continue;
-        }
+    while let Some(offset) = lexer.next_record_start(section, false)? {
         let mut bytes = Vec::with_capacity(128);
         bytes.push(b'-');
         let routed = lexer.read_until_plus_or_semicolon(&mut bytes)?;
@@ -2763,7 +3707,7 @@ fn collect_net_connectivity<R: Read>(
         batch_bytes += bytes.len();
         batch.push(NetRecord {
             bytes,
-            offset: token.offset,
+            offset,
             section,
         });
         if batch.len() >= BATCH_SIZE || batch_bytes >= BATCH_BYTES {
@@ -2779,19 +3723,49 @@ pub(crate) fn stream_components_to_cache<R: Read, W: Write>(
     out: &mut W,
     count: &mut u64,
 ) -> Result<(), String> {
-    let mut bytes = Vec::with_capacity(256);
-    while let Some(offset) = pdn::next_record(lexer, "COMPONENTS").map_err(|e| e.to_string())? {
-        bytes.clear();
-        bytes.push(b'-');
-        lexer
-            .read_until_semicolon(&mut bytes)
+    let mut batch = FlatRecordBatch::with_capacity(BATCH_SIZE);
+    loop {
+        batch.clear();
+        let ended = lexer
+            .read_records_into_flat_batch(
+                BATCH_SIZE,
+                "COMPONENTS",
+                true,
+                &mut batch.data,
+                &mut batch.spans,
+            )
             .map_err(|e| e.to_string())?;
-        let (instance, macro_name) = parse_component_identity(&bytes, offset)?;
-        write_string(out, &instance)?;
-        write_string(out, &macro_name)?;
-        *count += 1;
+        if !batch.is_empty() {
+            let serialize_chunk = |chunk: &[(usize, usize, u64)]| -> Result<Vec<u8>, String> {
+                let mut buf = Vec::with_capacity(chunk.len() * 64);
+                for &(start, end, offset) in chunk {
+                    let (instance, macro_name) =
+                        parse_component_identity_slices(&batch.data[start..end], offset)?;
+                    buf.extend_from_slice(&(instance.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(instance.as_bytes());
+                    buf.extend_from_slice(&(macro_name.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(macro_name.as_bytes());
+                }
+                Ok(buf)
+            };
+            if crate::threads::budget() == 1 {
+                let buf = serialize_chunk(&batch.spans)?;
+                out.write_all(&buf).map_err(|e| e.to_string())?;
+            } else {
+                let chunks: Vec<Result<Vec<u8>, String>> = crate::threads::install(|| {
+                    batch.spans.par_chunks(CHUNK).map(serialize_chunk).collect()
+                });
+                for chunk in chunks {
+                    let buf = chunk?;
+                    out.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+            }
+            *count += batch.len() as u64;
+        }
+        if ended {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// Everything `stream_nets_to_cache` writes, and the running counters.
@@ -2799,41 +3773,76 @@ pub(crate) struct NetCacheWriter<'a, W1: Write, W2: Write, W3: Write> {
     data: &'a mut W1,
     index: &'a mut W2,
     connectivity: &'a mut W3,
-    net_map: &'a mut HashMap<String, Vec<u64>>,
+    net_map: &'a mut FastHashMap<String, Vec<u64>>,
     data_offset: &'a mut u64,
     net_count: &'a mut u64,
     connectivity_count: &'a mut u64,
 }
 
 impl<W1: Write, W2: Write, W3: Write> NetCacheWriter<'_, W1, W2, W3> {
-    /// Parse a batch's connectivity in parallel, then write every record in
-    /// order.
-    pub fn flush(&mut self, batch: &mut Vec<NetRecord>) -> Result<(), String> {
+    /// Parse a flat batch's connectivity and serialize its `connectivity.bin`
+    /// bytes in parallel, then write `nets.dat`, `nets.idx`, and
+    /// `connectivity.bin` in contiguous bulk writes.
+    pub fn flush_flat(
+        &mut self,
+        section: &'static str,
+        batch: &mut FlatRecordBatch,
+    ) -> Result<(), String> {
         if batch.is_empty() {
             return Ok(());
         }
-        let infos = parse_connectivity_records(batch)?;
-        for (record, net_info) in batch.iter().zip(&infos) {
-            let net_name = record_net_name(&record.bytes, record.offset)?;
-            self.net_map
-                .entry(net_name)
-                .or_default()
-                .push(*self.net_count);
+        let sec_byte = section_id(section);
+        let serialize_net =
+            |start: usize, end: usize, offset: u64| -> Result<(&str, Vec<u8>), String> {
+                let net_info = parse_net_connections_bytes(&batch.data[start..end], offset)?;
+                let mut buf = Vec::with_capacity(32 + net_info.conns.len() * 24);
+                write_net_info(&mut buf, &net_info)?;
+                Ok((net_info.name, buf))
+            };
 
-            write_u8(self.index, section_id(record.section))?;
-            write_u64(self.index, record.offset)?;
-            write_u64(self.index, *self.data_offset)?;
-            write_u64(self.index, record.bytes.len() as u64)?;
-            self.data
-                .write_all(&record.bytes)
+        let parsed: Vec<Result<(&str, Vec<u8>), String>> = if crate::threads::budget() == 1 {
+            batch
+                .spans
+                .iter()
+                .map(|&(start, end, offset)| serialize_net(start, end, offset))
+                .collect()
+        } else {
+            crate::threads::install(|| {
+                batch
+                    .spans
+                    .par_iter()
+                    .map(|&(start, end, offset)| serialize_net(start, end, offset))
+                    .collect()
+            })
+        };
+
+        let mut idx_buf = Vec::with_capacity(batch.len() * NET_INDEX_ENTRY_LEN as usize);
+        let base_data_offset = *self.data_offset;
+        for (&(start, end, offset), item) in batch.spans.iter().zip(parsed) {
+            let (net_name, conn_buf) = item?;
+            let rec_len = (end - start) as u64;
+            if let Some(entries) = self.net_map.get_mut(net_name) {
+                entries.push(*self.net_count);
+            } else {
+                self.net_map
+                    .insert(net_name.to_owned(), vec![*self.net_count]);
+            }
+            idx_buf.push(sec_byte);
+            idx_buf.extend_from_slice(&offset.to_le_bytes());
+            idx_buf.extend_from_slice(&(base_data_offset + start as u64).to_le_bytes());
+            idx_buf.extend_from_slice(&rec_len.to_le_bytes());
+            self.connectivity
+                .write_all(&conn_buf)
                 .map_err(|e| e.to_string())?;
-            *self.data_offset += record.bytes.len() as u64;
-
-            write_net_info(self.connectivity, net_info)?;
             *self.net_count += 1;
             *self.connectivity_count += 1;
         }
-        drop(infos);
+
+        self.index.write_all(&idx_buf).map_err(|e| e.to_string())?;
+        self.data
+            .write_all(&batch.data)
+            .map_err(|e| e.to_string())?;
+        *self.data_offset += batch.data.len() as u64;
         batch.clear();
         Ok(())
     }
@@ -2844,26 +3853,22 @@ pub(crate) fn stream_nets_to_cache<R: Read, W1: Write, W2: Write, W3: Write>(
     section: &'static str,
     writer: &mut NetCacheWriter<'_, W1, W2, W3>,
 ) -> Result<(), String> {
-    let mut batch: Vec<NetRecord> = Vec::new();
-    let mut batch_bytes = 0usize;
-    while let Some(offset) = pdn::next_record(lexer, section).map_err(|e| e.to_string())? {
-        let mut bytes = Vec::with_capacity(1024);
-        bytes.push(b'-');
-        lexer
-            .read_until_semicolon(&mut bytes)
+    let mut batch = FlatRecordBatch::with_capacity(BATCH_SIZE);
+    loop {
+        let ended = lexer
+            .read_records_into_flat_batch(
+                BATCH_SIZE,
+                section,
+                true,
+                &mut batch.data,
+                &mut batch.spans,
+            )
             .map_err(|e| e.to_string())?;
-        batch_bytes += bytes.len();
-        batch.push(NetRecord {
-            bytes,
-            offset,
-            section,
-        });
-        if batch.len() >= BATCH_SIZE || batch_bytes >= BATCH_BYTES {
-            writer.flush(&mut batch)?;
-            batch_bytes = 0;
+        writer.flush_flat(section, &mut batch)?;
+        if ended {
+            return Ok(());
         }
     }
-    writer.flush(&mut batch)
 }
 
 pub(crate) fn seed_clock_nets(c: &Connectivity, root_type: &str, root_name: &str) -> Vec<u32> {
@@ -2982,11 +3987,11 @@ pub(crate) fn write_manifest(cache_dir: &Path) -> Result<(), String> {
 
 pub(crate) fn write_net_map_bin_from_map(
     cache_dir: &Path,
-    by_net: &HashMap<String, Vec<u64>>,
+    by_net: &FastHashMap<String, Vec<u64>>,
 ) -> Result<(), String> {
     let file = File::create(cache_dir.join("net_index.bin"))
         .map_err(|e| format!("{}: {e}", cache_dir.join("net_index.bin").display()))?;
-    let mut out = BufWriter::new(file);
+    let mut out = BufWriter::with_capacity(IO_BUF_SIZE, file);
     write_header(&mut out, NET_MAP_MAGIC, by_net.len() as u64)?;
     let mut rows: Vec<_> = by_net.iter().collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
@@ -3331,15 +4336,6 @@ pub(crate) fn section_name(id: u8) -> Result<&'static str, String> {
     }
 }
 
-pub(crate) fn record_net_name(bytes: &[u8], offset: u64) -> Result<String, String> {
-    let mut tokens = ByteTokens::new(bytes);
-    tokens.expect(b"-", offset, "net record")?;
-    let net = tokens
-        .next()
-        .ok_or_else(|| format!("expected net name near DEF byte {offset}"))?;
-    Ok(token_to_str(net, offset, "net name")?.to_string())
-}
-
 /// Parse cell LEF into the shared micron model, then convert macro size and
 /// origin into the DEF's database units for instance bounding boxes. Pin and
 /// port geometry is not materialized on this path.
@@ -3366,7 +4362,7 @@ fn macro_sizes_in_dbu(
     library: &crate::lef::LibraryData,
     dbu_per_micron: i64,
 ) -> Result<MacroMap, crate::Error> {
-    let mut macros = HashMap::with_capacity(library.macros().len());
+    let mut macros = FastHashMap::with_capacity_and_hasher(library.macros().len(), FxBuildHasher);
     for item in library.macros() {
         macros.insert(
             item.name.clone(),
@@ -3480,6 +4476,27 @@ impl DefScanner {
         ))
     }
 
+    pub fn next_flat_batch(
+        &mut self,
+        max_items: usize,
+        batch: &mut FlatRecordBatch,
+    ) -> io::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        let ended = self.lexer.read_records_into_flat_batch(
+            max_items,
+            "COMPONENTS",
+            false,
+            &mut batch.data,
+            &mut batch.spans,
+        )?;
+        if ended {
+            self.done = true;
+        }
+        Ok(())
+    }
+
     pub fn next_batch(&mut self, max_items: usize) -> io::Result<Vec<RawRecord>> {
         let mut items = Vec::with_capacity(max_items);
         while items.len() < max_items && !self.done {
@@ -3526,6 +4543,7 @@ pub(crate) struct NetRecordScanner {
     section: Option<&'static str>,
     done: bool,
     width_rules: WidthRules,
+    name_buf: Vec<u8>,
 }
 
 impl NetRecordScanner {
@@ -3535,6 +4553,7 @@ impl NetRecordScanner {
             section: None,
             done: false,
             width_rules: WidthRules::new(),
+            name_buf: Vec::with_capacity(128),
         })
     }
     pub fn next_matching_batch(
@@ -3554,51 +4573,73 @@ impl NetRecordScanner {
 
     /// The next NETS/SPECIALNETS record whose name is `net`.
     ///
-    /// Records are skipped at memchr speed without being copied: those of
-    /// other sections entirely, net records once their name does not match.
+    /// Records are skipped at SIMD speed without allocating: those of other
+    /// sections via `skip_section_fast`, and unmatched net records via
+    /// zero-allocation `next_token_into` + `skip_until_semicolon`.
     pub fn next_matching_record(&mut self, net: &[u8]) -> io::Result<Option<NetRecord>> {
         loop {
+            if let Some(section) = self.section {
+                let Some((offset, quoted)) = self.lexer.next_token_into(&mut self.name_buf)? else {
+                    return Ok(None);
+                };
+                if !quoted && self.name_buf.as_slice() == b"-" {
+                    let Some((_, _name_quoted)) = self.lexer.next_token_into(&mut self.name_buf)?
+                    else {
+                        return Ok(None);
+                    };
+                    if self.name_buf.as_slice() == b";" {
+                        continue;
+                    }
+                    if self.name_buf.as_slice() != net {
+                        self.lexer.skip_until_semicolon()?;
+                        continue;
+                    }
+                    let mut bytes = Vec::with_capacity(1024);
+                    bytes.extend_from_slice(b"- ");
+                    let plain = !self.name_buf.iter().any(|&byte| {
+                        byte.is_ascii_whitespace()
+                            || matches!(byte, b'(' | b')' | b'+' | b';' | b'"')
+                    });
+                    if plain {
+                        bytes.extend_from_slice(&self.name_buf);
+                    } else {
+                        bytes.push(b'"');
+                        bytes.extend_from_slice(&self.name_buf);
+                        bytes.push(b'"');
+                    }
+                    bytes.push(b' ');
+                    self.lexer.read_until_semicolon(&mut bytes)?;
+                    return Ok(Some(NetRecord {
+                        bytes,
+                        offset,
+                        section,
+                    }));
+                }
+                if !quoted && self.name_buf.eq_ignore_ascii_case(b"END") {
+                    let Some((_, sec_quoted)) = self.lexer.next_token_into(&mut self.name_buf)?
+                    else {
+                        return Ok(None);
+                    };
+                    if !sec_quoted && self.name_buf.eq_ignore_ascii_case(b"DESIGN") {
+                        return Ok(None);
+                    }
+                    if !sec_quoted && self.name_buf.eq_ignore_ascii_case(section.as_bytes()) {
+                        self.section = None;
+                    }
+                }
+                continue;
+            }
+
             let token = match self.lexer.next_token()? {
                 Some(token) => token,
                 None => return Ok(None),
             };
             if token.text == "-" {
-                let Some(section) = self.section else {
-                    self.lexer.skip_until_semicolon()?;
-                    continue;
-                };
-                let Some(name) = self.lexer.next_token()? else {
-                    return Ok(None);
-                };
-                if name.text == ";" {
-                    continue;
-                }
-                if name.text.as_bytes() != net {
-                    self.lexer.skip_until_semicolon()?;
-                    continue;
-                }
-                let mut bytes = Vec::with_capacity(1024);
-                bytes.extend_from_slice(b"- ");
-                let plain = !name.text.bytes().any(|byte| {
-                    byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b'+' | b';' | b'"')
-                });
-                if plain {
-                    bytes.extend_from_slice(name.text.as_bytes());
-                } else {
-                    bytes.push(b'"');
-                    bytes.extend_from_slice(name.text.as_bytes());
-                    bytes.push(b'"');
-                }
-                bytes.push(b' ');
-                self.lexer.read_until_semicolon(&mut bytes)?;
-                return Ok(Some(NetRecord {
-                    bytes,
-                    offset: token.offset,
-                    section,
-                }));
+                self.lexer.skip_until_semicolon()?;
+                continue;
             }
 
-            if self.section.is_none() && token.is_keyword("NONDEFAULTRULES") {
+            if token.is_keyword("NONDEFAULTRULES") {
                 read_width_rules(&mut self.lexer, &mut self.width_rules)?;
                 continue;
             }
@@ -3619,23 +4660,7 @@ impl NetRecordScanner {
                 if section.as_ref().is_some_and(|t| t.is_keyword("DESIGN")) {
                     return Ok(None);
                 }
-                if section
-                    .as_ref()
-                    .is_some_and(|t| t.text.eq_ignore_ascii_case("SPECIALNETS"))
-                    && self.section == Some("SPECIALNETS")
-                {
-                    self.section = None;
-                    continue;
-                }
-                if section
-                    .as_ref()
-                    .is_some_and(|t| t.text.eq_ignore_ascii_case("NETS"))
-                    && self.section == Some("NETS")
-                {
-                    self.section = None;
-                    continue;
-                }
-            } else if self.section.is_none() {
+            } else {
                 skip_unrequested_def_data(&mut self.lexer, &token)?;
             }
         }
@@ -3701,6 +4726,22 @@ pub(crate) struct ByteTokens<'a> {
     pos: usize,
 }
 
+/// Byte class lookup table for `ByteTokens` word scanning:
+/// 0 = normal word char, 1 = whitespace/punct word terminator, 2 = backslash escape.
+const TOKEN_STOP: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b' ' as usize] = 1;
+    table[b'\t' as usize] = 1;
+    table[b'\n' as usize] = 1;
+    table[b'\r' as usize] = 1;
+    table[0x0c] = 1; // form feed (matches u8::is_ascii_whitespace)
+    table[b'(' as usize] = 1;
+    table[b')' as usize] = 1;
+    table[b';' as usize] = 1;
+    table[b'\\' as usize] = 2;
+    table
+};
+
 impl<'a> ByteTokens<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
@@ -3709,52 +4750,64 @@ impl<'a> ByteTokens<'a> {
     /// The next token, or `None` at end of input. Named `next` to match the
     /// pre-core API; it is a tokenizer cursor, not `Iterator::next`.
     #[allow(clippy::should_implement_trait)]
+    #[inline]
     pub fn next(&mut self) -> Option<&'a [u8]> {
         self.next_with_start().map(|(_, bytes, _)| bytes)
     }
 
+    #[inline]
     fn next_with_start(&mut self) -> Option<(usize, &'a [u8], bool)> {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
         }
-        if self.pos >= self.bytes.len() {
+        if pos >= len {
+            self.pos = pos;
             return None;
         }
-        let start = self.pos;
-        let byte = self.bytes[self.pos];
+        let start = pos;
+        let byte = bytes[pos];
         if matches!(byte, b'(' | b')' | b';') {
-            self.pos += 1;
-            return Some((start, &self.bytes[start..self.pos], false));
+            self.pos = pos + 1;
+            return Some((start, &bytes[start..pos + 1], false));
         }
         if matches!(byte, b'+' | b'-') {
-            let next = self.bytes.get(self.pos + 1).copied();
-            if !next.is_some_and(|value| value.is_ascii_digit() || value == b'.') {
-                self.pos += 1;
-                return Some((start, &self.bytes[start..self.pos], false));
+            if pos + 1 >= len || !(bytes[pos + 1].is_ascii_digit() || bytes[pos + 1] == b'.') {
+                self.pos = pos + 1;
+                return Some((start, &bytes[start..pos + 1], false));
             }
         }
         if byte == b'"' {
-            self.pos += 1;
-            let value_start = self.pos;
-            while let Some(&byte) = self.bytes.get(self.pos) {
-                if byte == b'"' {
+            pos += 1;
+            let value_start = pos;
+            while pos < len {
+                let b = bytes[pos];
+                if b == b'"' {
                     break;
                 }
-                self.pos += 1 + usize::from(byte == b'\\' && self.pos + 1 < self.bytes.len());
+                pos += 1 + usize::from(b == b'\\' && pos + 1 < len);
             }
-            let value_end = self.pos;
-            if self.pos < self.bytes.len() {
-                self.pos += 1;
+            let value_end = pos;
+            if pos < len {
+                pos += 1;
             }
-            return Some((start, &self.bytes[value_start..value_end], true));
+            self.pos = pos;
+            return Some((start, &bytes[value_start..value_end], true));
         }
-        while let Some(&byte) = self.bytes.get(self.pos) {
-            if byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b';') {
+        loop {
+            while pos < len && TOKEN_STOP[bytes[pos] as usize] == 0 {
+                pos += 1;
+            }
+            if pos >= len || TOKEN_STOP[bytes[pos] as usize] == 1 {
                 break;
             }
-            self.pos += 1 + usize::from(byte == b'\\' && self.pos + 1 < self.bytes.len());
+            // Backslash escape: skip `\` and the escaped byte (if present).
+            pos += 1 + usize::from(pos + 1 < len);
         }
-        Some((start, &self.bytes[start..self.pos], false))
+        self.pos = pos;
+        Some((start, &bytes[start..pos], false))
     }
 
     pub fn expect(&mut self, expected: &[u8], offset: u64, context: &str) -> Result<(), String> {
@@ -3896,23 +4949,39 @@ pub(crate) fn eq_token(left: &[u8], right: &[u8]) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
+#[inline]
 pub(crate) fn parse_i64_bytes(bytes: &[u8]) -> Option<i64> {
-    if bytes.is_empty() {
+    let len = bytes.len();
+    if len == 0 {
         return None;
     }
-    let mut index = 0;
-    let mut sign = 1i64;
-    if matches!(bytes[0], b'-' | b'+') {
-        if bytes[0] == b'-' {
-            sign = -1;
+    let first = bytes[0];
+    let (mut index, negative) = match first {
+        b'-' => (1, true),
+        b'+' => (1, false),
+        _ => (0, false),
+    };
+    let digits = len - index;
+    if digits == 0 {
+        return None;
+    }
+    // Fast unchecked path: <= 18 decimal digits always fit in i64 without overflow.
+    if digits <= 18 {
+        let mut value = 0u64;
+        while index < len {
+            let d = bytes[index].wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            value = value * 10 + d as u64;
+            index += 1;
         }
-        index = 1;
+        let signed = value as i64;
+        return Some(if negative { -signed } else { signed });
     }
-    if index == bytes.len() {
-        return None;
-    }
+    let sign = if negative { -1i64 } else { 1i64 };
     let mut value = 0i64;
-    while index < bytes.len() {
+    while index < len {
         let byte = bytes[index];
         if !byte.is_ascii_digit() {
             return None;
@@ -3923,11 +4992,16 @@ pub(crate) fn parse_i64_bytes(bytes: &[u8]) -> Option<i64> {
     value.checked_mul(sign)
 }
 
+#[inline]
 pub(crate) fn token_to_str<'a>(
     token: &'a [u8],
     offset: u64,
     context: &str,
 ) -> Result<&'a str, String> {
+    if token.is_ascii() {
+        // SAFETY: ASCII bytes are always valid UTF-8.
+        return Ok(unsafe { std::str::from_utf8_unchecked(token) });
+    }
     std::str::from_utf8(token)
         .map_err(|_| format!("invalid UTF-8 in {context} near DEF byte {offset}"))
 }
@@ -4014,6 +5088,115 @@ pub(crate) fn append_csv_micron(out: &mut String, value: f64) {
     if !out[start..].contains('.') {
         out.push_str(".0");
     }
+}
+
+const DIGITS2: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+#[inline]
+fn write_u64_digits(buf: &mut [u8; 32], mut n: u64) -> usize {
+    let mut i = 32usize;
+    while n >= 100 {
+        let rem = (n % 100) as usize * 2;
+        n /= 100;
+        i -= 2;
+        buf[i] = DIGITS2[rem];
+        buf[i + 1] = DIGITS2[rem + 1];
+    }
+    if n >= 10 {
+        let rem = n as usize * 2;
+        i -= 2;
+        buf[i] = DIGITS2[rem];
+        buf[i + 1] = DIGITS2[rem + 1];
+    } else {
+        i -= 1;
+        buf[i] = b'0' + n as u8;
+    }
+    i
+}
+
+/// Fast pure-integer DBU-to-micron CSV formatter for standard EDA DBU scales
+/// (`1`, `10`, `100`, `1000`, `10000`, `100000`, `1000000`, and `2 * 10^k`),
+/// bit-identical to `append_csv_micron(out, dbu_val as f64 / dbu_per_micron as f64)`.
+#[inline]
+pub(crate) fn append_csv_dbu_micron(out: &mut String, dbu_val: i64, dbu_per_micron: i64) {
+    // Only use exact decimal fast path when |dbu_val| <= 10^12 (so the decimal
+    // representation has <= 13 significant digits, strictly within f64 shortest
+    // round-trip uniqueness).
+    const MAX_EXACT_DBU: i64 = 1_000_000_000_000;
+    if dbu_val.abs() <= MAX_EXACT_DBU {
+        let (scaled, scale_pow10, frac_digits): (i64, u64, usize) = match dbu_per_micron {
+            1 => (dbu_val, 1, 0),
+            10 => (dbu_val, 10, 1),
+            100 => (dbu_val, 100, 2),
+            1_000 => (dbu_val, 1_000, 3),
+            10_000 => (dbu_val, 10_000, 4),
+            100_000 => (dbu_val, 100_000, 5),
+            1_000_000 => (dbu_val, 1_000_000, 6),
+            2 => (dbu_val * 5, 10, 1),
+            20 => (dbu_val * 5, 100, 2),
+            200 => (dbu_val * 5, 1_000, 3),
+            2_000 => (dbu_val * 5, 10_000, 4),
+            20_000 => (dbu_val * 5, 100_000, 5),
+            200_000 => (dbu_val * 5, 1_000_000, 6),
+            _ => {
+                append_csv_micron(out, dbu_val as f64 / dbu_per_micron as f64);
+                return;
+            }
+        };
+        if scaled == 0 {
+            out.push_str("0.0");
+            return;
+        }
+        let neg = scaled < 0;
+        let abs = scaled.unsigned_abs();
+        let int_part = abs / scale_pow10;
+        let frac_part = abs % scale_pow10;
+
+        let mut tmp = [0u8; 32];
+        let int_start = write_u64_digits(&mut tmp, int_part);
+        let mut out_buf = [0u8; 32];
+        let mut p = 0usize;
+        if neg {
+            out_buf[p] = b'-';
+            p += 1;
+        }
+        let int_len = 32 - int_start;
+        out_buf[p..p + int_len].copy_from_slice(&tmp[int_start..32]);
+        p += int_len;
+        out_buf[p] = b'.';
+        p += 1;
+        if frac_part == 0 {
+            out_buf[p] = b'0';
+            p += 1;
+        } else {
+            // Write `frac_digits` zero-padded fractional digits, then trim trailing '0's.
+            let mut f = frac_part;
+            let frac_end = p + frac_digits;
+            let mut q = frac_end;
+            while q > p {
+                q -= 1;
+                out_buf[q] = b'0' + (f % 10) as u8;
+                f /= 10;
+            }
+            p = frac_end;
+            while p > 0 && out_buf[p - 1] == b'0' {
+                p -= 1;
+            }
+        }
+        // SAFETY: out_buf[..p] contains only ASCII '-', '.', and '0'..='9'.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&out_buf[..p]) });
+        return;
+    }
+    append_csv_micron(out, dbu_val as f64 / dbu_per_micron as f64);
 }
 
 #[cfg(test)]
@@ -4133,6 +5316,155 @@ mod tests {
         assert_eq!(bbox.macro_name, "INV");
     }
 
+    #[test]
+    fn append_csv_dbu_micron_matches_f64_display_bit_exact() {
+        let scales = [
+            1, 2, 10, 20, 100, 200, 250, 500, 1_000, 2_000, 4_000, 10_000, 20_000, 100_000,
+            200_000, 1_000_000,
+        ];
+        let mut values: Vec<i64> = vec![
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            5,
+            -5,
+            9,
+            10,
+            -10,
+            99,
+            100,
+            101,
+            999,
+            1_000,
+            1_001,
+            -1_001,
+            1_234_567,
+            -9_876_543,
+            100_000_000_001,
+            -100_000_000_001,
+            1_000_000_000_000,
+            -1_000_000_000_000,
+            1_000_000_000_001,
+            i64::MAX / 2,
+            i64::MIN / 2,
+        ];
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2_000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            values.push(((rng >> 20) as i64) - (1i64 << 43));
+        }
+        let mut fast = String::new();
+        let mut slow = String::new();
+        for &dbu in &scales {
+            for &v in &values {
+                fast.clear();
+                slow.clear();
+                append_csv_dbu_micron(&mut fast, v, dbu);
+                append_csv_micron(&mut slow, v as f64 / dbu as f64);
+                assert_eq!(fast, slow, "mismatch for v={v} dbu={dbu}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_direct_slice_matches_streaming_scanner_with_escapes_and_fallback() {
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = crate::threads::set_threads(None);
+            }
+        }
+        let _restore = Restore;
+
+        let lef_path = tempfile_path("parallel_slice.lef");
+        std::fs::write(&lef_path, "MACRO INV\n  SIZE 1.2 BY 2.4 ;\nEND INV\n").unwrap();
+
+        // Build a > 4 MiB uncompressed DEF (activates parallel direct-slice path)
+        // including escaped bus brackets `\[0\]` and escaped semicolons `\;`.
+        let count = 70_000usize;
+        let mut def_clean = String::with_capacity(5 * 1024 * 1024);
+        def_clean.push_str("VERSION 5.8 ;\nUNITS DISTANCE MICRONS 1000 ;\n");
+        let _ = writeln!(def_clean, "COMPONENTS {count} ;");
+        for i in 0..count {
+            let orient = match i % 4 {
+                0 => "N",
+                1 => "FS",
+                2 => "S",
+                _ => "FN",
+            };
+            if i % 97 == 0 {
+                let _ = writeln!(
+                    def_clean,
+                    "    - block\\[0\\]\\;u{i} INV + FIXED ( {} {} ) {orient} ;",
+                    i * 100,
+                    -(i as i64) * 50
+                );
+            } else {
+                let _ = writeln!(
+                    def_clean,
+                    "    - u_{i}_inst_long_name_for_size INV + PLACED ( {} {} ) {orient} ;",
+                    i * 100,
+                    i * 50
+                );
+            }
+        }
+        def_clean.push_str("END COMPONENTS\nPINS 1 ;\n- p1 + NET p1 ;\nEND PINS\nEND DESIGN\n");
+        assert!(def_clean.len() as u64 > PARALLEL_DEF_MIN_BYTES);
+
+        // Second > 4 MiB DEF containing a `#` comment mid-section to exercise
+        // the transparent fallback to streaming DefScanner.
+        let mut def_commented = def_clean.clone();
+        let insert_at = def_commented.find("- u_35000_").unwrap();
+        def_commented.insert_str(insert_at, "# comment with ; END COMPONENTS\n    ");
+
+        let columns = default_columns();
+        for (tag, content) in [("clean", def_clean), ("commented", def_commented)] {
+            let def_path = tempfile_path(&format!("parallel_slice_{tag}.def"));
+            let out_1t = tempfile_path(&format!("parallel_slice_{tag}_1t.csv"));
+            let out_4t = tempfile_path(&format!("parallel_slice_{tag}_4t.csv"));
+            std::fs::write(&def_path, content).unwrap();
+
+            crate::threads::set_threads(Some(1)).unwrap();
+            let n1 = write_instance_bbox_csv_impl(
+                std::slice::from_ref(&lef_path),
+                &def_path,
+                Some(&out_1t),
+                &columns,
+                None,
+                None,
+            )
+            .unwrap();
+            crate::threads::set_threads(Some(4)).unwrap();
+            let n4 = write_instance_bbox_csv_impl(
+                std::slice::from_ref(&lef_path),
+                &def_path,
+                Some(&out_4t),
+                &columns,
+                None,
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(n1, count, "tag={tag}");
+            assert_eq!(n4, count, "tag={tag}");
+            assert_eq!(
+                std::fs::read(&out_1t).unwrap(),
+                std::fs::read(&out_4t).unwrap(),
+                "1T vs 4T CSV mismatch for {tag}"
+            );
+
+            std::fs::remove_file(&def_path).unwrap();
+            std::fs::remove_file(&out_1t).unwrap();
+            std::fs::remove_file(&out_4t).unwrap();
+        }
+        std::fs::remove_file(&lef_path).unwrap();
+    }
+
     pub fn tempfile_path(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4159,6 +5491,7 @@ mod tests {
 pub struct InstanceBBoxIter {
     scanner: DefScanner,
     macros: MacroMap,
+    batch: FlatRecordBatch,
     pending: VecDeque<InstanceBBox>,
     done: bool,
 }
@@ -4195,6 +5528,7 @@ impl InstanceBBoxIter {
         Self {
             scanner,
             macros,
+            batch: FlatRecordBatch::with_capacity(BATCH_SIZE),
             pending: VecDeque::new(),
             done: false,
         }
@@ -4212,18 +5546,16 @@ impl Iterator for InstanceBBoxIter {
             if self.done {
                 return None;
             }
-            let batch = match self.scanner.next_batch(BATCH_SIZE) {
-                Ok(batch) => batch,
-                Err(err) => {
-                    self.done = true;
-                    return Some(Err(err.into()));
-                }
-            };
-            if batch.is_empty() {
+            self.batch.clear();
+            if let Err(err) = self.scanner.next_flat_batch(BATCH_SIZE, &mut self.batch) {
+                self.done = true;
+                return Some(Err(err.into()));
+            }
+            if self.batch.is_empty() {
                 self.done = true;
                 return None;
             }
-            match process_record_batch(&batch, &self.macros) {
+            match process_flat_record_batch(&self.batch, &self.macros) {
                 Ok(converted) => self.pending = converted.into(),
                 Err(err) => {
                     self.done = true;

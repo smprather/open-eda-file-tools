@@ -7,10 +7,10 @@ use super::{
 };
 use crate::Orient;
 use crate::def::{
-    RoutePoint, SPLIT_BYTES, orthogonal_bend, parse_i64_bytes, read_rect_deltas, read_route_point,
-    rect_bbox, wire_bbox,
+    FastHashMap, FxBuildHasher, RoutePoint, SPLIT_BYTES, orthogonal_bend, parse_i64_bytes,
+    read_rect_deltas, read_route_point, rect_bbox, wire_bbox,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{self, Read};
 
 pub(super) fn read_section<R: Read>(
@@ -19,13 +19,12 @@ pub(super) fn read_section<R: Read>(
     widths: &WidthRules,
     opts: &PdnParseOptions,
 ) -> io::Result<()> {
-    let mut layer_ids: HashMap<String, LayerId> = design
-        .layers
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), LayerId(index as u16)))
-        .collect();
-    let mut names = HashMap::new();
+    let mut layer_ids: FastHashMap<String, LayerId> =
+        FastHashMap::with_capacity_and_hasher(design.layers.len(), FxBuildHasher);
+    for (index, name) in design.layers.iter().enumerate() {
+        layer_ids.insert(name.clone(), LayerId(index as u16));
+    }
+    let mut names: FastHashMap<String, usize> = FastHashMap::default();
     let mut nets = Vec::<SpecialNetInfo>::new();
     let mut selected = Vec::<Option<SpecialNetId>>::new();
     let mut pending = VecDeque::<PendingRecord>::new();
@@ -166,7 +165,7 @@ fn emit_record(
     chunks: &[RouteChunk],
     net_id: SpecialNetId,
     design: &mut PdnDesign,
-    layer_ids: &mut HashMap<String, LayerId>,
+    layer_ids: &mut FastHashMap<String, LayerId>,
     widths: &WidthRules,
     opts: &PdnParseOptions,
 ) -> io::Result<()> {
@@ -282,7 +281,20 @@ fn analyze(
             continue;
         }
         match token {
-            b"(" => depth += 1,
+            b"(" => {
+                // Fast-skip simple parenthesized coordinate tuples `( x y )`
+                // inside routing paths in one SIMD memchr3 instead of lexing
+                // 4 separate tokens per point.
+                let rest = &bytes[tokens.pos..];
+                if let Some(idx) = memchr::memchr3(b')', b'(', b'"', rest)
+                    && rest[idx] == b')'
+                    && memchr::memchr(b'\\', &rest[..idx]).is_none()
+                {
+                    tokens.pos += idx + 1;
+                } else {
+                    depth += 1;
+                }
+            }
             b")" => depth = depth.saturating_sub(1),
             b"+" if depth == 0 => {
                 let key = need(&mut tokens, offset, "special-net clause")?;
@@ -560,7 +572,7 @@ struct Segment {
 struct RouteParser<'a> {
     settings: ParseSettings<'a>,
     parsed: Parsed<'a>,
-    layer_ids: HashMap<&'a str, LayerId>,
+    layer_ids: FastHashMap<&'a str, LayerId>,
     status: Option<RouteStatus>,
     path: RoutePath<'a>,
     patch: Style,
@@ -573,7 +585,7 @@ impl<'a> RouteParser<'a> {
         Self {
             settings,
             parsed: Parsed::default(),
-            layer_ids: HashMap::new(),
+            layer_ids: FastHashMap::default(),
             status: None,
             path: RoutePath::default(),
             patch: Style::default(),
