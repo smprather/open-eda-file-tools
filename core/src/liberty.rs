@@ -6,12 +6,16 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 mod clock_roles;
 mod gzip_pipe;
+mod progress;
 pub(crate) mod simd_scan;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
+pub use progress::ParseProgress;
+use progress::ProgressCursor;
 
 /// Unit scales resolved from the library header and inherited by every cell
 /// and pin, so that scalar accessors can report values with their scale
@@ -948,30 +952,47 @@ pub fn parse_file_document(
     filter: Option<HashSet<String>>,
     skip_tables: bool,
 ) -> Result<Document, ParseLoadError> {
+    parse_file_document_with_progress(path, filter, skip_tables, None)
+}
+
+#[doc(hidden)]
+pub fn parse_file_document_with_progress(
+    path: &str,
+    filter: Option<HashSet<String>>,
+    skip_tables: bool,
+    progress: Option<&ParseProgress>,
+) -> Result<Document, ParseLoadError> {
     let parallel = crate::threads::budget() > 1;
     let file_path = Path::new(path);
-    match read_file_classified(file_path).map_err(ParseLoadError::Io)? {
+    let data = match read_file_classified(file_path, progress).map_err(ParseLoadError::Io)? {
         LoadedFile::Gzip(compressed) => {
             if parallel
-                && let Some(mut document) =
-                    gzip_pipe::try_parse_gzip_pipelined(&compressed, filter.as_ref(), skip_tables)?
+                && let Some(mut document) = gzip_pipe::try_parse_gzip_pipelined(
+                    &compressed,
+                    filter.as_ref(),
+                    skip_tables,
+                    progress,
+                )?
             {
                 document.source_path = Some(path.to_string());
                 return Ok(document);
             }
-            let data = gzip_pipe::decompress_gzip_slice(&compressed).map_err(ParseLoadError::Io)?;
-            let mut document = parse_slice_document(&data, filter, skip_tables, parallel)
-                .map_err(ParseLoadError::Parse)?;
-            document.source_path = Some(path.to_string());
-            Ok(document)
+            ParseProgress::check_io(progress).map_err(ParseLoadError::Io)?;
+            if let Some(p) = progress {
+                // A speculative gzip pipeline may have processed a prefix.
+                // The caller only publishes progress beyond its last update.
+                p.source_len.store(0, Relaxed);
+                p.scanned.store(0, Relaxed);
+                p.parsed.store(0, Relaxed);
+            }
+            gzip_pipe::decompress_gzip_slice(&compressed, progress).map_err(ParseLoadError::Io)?
         }
-        LoadedFile::Plain(data) => {
-            let mut document = parse_slice_document(&data, filter, skip_tables, parallel)
-                .map_err(ParseLoadError::Parse)?;
-            document.source_path = Some(path.to_string());
-            Ok(document)
-        }
-    }
+        LoadedFile::Plain(data) => data,
+    };
+    let mut document = parse_slice_document(&data, filter, skip_tables, parallel, progress)
+        .map_err(ParseLoadError::Parse)?;
+    document.source_path = Some(path.to_string());
+    Ok(document)
 }
 
 fn parse_slice_document(
@@ -979,9 +1000,18 @@ fn parse_slice_document(
     filter: Option<HashSet<String>>,
     skip_tables: bool,
     parallel: bool,
+    progress: Option<&ParseProgress>,
 ) -> Result<Document, ParseError> {
+    ParseProgress::check_parse(progress)?;
+    if let Some(p) = progress {
+        p.source_len.store(data.len(), Relaxed);
+    }
     if !parallel || data.len() < PARALLEL_MIN_BYTES {
         let mut parser = Parser::from_slice(data, filter, skip_tables)?;
+        if let Some(p) = progress {
+            p.scanned.store(data.len(), Relaxed);
+            parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, 0));
+        }
         let mut document = parser.parse_document()?;
         document.source_len = data.len();
         document.source_hash = simd_scan::fast_source_hash(data, false);
@@ -989,6 +1019,9 @@ fn parse_slice_document(
     }
 
     let mut parser = Parser::from_slice(data, filter, skip_tables)?;
+    if let Some(p) = progress {
+        parser.lexer.progress = Some(ProgressCursor::new(p, &p.scanned, 0));
+    }
     parser.deferred_cells = Some(Vec::new());
     parser.deferred_scaled_cells = Some(Vec::new());
     let mut document = parser.parse_document()?;
@@ -1017,6 +1050,7 @@ fn parse_slice_document(
                 templates,
                 template_axes,
                 &template_index,
+                progress,
             )?);
         }
         document.cells = cells;
@@ -1030,6 +1064,7 @@ fn parse_slice_document(
                 templates,
                 template_axes,
                 &template_index,
+                progress,
             )?);
         }
         document.scaled_cells = scaled_cells;
@@ -1061,6 +1096,7 @@ fn parse_slice_document(
                                     templates,
                                     template_axes,
                                     &template_index,
+                                    progress,
                                 )
                             })
                             .collect::<Vec<Result<CellData, ParseError>>>()
@@ -1077,6 +1113,7 @@ fn parse_slice_document(
                                     templates,
                                     template_axes,
                                     &template_index,
+                                    progress,
                                 )
                             })
                             .collect::<Vec<Result<(String, CellData), ParseError>>>()
@@ -1116,9 +1153,17 @@ fn parse_deferred_cell(
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
     template_index: &TemplateIndex<'_>,
+    progress: Option<&ParseProgress>,
 ) -> Result<CellData, ParseError> {
+    ParseProgress::check_parse(progress)?;
     let mut parser = Parser::from_subslice(data, cell.body_start, cell.body_end, skip_tables)?;
+    if let Some(p) = progress {
+        parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, cell.body_start));
+    }
     let (mut parsed, _) = parser.parse_cell_body(cell.name)?;
+    if let Some(cursor) = parser.lexer.progress.as_mut() {
+        cursor.publish(cell.body_end)?;
+    }
     apply_units(std::slice::from_mut(&mut parsed), units);
     resolve_table_templates_indexed(
         std::slice::from_mut(&mut parsed),
@@ -1137,6 +1182,7 @@ fn parse_deferred_scaled_cell(
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
     template_index: &TemplateIndex<'_>,
+    progress: Option<&ParseProgress>,
 ) -> Result<(String, CellData), ParseError> {
     let operating_condition = cell.operating_condition;
     let parsed = parse_deferred_cell(
@@ -1152,6 +1198,7 @@ fn parse_deferred_scaled_cell(
         templates,
         template_axes,
         template_index,
+        progress,
     )?;
     Ok((operating_condition, parsed))
 }
@@ -1753,10 +1800,11 @@ enum LoadedFile {
 /// Read `path` into memory, distinguishing local gzip files (returned still
 /// compressed so `parse_file_document` can run the streaming gunzip -> parallel
 /// cell pipeline or parallel BGZF decoder) from plain / custom-opener files.
-fn read_file_classified(path: &Path) -> io::Result<LoadedFile> {
+fn read_file_classified(path: &Path, progress: Option<&ParseProgress>) -> io::Result<LoadedFile> {
+    ParseProgress::check_io(progress)?;
     if let Some(mut reader) = crate::input::open_custom(path)? {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
+        read_to_end_with_progress(&mut reader, &mut buf, progress)?;
         return Ok(LoadedFile::Plain(buf));
     }
     let mut file = File::open(path)?;
@@ -1773,10 +1821,14 @@ fn read_file_classified(path: &Path) -> io::Result<LoadedFile> {
             Err(err) => return Err(err),
         }
     }
+    if let Some(p) = progress {
+        p.read_len.store(file_len, Relaxed);
+        p.read.store(header_len, Relaxed);
+    }
     if crate::input::has_gzip_magic(&header[..header_len]) {
         let mut compressed = Vec::with_capacity(file_len.saturating_add(1).max(header_len));
         compressed.extend_from_slice(&header[..header_len]);
-        file.read_to_end(&mut compressed)?;
+        read_to_end_with_progress(&mut file, &mut compressed, progress)?;
         Ok(LoadedFile::Gzip(compressed))
     } else {
         #[cfg(unix)]
@@ -1798,10 +1850,16 @@ fn read_file_classified(path: &Path) -> io::Result<LoadedFile> {
                             let base_offset = (header_len + chunk_idx * PARALLEL_READ_CHUNK) as u64;
                             let mut filled = 0usize;
                             while filled < slot.len() {
+                                ParseProgress::check_io(progress)?;
                                 match file.read_at(&mut slot[filled..], base_offset + filled as u64)
                                 {
                                     Ok(0) => break,
-                                    Ok(n) => filled += n,
+                                    Ok(n) => {
+                                        filled += n;
+                                        if let Some(p) = progress {
+                                            p.read.fetch_add(n, Relaxed);
+                                        }
+                                    }
                                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                                         continue;
                                     }
@@ -1824,15 +1882,35 @@ fn read_file_classified(path: &Path) -> io::Result<LoadedFile> {
         // entire buffer just to probe EOF after reading `file_len` bytes.
         let mut buf = Vec::with_capacity(file_len.saturating_add(1).max(header_len));
         buf.extend_from_slice(&header[..header_len]);
-        file.read_to_end(&mut buf)?;
+        read_to_end_with_progress(&mut file, &mut buf, progress)?;
         Ok(LoadedFile::Plain(buf))
     }
 }
 
+fn read_to_end_with_progress(
+    reader: &mut impl Read,
+    buf: &mut Vec<u8>,
+    progress: Option<&ParseProgress>,
+) -> io::Result<()> {
+    let Some(p) = progress else {
+        reader.read_to_end(buf)?;
+        return Ok(());
+    };
+    const CHUNK: u64 = 1024 * 1024;
+    loop {
+        ParseProgress::check_io(progress)?;
+        let read = reader.take(CHUNK).read_to_end(buf)?;
+        p.read.store(buf.len(), Relaxed);
+        if read < CHUNK as usize {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
-    match read_file_classified(path)? {
+    match read_file_classified(path, None)? {
         LoadedFile::Plain(buf) => Ok(buf),
-        LoadedFile::Gzip(compressed) => gzip_pipe::decompress_gzip_slice(&compressed),
+        LoadedFile::Gzip(compressed) => gzip_pipe::decompress_gzip_slice(&compressed, None),
     }
 }
 
@@ -2086,7 +2164,8 @@ pub(crate) fn index_cells(d: &[u8]) -> LibraryScan {
             && (tok_start + 4 == n
                 || !(d[tok_start + 4].is_ascii_alphanumeric() || d[tok_start + 4] == b'_'))
         {
-            let (scanned, end_pos) = simd_scan::parallel_scan_deferred_cells(d, tok_start, n, None);
+            let (scanned, end_pos) =
+                simd_scan::parallel_scan_deferred_cells(d, tok_start, n, None, None);
             if end_pos > tok_start {
                 if !scanned.is_empty() && first_cell.is_none() {
                     first_cell = Some(tok_start);
@@ -2375,6 +2454,7 @@ enum LexerBacking<'a> {
 
 pub(crate) struct Lexer<'a> {
     backing: LexerBacking<'a>,
+    progress: Option<ProgressCursor<'a>>,
     cursor: usize,
     line: usize,
     column: usize,
@@ -2515,6 +2595,7 @@ impl<'a> Lexer<'a> {
                 end: 0,
                 eof: false,
             },
+            progress: None,
             cursor: 0,
             line: 1,
             column: 1,
@@ -2526,6 +2607,7 @@ impl<'a> Lexer<'a> {
     pub fn from_subslice(full: &'a [u8], start: usize, limit: usize) -> Self {
         Self {
             backing: LexerBacking::Slice { full, limit },
+            progress: None,
             cursor: start,
             line: 1,
             column: 1,
@@ -2679,6 +2761,9 @@ impl<'a> Lexer<'a> {
 
     pub fn next_token(&mut self) -> Result<Option<Token<'a>>, ParseError> {
         if let LexerBacking::Slice { full, limit } = self.backing {
+            if let Some(cursor) = self.progress.as_mut() {
+                cursor.checkpoint(self.cursor)?;
+            }
             return self.next_token_slice(full, limit);
         }
         self.skip_ws_and_comments()?;
@@ -2857,7 +2942,13 @@ impl<'a> Lexer<'a> {
     /// hashes and positions every byte but allocates no tokens or values.
     pub fn skip_braces(&mut self, mut depth: usize) -> Result<(), ParseError> {
         if let LexerBacking::Slice { full, limit } = self.backing {
-            self.cursor = simd_scan::skip_braces_fast(full, self.cursor, limit, depth)?;
+            self.cursor = simd_scan::skip_braces_with_progress(
+                full,
+                self.cursor,
+                limit,
+                depth,
+                self.progress.as_mut(),
+            )?;
             return Ok(());
         }
         while depth > 0 {
@@ -3223,6 +3314,10 @@ impl<'a> Parser<'a> {
         if library_name.is_empty() {
             return Err(self.error_here("missing top-level library group"));
         }
+        let offset = self.lexer.offset();
+        if let Some(cursor) = self.lexer.progress.as_mut() {
+            cursor.publish(offset)?;
+        }
 
         // The library header is only fully known once the body has been read
         // (units and templates may be declared after the cells that use them),
@@ -3235,24 +3330,24 @@ impl<'a> Parser<'a> {
             units.capacitive_load.as_deref(),
             units.leakage_power.as_deref(),
         );
-        apply_units(&mut cells, unit_context);
-        resolve_table_templates(&mut cells, &units.templates, &units.template_axes);
-        resolve_bus_types(
-            &mut cells,
-            &bus_types,
-            &bus_naming_style_of(&units.attributes),
-        );
-        apply_units(&mut units.scaled_cells, unit_context);
-        resolve_table_templates(
-            &mut units.scaled_cells,
-            &units.templates,
-            &units.template_axes,
-        );
-        resolve_bus_types(
-            &mut units.scaled_cells,
-            &bus_types,
-            &bus_naming_style_of(&units.attributes),
-        );
+        let progress = self.lexer.progress.as_ref().map(|cursor| cursor.progress);
+        let style = bus_naming_style_of(&units.attributes);
+        let template_index = TemplateIndex::new(&units.templates);
+        let batch_size = if progress.is_some() { 32 } else { usize::MAX };
+        for batch in cells
+            .chunks_mut(batch_size)
+            .chain(units.scaled_cells.chunks_mut(batch_size))
+        {
+            ParseProgress::check_parse(progress)?;
+            apply_units(batch, unit_context);
+            resolve_table_templates_indexed(
+                batch,
+                &units.templates,
+                &units.template_axes,
+                &template_index,
+            );
+            resolve_bus_types(batch, &bus_types, &style);
+        }
         let scaled_cells: Vec<(String, CellData)> = units
             .scaled_conditions
             .into_iter()
@@ -3316,13 +3411,21 @@ impl<'a> Parser<'a> {
                 && let Some((full, limit)) = self.lexer.slice_backing()
                 && limit.saturating_sub(item_start) >= simd_scan::PARALLEL_SCAN_MIN_BYTES
             {
+                if let Some(cursor) = self.lexer.progress.as_mut() {
+                    cursor.publish(item_start)?;
+                }
                 let (scanned, end_pos) = simd_scan::parallel_scan_deferred_cells(
                     full,
                     item_start,
                     limit,
                     self.cell_filter.as_ref(),
+                    self.lexer.progress.as_ref().map(|cursor| cursor.progress),
                 );
+                ParseProgress::check_parse(self.lexer.progress.as_ref().map(|c| c.progress))?;
                 if end_pos > item_start {
+                    if let Some(cursor) = self.lexer.progress.as_mut() {
+                        cursor.resume_at(end_pos);
+                    }
                     if let Some(deferred) = self.deferred_cells.as_mut() {
                         deferred.extend(scanned);
                     }

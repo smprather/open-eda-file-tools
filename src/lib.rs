@@ -16,7 +16,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use table_interpolation::InterpolationGrid;
 
 use open_eda_file_tools_core::liberty;
@@ -3226,17 +3228,64 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, progress=None))]
 fn parse_file(
     py: Python<'_>,
     path: &str,
     cells: Option<Vec<String>>,
     skip_tables: bool,
+    progress: Option<Py<PyAny>>,
 ) -> PyResult<Document> {
     let path = path.to_string();
     let filter = cells.map(|items| items.into_iter().collect::<HashSet<_>>());
-    py.detach(move || liberty::parse_file_document(&path, filter, skip_tables).map(Document::from))
-        .map_err(parse_load_error_to_py)
+    let Some(callback) = progress else {
+        return py
+            .detach(move || {
+                liberty::parse_file_document(&path, filter, skip_tables).map(Document::from)
+            })
+            .map_err(parse_load_error_to_py);
+    };
+
+    const INTERVAL: Duration = Duration::from_millis(50);
+    const TOTAL: usize = ParseProgress::TOTAL;
+    callback.call1(py, (0, TOTAL))?;
+    let progress = ParseProgress::default();
+    let doc = py.detach(|| {
+        std::thread::scope(|scope| -> PyResult<liberty::Document> {
+            let (finished, result) = mpsc::channel();
+            let progress = &progress;
+            scope.spawn(move || {
+                let parsed = liberty::parse_file_document_with_progress(
+                    &path,
+                    filter,
+                    skip_tables,
+                    Some(progress),
+                );
+                let _ = finished.send(parsed);
+            });
+
+            let mut last = 0;
+            loop {
+                match result.recv_timeout(INTERVAL) {
+                    Ok(parsed) => return parsed.map_err(parse_load_error_to_py),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(PyRuntimeError::new_err("Liberty parser thread exited"));
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                let done = progress.done();
+                if done >= last + TOTAL / 100 {
+                    if let Err(err) = Python::attach(|py| callback.call1(py, (done, TOTAL))) {
+                        progress.cancel();
+                        return Err(err);
+                    }
+                    last = done;
+                }
+            }
+        })
+    })?;
+    callback.call1(py, (TOTAL, TOTAL))?;
+    Ok(Document::from(doc))
 }
 #[pyfunction]
 fn _sequential_flags(py: Python<'_>, path: &str) -> PyResult<Vec<(String, bool)>> {

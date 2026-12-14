@@ -33,7 +33,7 @@ for arc in arcs:
 threshold (64 KiB decompressed with at least two selected cells), parses cell
 bodies in parallel on the shared native Rayon pool. It honors the process-wide
 CPU limit set with `liberty_tools.set_threads(n)` (shared with `def_tools` and
-`pex_tools`): `set_threads(1)` runs strictly single-threaded, and
+`pex_tools`): `set_threads(1)` uses one native parser thread, and
 `set_threads(None)` restores the default (all logical CPUs). Calling
 `parse_file()` concurrently across multiple files from Python threads shares
 the same bounded pool without N×M thread oversubscription.
@@ -563,10 +563,24 @@ Structural parsing preserves CCS `dynamic_current`, `switching_group`, and
 scans the whole input so templates declared after cells still resolve, and
 so the writer can verify the original source bytes.
 
+## Parse progress and cancellation
+
+```python
+doc = lt.parse_file("library.lib.gz", progress=lambda done, total: update_bar(done / total))
+```
+
+The callback receives two integers in parser-defined work units. `total` stays
+fixed, and `done` increases from zero to `total` on a successful parse.
+Intermediate updates are limited to one every 50 ms and require at least one
+percentage point of new progress. The first and final calls are immediate.
+The callback runs on the calling Python thread. Raise an exception from it to
+cancel the parse and propagate that exception to the caller. Progress works
+with cell filters, `skip_tables`, and either thread mode.
+
 ## Current API
 
 ```python
-lt.parse_file(path, cells=None, *, skip_tables=False) -> LibertyDocument
+lt.parse_file(path, cells=None, *, skip_tables=False, progress=None) -> LibertyDocument
 lt.compare(a, b, *, cells=None, cell=None, interpolate=False) -> Comparison
 
 lt.UnitMismatch        # a table not compared: the unit dimension differs
