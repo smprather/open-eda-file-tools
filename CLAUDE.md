@@ -564,7 +564,9 @@ sdc_tools/cli.py     `sdc-tools clocks` / `sdc-tools clock-cells`
 `pex_tools` reads SPEF and DSPF:
 
 ```
-src/pex.rs             parser: header/name map, then Rayon over net blocks
+core/src/pex.rs        SPEF/DSPF parser: parallel pread / FastGzReader / BGZF, zero-copy
+                       *NAME_MAP, single-pass parallel chunk parsing & 4 MiB overlapped streaming
+src/pex.rs             PyO3 bindings over core::pex
 pex_tools/__init__.py  Python API (`header`, `summaries`, `histogram`, `parse`)
 pex_tools/cli.py       `pex-tools summary|histogram|nets`
 docs/pex/              format notes; MIT Parser-SPEF docs; `local/` is gitignored
@@ -572,9 +574,17 @@ docs/pex/              format notes; MIT Parser-SPEF docs; `local/` is gitignore
 
 ### Key behaviors to preserve
 
-- **Header and `*NAME_MAP` are sequential; net blocks are parallel.** Every
-  `*D_NET`/`*R_NET` block is an independent Rayon task; results keep source
-  order. `mode="stream"` buffers one block at a time for a low-memory pass.
+- **Header and `*NAME_MAP` are sequential; net blocks are parallel.**
+  `SummaryMode::Parallel` loads the file (parallel Unix `pread` for
+  uncompressed local files >= 4 MiB, `FastGzReader` / parallel
+  `BgzfStreamReader` for `.spef.gz`), borrows `*NAME_MAP` slices directly from
+  the buffer (`BorrowedNameMap`), splits at `*D_NET`/`*R_NET`/`*D_PNET`/`*R_PNET`
+  line boundaries without a separate `index_blocks` pass, and parses chunks in
+  parallel with Rayon using SIMD `memchr` line/`$` scanning and bit-exact
+  Clinger `parse_ascii_f64_trimmed`; results keep exact source order.
+  `SummaryMode::Stream` uses a flat `OwnedNameMap` arena and processes bounded
+  4 MiB complete-net batches (overlapped reader + parallel chunk parse when
+  `threads::may_overlap()`, strictly single-threaded when `budget() == 1`).
 - **SPEF and DSPF share the section skeleton.** DSPF is distinguished by
   connection attributes (`*C x y`, `*L`, `*S`, `*D cell`) and `$` comments;
   both are parsed.

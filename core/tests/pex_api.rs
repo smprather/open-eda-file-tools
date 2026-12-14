@@ -239,3 +239,92 @@ fn ports_resolve_after_header_collection() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn multi_batch_parallel_and_stream_agree_across_1t_and_4t_with_physical_nets() {
+    use std::fmt::Write as _;
+
+    // Build a > 5 MiB SPEF so both parallel chunk splitting (> 64 KiB) and
+    // bounded 4 MiB streaming batches (including a > 4 MiB chunk boundary cut)
+    // are thoroughly exercised alongside *D_PNET physical nets, *R_NET, triplets,
+    // and `$` DSPF extensions.
+    let n_nets = 10_000usize;
+    let mut text = String::with_capacity(7 * 1024 * 1024);
+    text.push_str(
+        "*SPEF \"IEEE 1481-1999\"\n*DESIGN \"chip\"\n*DIVIDER /\n*DELIMITER :\n*NAME_MAP\n",
+    );
+    for i in 1..=n_nets {
+        let _ = writeln!(text, "*{i} top/u_{}/net_{i}", i % 32);
+    }
+    text.push_str("*PORTS\n*1 I\n");
+    for i in 1..=n_nets {
+        if i % 500 == 0 {
+            let _ = writeln!(text, "*D_PNET *{i} 1.0\n*CAP\n1 *{i}:1 1.0\n*END");
+            continue;
+        }
+        let kind = if i % 7 == 0 { "*R_NET" } else { "*D_NET" };
+        let _ = writeln!(
+            text,
+            "{kind} *{i} 0.1:{:.3}:0.9 $ lvl={}",
+            0.25 + (i % 5) as f64 * 0.1,
+            i % 4
+        );
+        text.push_str("*CONN\n");
+        let _ = writeln!(text, "*I *{i}:Y O *C 1.5 2.5 *D BUF");
+        text.push_str("*CAP\n");
+        for k in 1..=10 {
+            if k % 3 == 0 {
+                let _ = writeln!(text, "{k} *{i}:{k} *1:1 0.01 $ M2");
+            } else {
+                let _ = writeln!(text, "{k} *{i}:{k} 0.02");
+            }
+        }
+        text.push_str("*RES\n");
+        for k in 1..=10 {
+            let _ = writeln!(text, "{k} *{i}:{k} *{i}:{} 1.5 $ M1", k + 1);
+        }
+        text.push_str("*END\n");
+    }
+    assert!(text.len() > 5 * 1024 * 1024);
+
+    let path = scratch_path("multi_batch.spef");
+    std::fs::write(&path, &text).unwrap();
+
+    open_eda_file_tools_core::threads::set_threads(Some(1)).unwrap();
+    let par_1t = pex::summaries(&path, SummaryMode::Parallel).unwrap();
+    let str_1t = pex::summaries(&path, SummaryMode::Stream).unwrap();
+
+    open_eda_file_tools_core::threads::set_threads(Some(4)).unwrap();
+    let par_4t = pex::summaries(&path, SummaryMode::Parallel).unwrap();
+    let str_4t = pex::summaries(&path, SummaryMode::Stream).unwrap();
+    let full_4t = pex::parse(&path, true).unwrap();
+
+    open_eda_file_tools_core::threads::set_threads(None).unwrap();
+
+    let expected_electrical = n_nets - (n_nets / 500);
+    assert_eq!(par_1t.len(), expected_electrical);
+    assert_eq!(par_1t, str_1t);
+    assert_eq!(par_1t, par_4t);
+    assert_eq!(par_1t, str_4t);
+    assert_eq!(full_4t.nets.len(), expected_electrical);
+    assert_eq!(full_4t.nets[0].name, "top/u_1/net_1");
+    assert_eq!(full_4t.nets[0].ext.as_deref(), Some("lvl=1"));
+    assert_eq!(full_4t.nets[0].caps.len(), 10);
+    assert_eq!(full_4t.nets[0].res.len(), 10);
+
+    // Unterminated block in a later streaming batch must still fail with UNTERMINATED_NET.
+    let mut bad = text;
+    bad.push_str("*D_NET *1 0.5\n*CAP\n1 *1:1 0.5\n");
+    let bad_path = scratch_path("multi_batch_bad.spef");
+    std::fs::write(&bad_path, &bad).unwrap();
+    for mode in [SummaryMode::Parallel, SummaryMode::Stream] {
+        let err = pex::summaries(&bad_path, mode).unwrap_err().to_string();
+        assert!(
+            err.contains("unterminated net block (missing *END)"),
+            "{err}"
+        );
+    }
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&bad_path).unwrap();
+}
