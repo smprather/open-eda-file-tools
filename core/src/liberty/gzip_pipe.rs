@@ -779,8 +779,9 @@ pub(super) fn try_parse_gzip_pipelined(
                 let wait_for_more = |prev_len: usize| -> (usize, bool) {
                     let mut spins = 0u32;
                     loop {
-                        let cur = ready_ref.load(Ordering::Acquire);
+                        // Once done is observed, ready must include the final bytes.
                         let is_done = done_ref.load(Ordering::Acquire);
+                        let cur = ready_ref.load(Ordering::Acquire);
                         if cur > prev_len || is_done {
                             return (cur, is_done);
                         }
@@ -1680,7 +1681,9 @@ mod tests {
         let raw = build_realistic_test_lib(120);
         let bgzf = build_bgzf(raw.as_bytes(), 32_768);
 
-        let prev = crate::threads::get_threads();
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         for t in [1usize, 4usize] {
             crate::threads::set_threads(Some(t)).unwrap();
             let decompressed = decompress_gzip_slice(&bgzf, None).unwrap();
@@ -1694,7 +1697,7 @@ mod tests {
         let err = decompress_gzip_slice(&bad, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let _ = crate::threads::set_threads(Some(prev));
+        crate::threads::set_threads(None).unwrap();
     }
 
     #[test]
@@ -1712,7 +1715,9 @@ mod tests {
             compressed.len()
         );
 
-        let prev = crate::threads::get_threads();
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         crate::threads::set_threads(Some(4)).unwrap();
 
         let tmp = std::env::temp_dir().join(format!("gzip_pipe_test_{}", std::process::id()));
@@ -1820,6 +1825,6 @@ mod tests {
         assert_eq!(multi_doc.source_hash, plain_doc.source_hash);
 
         let _ = std::fs::remove_dir_all(&tmp);
-        let _ = crate::threads::set_threads(Some(prev));
+        crate::threads::set_threads(None).unwrap();
     }
 }
