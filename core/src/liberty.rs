@@ -152,8 +152,8 @@ pub struct Document {
     pub digest: Option<String>,
     /// Byte length of the source, used to detect a changed file before writing.
     pub source_len: usize,
-    /// FNV-1a hash of the source bytes.
-    pub source_hash: u64,
+    /// Writer fingerprint for decoded input when the public digest covers gzip bytes.
+    pub source_hash: Option<u64>,
     /// Byte span of every parsed cell group: (name, start, end).
     pub cell_spans: Vec<(String, usize, usize)>,
     /// Pending attribute edits, shared with the `Cell`/`Pin` handles handed out
@@ -1014,8 +1014,8 @@ fn parse_file_document_inner(
     let parallel = crate::threads::budget() > 1;
     let file_path = Path::new(path);
     let loaded = read_file_classified(file_path, progress, digest).map_err(ParseLoadError::Io)?;
-    let parse_slice = |data: &[u8], source_hash| {
-        parse_slice_document(data, filter, skip_tables, parallel, progress, source_hash)
+    let parse_slice = |data: &[u8], hash_source| {
+        parse_slice_document(data, filter, skip_tables, parallel, progress, hash_source)
             .map_err(ParseLoadError::Parse)
     };
     let check = || ParseProgress::check_io(progress).map_err(ParseLoadError::Io);
@@ -1035,17 +1035,17 @@ fn parse_file_document_inner(
         }
         let data =
             gzip_pipe::decompress_gzip_slice(compressed, progress).map_err(ParseLoadError::Io)?;
-        parse_slice(&data, None)
+        parse_slice(&data, true)
     };
     let mut document = match loaded {
-        LoadedFile::Plain(data, Some(hashes)) => {
-            let mut document = parse_slice(&data, Some(hashes.source_hash))?;
-            document.digest = Some(hashes.digest);
+        LoadedFile::Plain(data, Some(digest)) => {
+            let mut document = parse_slice(&data, false)?;
+            document.digest = Some(digest);
             document
         }
         LoadedFile::Plain(data, None) if digest => {
             let (mut document, digest) =
-                crate::input::with_digest(&data, || parse_slice(&data, None), check)?;
+                crate::input::with_digest(&data, || parse_slice(&data, false), check)?;
             document.digest = Some(digest);
             document
         }
@@ -1055,7 +1055,7 @@ fn parse_file_document_inner(
             document.digest = Some(digest);
             document
         }
-        LoadedFile::Plain(data, None) => parse_slice(&data, None)?,
+        LoadedFile::Plain(data, None) => parse_slice(&data, true)?,
         LoadedFile::Gzip(data) => parse_gzip(&data)?,
     };
     document.source_path = Some(path.to_string());
@@ -1068,7 +1068,7 @@ fn parse_slice_document(
     skip_tables: bool,
     parallel: bool,
     progress: Option<&ParseProgress>,
-    source_hash: Option<u64>,
+    hash_source: bool,
 ) -> Result<Document, ParseError> {
     ParseProgress::check_parse(progress)?;
     if let Some(p) = progress {
@@ -1082,8 +1082,7 @@ fn parse_slice_document(
         }
         let mut document = parser.parse_document()?;
         document.source_len = data.len();
-        document.source_hash =
-            source_hash.unwrap_or_else(|| simd_scan::fast_source_hash(data, false));
+        document.source_hash = hash_source.then(|| simd_scan::fast_source_hash(data, false));
         return Ok(document);
     }
 
@@ -1108,8 +1107,7 @@ fn parse_slice_document(
     let template_index = TemplateIndex::new(templates);
 
     if deferred.len() + deferred_scaled.len() < PARALLEL_MIN_CELLS {
-        document.source_hash =
-            source_hash.unwrap_or_else(|| simd_scan::fast_source_hash(data, true));
+        document.source_hash = hash_source.then(|| simd_scan::fast_source_hash(data, true));
         let mut cells = Vec::with_capacity(deferred.len());
         for cell in deferred {
             cells.push(parse_deferred_cell(
@@ -1151,7 +1149,7 @@ fn parse_slice_document(
 
     let (source_hash, (cell_results, scaled_results)) = crate::threads::install(|| {
         rayon::join(
-            || source_hash.unwrap_or_else(|| simd_scan::fast_source_hash(data, true)),
+            || hash_source.then(|| simd_scan::fast_source_hash(data, true)),
             || {
                 rayon::join(
                     || {
@@ -1863,13 +1861,8 @@ fn open_input_path(path: &Path) -> io::Result<Box<dyn Read>> {
 // faithful about strings/comments but does *not* build any AST.
 
 enum LoadedFile {
-    Plain(Vec<u8>, Option<PlainHashes>),
+    Plain(Vec<u8>, Option<String>),
     Gzip(Vec<u8>),
-}
-
-struct PlainHashes {
-    digest: String,
-    source_hash: u64,
 }
 
 // By hashing power-of-two, aligned ranges, each read worker can compute a
@@ -1991,8 +1984,7 @@ fn read_file_classified(
     }
 }
 
-/// Read each range once. Compute both the public digest and the writer's
-/// existing source hash before the range leaves the reading core's cache.
+/// Compute the digest of each range before it leaves the reading core's cache.
 #[cfg(unix)]
 fn read_hashed_plain(
     file: &mut File,
@@ -2003,7 +1995,7 @@ fn read_hashed_plain(
     use blake3::hazmat::HasherExt;
     use std::os::unix::fs::FileExt;
 
-    const CHUNK: usize = 2 * simd_scan::HASH_CHUNK_BYTES;
+    const CHUNK: usize = 512 * 1024;
     let mut buf = vec![0; file_len];
     buf[..prefix.len()].copy_from_slice(prefix);
     let results = crate::threads::install(|| {
@@ -2018,18 +2010,10 @@ fn read_hashed_plain(
                     p.read.fetch_add(slot.len() - skip, Relaxed);
                 }
                 ParseProgress::check_io(progress)?;
-                let subtree = blake3::Hasher::new()
+                Ok(blake3::Hasher::new()
                     .set_input_offset(offset as u64)
                     .update(slot)
-                    .finalize_non_root();
-                let mut source = [0; CHUNK / simd_scan::HASH_CHUNK_BYTES];
-                for (hash, part) in source
-                    .iter_mut()
-                    .zip(slot.chunks(simd_scan::HASH_CHUNK_BYTES))
-                {
-                    *hash = simd_scan::hash_chunk_4lane(part);
-                }
-                Ok((subtree, source))
+                    .finalize_non_root())
             })
             .collect::<io::Result<Vec<_>>>()
     })?;
@@ -2040,24 +2024,7 @@ fn read_hashed_plain(
             "Liberty input grew while reading",
         ));
     }
-    let mut subtrees = Vec::with_capacity(results.len());
-    let mut source_hash = FNV_OFFSET ^ file_len as u64;
-    let mut remaining = file_len.div_ceil(simd_scan::HASH_CHUNK_BYTES);
-    for (subtree, source) in results {
-        subtrees.push(subtree);
-        let count = remaining.min(source.len());
-        for hash in &source[..count] {
-            source_hash = (source_hash ^ hash).wrapping_mul(FNV_PRIME);
-        }
-        remaining -= count;
-    }
-    Ok(LoadedFile::Plain(
-        buf,
-        Some(PlainHashes {
-            digest: finish_digest(&subtrees),
-            source_hash: source_hash ^ (source_hash >> 33),
-        }),
-    ))
+    Ok(LoadedFile::Plain(buf, Some(finish_digest(&results))))
 }
 
 fn read_to_end_with_progress(
@@ -2081,9 +2048,15 @@ fn read_to_end_with_progress(
 }
 
 pub(crate) fn read_to_memory(path: &Path) -> io::Result<Vec<u8>> {
-    match read_file_classified(path, None, false)? {
-        LoadedFile::Plain(buf, _) => Ok(buf),
-        LoadedFile::Gzip(compressed) => gzip_pipe::decompress_gzip_slice(&compressed, None),
+    read_source_bytes(path, false).map(|(bytes, _)| bytes)
+}
+
+fn read_source_bytes(path: &Path, digest: bool) -> io::Result<(Vec<u8>, Option<String>)> {
+    match read_file_classified(path, None, digest)? {
+        LoadedFile::Plain(bytes, digest) => Ok((bytes, digest)),
+        LoadedFile::Gzip(compressed) => {
+            Ok((gzip_pipe::decompress_gzip_slice(&compressed, None)?, None))
+        }
     }
 }
 
@@ -3558,7 +3531,7 @@ impl<'a> Parser<'a> {
             source_path: None,
             digest: None,
             source_len: self.lexer.offset(),
-            source_hash: self.lexer.hash,
+            source_hash: Some(self.lexer.hash),
             cell_spans: std::mem::take(&mut self.cell_spans),
             edits: Arc::new(Mutex::new(Vec::new())),
             units: unit_context,
@@ -6081,6 +6054,7 @@ impl Document {
             self.source_path.as_deref(),
             self.source_len,
             self.source_hash,
+            self.digest.as_deref(),
         )?;
         let edits = self.edits.lock().map_err(|_| WriteError::Poisoned)?;
         apply_edits_to_source(source, &self.cell_spans, &edits)
@@ -6127,11 +6101,21 @@ pub fn write_source_text(path: &str, text: &str) -> Result<(), WriteError> {
 pub fn read_source_text(
     source_path: Option<&str>,
     source_len: usize,
-    source_hash: u64,
+    source_hash: Option<u64>,
+    digest: Option<&str>,
 ) -> Result<String, WriteError> {
     let path = source_path.ok_or(WriteError::NoSource)?;
-    let data = read_to_memory(Path::new(path)).map_err(|err| WriteError::Io(err.to_string()))?;
-    if data.len() != source_len || simd_scan::fast_source_hash(&data, false) != source_hash {
+    let (data, read_digest) = read_source_bytes(Path::new(path), source_hash.is_none())
+        .map_err(|err| WriteError::Io(err.to_string()))?;
+    let matches = data.len() == source_len
+        && match source_hash {
+            Some(hash) => simd_scan::fast_source_hash(&data, false) == hash,
+            None => digest.is_some_and(|expected| {
+                read_digest.unwrap_or_else(|| crate::input::format_digest(blake3::hash(&data)))
+                    == expected
+            }),
+        };
+    if !matches {
         return Err(WriteError::Changed(format!(
             "source file {path:?} changed since it was parsed; re-parse it before writing"
         )));

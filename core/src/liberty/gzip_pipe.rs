@@ -1451,7 +1451,7 @@ pub(super) fn try_parse_gzip_pipelined(
     document.cells = cells;
     document.cell_spans = cell_spans_slot.into_inner().unwrap();
     document.source_len = expected_isize;
-    document.source_hash = source_hash;
+    document.source_hash = Some(source_hash);
 
     let late_tail = late_tail_slot.into_inner().unwrap();
     if !late_tail.is_empty() {
@@ -1734,7 +1734,8 @@ mod tests {
         assert_eq!(gz_doc.cells.len(), plain_doc.cells.len());
         assert_eq!(gz_doc.scaled_cells.len(), 1);
         assert_eq!(gz_doc.source_len, plain_doc.source_len);
-        assert_eq!(gz_doc.source_hash, plain_doc.source_hash);
+        assert_eq!(plain_doc.render_source_text().unwrap(), raw);
+        assert_eq!(gz_doc.render_source_text().unwrap(), raw);
         assert_eq!(gz_doc.cell_spans, plain_doc.cell_spans);
         for (g, p) in gz_doc.cells.iter().zip(plain_doc.cells.iter()) {
             assert_eq!(g.name, p.name);
@@ -1831,7 +1832,7 @@ mod tests {
         let multi_doc =
             super::super::parse_file_document(multi_path.to_str().unwrap(), None, false).unwrap();
         assert_eq!(multi_doc.cells.len(), plain_doc.cells.len());
-        assert_eq!(multi_doc.source_hash, plain_doc.source_hash);
+        assert_eq!(multi_doc.source_hash, gz_doc.source_hash);
 
         let _ = std::fs::remove_dir_all(&tmp);
         crate::threads::set_threads(None).unwrap();

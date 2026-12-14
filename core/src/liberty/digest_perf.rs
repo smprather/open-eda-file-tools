@@ -20,7 +20,7 @@ fn fixture(directory: &Path) -> (std::path::PathBuf, std::path::PathBuf, CellFil
     let mut state = 91u64;
     // Variable table data sustains both scanning and inflation work. Keep
     // only ten cells so building the result cannot hide reader overhead.
-    for i in 0..8000 {
+    for i in 0..16_000 {
         let name = if i < 10 { "BUF" } else { "OTHER" };
         writeln!(
             writer,
@@ -92,7 +92,7 @@ fn selective_digest_performance() {
                 document.digest.as_deref(),
                 digest.then_some(expected.as_str())
             );
-            (elapsed, document.source_hash)
+            elapsed
         };
         let _ = measure(false);
         let _ = measure(true);
@@ -105,9 +105,8 @@ fn selective_digest_performance() {
                 let after = measure(true);
                 (measure(false), after)
             };
-            assert_eq!(before.1, after.1, "writer source validation changed");
-            base.push(before.0);
-            hashed.push(after.0);
+            base.push(before);
+            hashed.push(after);
         }
         let median = |times: &mut [Duration]| {
             times.sort_unstable();
@@ -140,5 +139,17 @@ fn selective_digest_performance() {
         let selected = selected.unwrap();
         assert_eq!(selected.cells.len(), 10);
         assert_eq!(selected.digest.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            selected.render_source_text().unwrap().len(),
+            selected.source_len
+        );
+        if path.extension().is_some_and(|ext| ext == "lib") {
+            let mut source = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            source.write_all(b"L").unwrap();
+            assert!(matches!(
+                selected.render_source_text(),
+                Err(WriteError::Changed(_))
+            ));
+        }
     }
 }

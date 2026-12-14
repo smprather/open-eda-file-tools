@@ -2061,7 +2061,7 @@ library (ccs_parity) {
                 .parse_document()
                 .unwrap();
         let slice_doc =
-            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None, None)
+            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None, true)
                 .unwrap();
 
         let s_arc = &stream_doc.cells[0].pins[0].timing_arcs[0];
@@ -2140,8 +2140,8 @@ library (ccs_parity) {
 
         let bytes = lib.as_bytes();
         let seq =
-            super::super::parse_slice_document(bytes, None, false, false, None, None).unwrap();
-        let par = super::super::parse_slice_document(bytes, None, false, true, None, None).unwrap();
+            super::super::parse_slice_document(bytes, None, false, false, None, true).unwrap();
+        let par = super::super::parse_slice_document(bytes, None, false, true, None, true).unwrap();
 
         assert_eq!(par.cells.len(), 350);
         assert_eq!(seq.cells.len(), 350);
@@ -2173,7 +2173,7 @@ library (ccs_parity) {
         // Empty-match filter must not loop or fail.
         let empty_filter = CellFilter::Names(["DOES_NOT_EXIST".to_string()].into_iter().collect());
         let filtered =
-            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None, None)
+            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None, true)
                 .unwrap();
         assert!(filtered.cells.is_empty());
 
@@ -2189,7 +2189,7 @@ library (ccs_parity) {
             false,
             false,
             None,
-            None,
+            true,
         )
         .unwrap_err();
         let par_err = super::super::parse_slice_document(
@@ -2198,7 +2198,7 @@ library (ccs_parity) {
             false,
             true,
             None,
-            None,
+            true,
         )
         .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
@@ -2213,7 +2213,7 @@ library (ccs_parity) {
             false,
             false,
             None,
-            None,
+            true,
         )
         .unwrap_err();
         let par_err = super::super::parse_slice_document(
@@ -2222,7 +2222,7 @@ library (ccs_parity) {
             false,
             true,
             None,
-            None,
+            true,
         )
         .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
@@ -2237,7 +2237,7 @@ library (ccs_parity) {
             false,
             false,
             None,
-            None,
+            true,
         )
         .unwrap_err();
         let par_err = super::super::parse_slice_document(
@@ -2246,7 +2246,7 @@ library (ccs_parity) {
             false,
             true,
             None,
-            None,
+            true,
         )
         .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());

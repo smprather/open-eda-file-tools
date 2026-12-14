@@ -127,7 +127,7 @@ struct Document {
     /// Byte length of the source, used to detect a changed file before writing.
     source_len: usize,
     /// FNV-1a hash of the source bytes.
-    source_hash: u64,
+    source_hash: Option<u64>,
     /// Byte span of every parsed cell group: (name, start, end).
     cell_spans: Vec<(String, usize, usize)>,
     /// Pending attribute edits, shared with the `Cell`/`Pin` handles handed out
@@ -3877,6 +3877,7 @@ impl Document {
             self.source_path.as_deref(),
             self.source_len,
             self.source_hash,
+            Some(&self.digest),
         )?;
         let edits = self.edits.lock().map_err(|_| WriteError::Poisoned)?;
         apply_edits_to_source(source, &self.cell_spans, &edits.ordered)
