@@ -730,6 +730,8 @@ class SpiceSubckt:
     name: str
     ports: list[str]
     ends_name: str | None
+    @property
+    def ends_line(self) -> int | None: ...
     line: int
     @property
     def end_line(self) -> int: ...

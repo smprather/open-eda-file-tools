@@ -47,7 +47,9 @@ exactly as written; nothing is evaluated.
 Both line numbers are 1-based and inclusive, and `source` is exactly
 `"".join(netlist.source.splitlines(keepends=True)[record.line - 1:record.end_line])`
 for each record. A subcircuit includes its `.ends` card or extends through
-EOF. Continuations, whitespace, comments inside a block, and missing final
+EOF. `Subckt.ends_line` gives the 1-based first line of its closing `.ends`
+card and is `None` for a block that reaches EOF without that card.
+Continuations, whitespace, comments inside a block, and missing final
 newlines are preserved. The reader decodes UTF-8 first and falls back to
 Latin-1 for the entire file. DSPF `*|` cards are retained as source comments.
 The digest includes the compressed bytes for gzip input.
