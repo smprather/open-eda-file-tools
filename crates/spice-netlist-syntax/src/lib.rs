@@ -11,5 +11,7 @@ pub use parser::{parse_str, parse_str_spanned};
 
 /// Case-insensitive ASCII prefix check without allocating an uppercased copy.
 pub(crate) fn starts_with_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }

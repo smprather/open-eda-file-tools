@@ -11,6 +11,12 @@ the input format or backend still use the filename to select the parser.
 
 ---
 
+
+Whole-file identities are available on `LibertyDocument.digest`,
+`SpiceFile.digest`, `PexFile.digest`, and `LefLibrary.digests` (`dict[Path, str]`).
+Each `blake3:<hex>` value hashes the bytes stored on disk, including gzip
+framing. Parse filters and thread counts leave these values unchanged.
+
 ## 1. Quick Decision Table
 
 | Task | Best Entry Point | Key Flag / Option | Output / Return |
@@ -956,6 +962,7 @@ hist.counts -> list[int]        # length = bins
 
 # Full parse (conns, caps, resistors, DSPF *C coordinates, and $ extensions):
 pex = pex_tools.parse(path: str | Path, keep_entries: bool = True, mode: str = "auto") -> pex_tools.PexFile
+pex.digest -> str             # blake3:<hex> of the file on disk
 pex.header -> pex_tools.PexHeader
 for net in pex.nets:
     net.name -> str
@@ -982,8 +989,10 @@ import spice_tools
 
 netlist = spice_tools.parse(path: str | Path, dialect: str = "auto") -> spice_tools.SpiceFile
 # dialect: "auto" (detect) | "hspice" | "ngspice" | "spectre" | "ltspice" (aliases hsp/ng/lt/specter; any case).
-# Plain or gzipped by content. Unreadable -> OSError; unknown dialect or
-# non-UTF-8 input -> ValueError.
+# Plain/gzip by content. UTF-8 with Latin-1 fallback.
+# Unreadable -> OSError. Unknown dialect -> ValueError.
+netlist.source -> str         # complete decoded text with original line endings
+netlist.digest -> str         # blake3:<hex> of the file on disk
 netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang
 netlist.dialect -> str
 netlist.subckts() -> list[spice_tools.Subckt]   # file order, duplicates kept
@@ -995,7 +1004,9 @@ sub.name -> str
 sub.ports -> list[str]
 sub.params -> list[spice_tools.Param]        # .subckt header defaults
 sub.ends_name -> str | None                  # set only on mismatching .ends <name>
-sub.line -> int
+sub.line -> int             # 1-based start line
+sub.end_line -> int         # 1-based inclusive end line
+sub.source -> str           # original decoded text for those lines
 sub.instances() / sub.directives() / sub.statements()   # statements merges both by line
 
 inst.name -> str
@@ -1004,12 +1015,16 @@ inst.positional -> list[str]                 # full card before first name=value
 inst.nodes -> list[str]                      # shared-parser heuristic (truncates 5-terminal MOS)
 inst.model_or_value -> str | None
 inst.params -> list[spice_tools.Param]       # spaced w = 1u forms merge; 5-terminal heuristic may prefix a valueless model-name param
-inst.line -> int
+inst.line -> int             # 1-based start line
+inst.end_line -> int         # 1-based inclusive end line
+inst.source -> str           # original decoded text for those lines
 
 dir.name -> str                              # without the dot, lowercased
 dir.args -> list[str]
 dir.params -> list[spice_tools.Param]
-dir.line -> int
+dir.line -> int             # 1-based start line
+dir.end_line -> int         # 1-based inclusive end line
+dir.source -> str           # original decoded text for those lines
 
 param.name -> str                            # raw, never evaluated
 param.value -> str

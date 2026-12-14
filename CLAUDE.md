@@ -73,6 +73,16 @@ support) and streaming wave-based parallel block decompression (`BgzfStreamReade
 for RFC 1952 BGZF (`FEXTRA` `BC`) inputs when `threads::budget() > 1`, so
 early-exit scans stop without decompressing trailing sections.
 
+Liberty, LEF, SPICE, and PEX document readers expose a `blake3:<hex>` digest
+computed from bytes already read by the parser. Gzip digests cover compressed
+bytes, and a custom Rust stream opener supplies the bytes for its own digest.
+The Liberty performance gate compares selective parsing with and without the
+digest in release mode. Run it with
+`cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture`.
+Pull requests and pushes test affected components. For parser changes, the
+Liberty component runs its performance gate. Use the Tests workflow's manual
+dispatch for full release verification.
+
 ## Documentation Synchronization Mandate (REQUIRED)
 
 These tools are primarily consumed by AI coding agents. **Documentation MUST be

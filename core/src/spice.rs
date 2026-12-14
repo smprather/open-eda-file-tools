@@ -12,9 +12,11 @@
 use spice_netlist_syntax::detect::detect_dialect;
 use spice_netlist_syntax::dialect::{DialectKind, dialect_from_str, get_dialect};
 use spice_netlist_syntax::ir::{Directive, Instance, Param, Stmt, Subckt};
-use spice_netlist_syntax::parser::parse_str_spanned;
+use spice_netlist_syntax::parser::{parse_str_spanned, physical_lines};
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::Error;
 
@@ -74,6 +76,9 @@ impl Dialect {
 /// One parsed SPICE-family file: the structural placeholder model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpiceFile {
+    source: Arc<String>,
+    /// BLAKE3 digest of the original input bytes, if parsed from a file.
+    pub digest: Option<String>,
     /// First-line title, when the first content statement is not code.
     pub title: Option<String>,
     /// Dialect the file was parsed with (detected unless overridden).
@@ -103,6 +108,9 @@ pub struct SubcktData {
     pub ends_name: Option<String>,
     /// 1-based line of the `.subckt` header.
     pub line: usize,
+    /// 1-based line of `.ends`, or the final line if the block reaches EOF.
+    pub end_line: usize,
+    source: SourceSlice,
 }
 
 /// One element/subcircuit instance card (`R1 ...`, `M1 ...`, `X1 ...`).
@@ -124,6 +132,9 @@ pub struct InstanceData {
     pub params: Vec<ParamData>,
     /// 1-based line of the card's first physical line.
     pub line: usize,
+    /// 1-based line of the card's last physical line.
+    pub end_line: usize,
+    source: SourceSlice,
 }
 
 /// One dot-card directive (`.model`, `.param`, `.include`, ...).
@@ -138,7 +149,64 @@ pub struct DirectiveData {
     pub params: Vec<ParamData>,
     /// 1-based line of the directive's first physical line.
     pub line: usize,
+    /// 1-based line of the directive's last physical line.
+    pub end_line: usize,
+    source: SourceSlice,
 }
+
+impl SpiceFile {
+    /// Complete decoded input, including original line endings.
+    pub fn source(&self) -> &str {
+        self.source.as_str()
+    }
+}
+
+impl SubcktData {
+    /// Original subcircuit block, including any comments and line endings.
+    pub fn source(&self) -> &str {
+        self.source.as_str()
+    }
+}
+
+impl InstanceData {
+    /// Original instance card, including continuation lines and line endings.
+    pub fn source(&self) -> &str {
+        self.source.as_str()
+    }
+}
+
+impl DirectiveData {
+    /// Original directive, including continuation lines and line endings.
+    pub fn source(&self) -> &str {
+        self.source.as_str()
+    }
+}
+
+#[derive(Clone)]
+struct SourceSlice {
+    text: Arc<String>,
+    range: Range<usize>,
+}
+
+impl SourceSlice {
+    fn as_str(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+}
+
+impl std::fmt::Debug for SourceSlice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.range.fmt(f)
+    }
+}
+
+impl PartialEq for SourceSlice {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SourceSlice {}
 
 /// One `name=value` parameter; both sides stay exactly as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,13 +220,17 @@ pub struct ParamData {
 /// Parse one plain or gzipped SPICE-family file at `path`.
 ///
 /// `dialect` overrides dialect detection when given. Text inputs go
-/// through [`crate::input::open`], so gzip is detected from the file
-/// contents, not the extension.
+/// through the shared input reader, so gzip is detected from the contents.
+/// The entire text is decoded as Latin-1 if UTF-8 decoding fails.
 pub fn parse(path: &Path, dialect: Option<Dialect>) -> Result<SpiceFile, Error> {
-    let mut reader = crate::input::open(path)?;
-    let mut text = String::new();
-    reader.read_to_string(&mut text)?;
-    parse_text(&text, dialect)
+    let (mut reader, input) = crate::input::open_with_digest(path)?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect());
+    let mut file = parse_owned(text, dialect)?;
+    file.digest = Some(input.finish()?);
+    Ok(file)
 }
 
 /// Parse SPICE-family text into the structural model.
@@ -170,19 +242,31 @@ pub fn parse(path: &Path, dialect: Option<Dialect>) -> Result<SpiceFile, Error> 
 /// kept as directives), a top-level `.end` stops the file, and an
 /// unterminated `.control`/`.protect` block is an error.
 pub fn parse_text(text: &str, dialect: Option<Dialect>) -> Result<SpiceFile, Error> {
-    let kind = dialect.map_or_else(|| detect_dialect(text), Dialect::to_kind);
-    let (file, spans) = parse_str_spanned(text, get_dialect(kind));
+    parse_owned(text.to_owned(), dialect)
+}
+
+fn parse_owned(text: String, dialect: Option<Dialect>) -> Result<SpiceFile, Error> {
+    let text = Arc::new(text);
+    let kind = dialect.map_or_else(|| detect_dialect(&text), Dialect::to_kind);
+    let (file, spans) = parse_str_spanned(&text, get_dialect(kind));
+    let mut offsets = vec![0];
+    for line in physical_lines(&text) {
+        offsets.push(offsets.last().unwrap() + line.len());
+    }
     let mut converter = Converter {
         cursor: SpanCursor {
             spans: &spans,
             pos: 0,
         },
-        lines: text.lines().collect(),
+        text: Arc::clone(&text),
+        offsets,
         title_decided: false,
         title: None,
     };
     let body = converter.convert_body(&file.stmts, true)?;
     Ok(SpiceFile {
+        source: text,
+        digest: None,
         title: converter.title,
         dialect: Dialect::from_kind(kind),
         subckts: body.subckts,
@@ -233,7 +317,9 @@ fn span_line(span: Option<(usize, usize)>) -> usize {
 }
 
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Consume the spans of a statement inside a skipped `.control` or
@@ -256,12 +342,20 @@ fn skip_stmt(stmt: &Stmt<'_>, cursor: &mut SpanCursor<'_>) {
 
 struct Converter<'a> {
     cursor: SpanCursor<'a>,
-    lines: Vec<&'a str>,
+    text: Arc<String>,
+    offsets: Vec<usize>,
     title_decided: bool,
     title: Option<String>,
 }
 
 impl Converter<'_> {
+    fn source(&self, start: usize, end: usize) -> SourceSlice {
+        SourceSlice {
+            text: Arc::clone(&self.text),
+            range: self.offsets[start]..self.offsets[end + 1],
+        }
+    }
+
     /// Decide the title from the first content statement. Returns `true`
     /// when that statement was consumed as the title (its span is eaten
     /// and no record is produced for it). Only meaningful at top level;
@@ -277,9 +371,7 @@ impl Converter<'_> {
         if start == usize::MAX {
             return false;
         }
-        let Some(first) = self.lines.get(start).copied() else {
-            return false;
-        };
+        let first = &self.text[self.offsets[start]..self.offsets[start + 1]];
         let trimmed = first.trim_start();
         let is_code = trimmed.starts_with('.')
             || trimmed.starts_with('*')
@@ -290,15 +382,12 @@ impl Converter<'_> {
             return false;
         }
         self.cursor.next();
-        let last = end.min(self.lines.len().saturating_sub(1));
         let mut parts: Vec<String> = Vec::new();
-        if start <= last {
-            for line in &self.lines[start..=last] {
-                let text = line.trim();
-                let text = text.strip_prefix('+').map_or(text, str::trim);
-                if !text.is_empty() {
-                    parts.push(text.to_string());
-                }
+        for line in physical_lines(&self.text[self.offsets[start]..self.offsets[end + 1]]) {
+            let text = line.trim();
+            let text = text.strip_prefix('+').map_or(text, str::trim);
+            if !text.is_empty() {
+                parts.push(text.to_string());
             }
         }
         let title = parts.join(" ");
@@ -334,17 +423,21 @@ impl Converter<'_> {
                     if top_level && self.try_take_title() {
                         continue;
                     }
-                    let line = span_line(self.cursor.next());
+                    let (start, end) = self.cursor.next().unwrap();
                     if !is_non_record_instance(inst) {
-                        out.instances.push(convert_instance(inst, line));
+                        out.instances.push(convert_instance(
+                            inst,
+                            start + 1,
+                            end + 1,
+                            self.source(start, end),
+                        ));
                     }
                 }
                 Stmt::Directive(dir) => {
                     if top_level && self.try_take_title() {
                         continue;
                     }
-                    let line = span_line(self.cursor.next());
-                    out.directives.push(convert_directive(dir, line));
+                    out.directives.push(self.take_directive(dir));
                     if dir.name.eq_ignore_ascii_case("control") {
                         skip_until = Some("endc");
                     } else if dir.name.eq_ignore_ascii_case("protect") {
@@ -412,8 +505,7 @@ impl Converter<'_> {
             }
             match stmt {
                 Stmt::Directive(dir) if dir.name.eq_ignore_ascii_case(end_name) => {
-                    let line = span_line(self.cursor.next());
-                    out.directives.push(convert_directive(dir, line));
+                    out.directives.push(self.take_directive(dir));
                     closed = true;
                 }
                 Stmt::Subckt(inner) => {
@@ -435,7 +527,12 @@ impl Converter<'_> {
             return Err(Error::Message(format!("empty .subckt name at line {line}")));
         }
         let body = self.convert_body(&sub.body, false)?;
-        self.cursor.next();
+        let (_, end) = self.cursor.next().unwrap();
+        let end_line = if end == usize::MAX {
+            self.offsets.len() - 1
+        } else {
+            end + 1
+        };
         Ok(SubcktData {
             name: sub.name.to_string(),
             ports: sub.ports.iter().map(|port| port.to_string()).collect(),
@@ -444,7 +541,21 @@ impl Converter<'_> {
             directives: body.directives,
             ends_name: sub.ends_name.as_ref().map(|name| name.to_string()),
             line,
+            end_line,
+            source: self.source(line - 1, end_line - 1),
         })
+    }
+
+    fn take_directive(&mut self, dir: &Directive<'_>) -> DirectiveData {
+        let (start, end) = self.cursor.next().unwrap();
+        DirectiveData {
+            name: dir.name.to_ascii_lowercase(),
+            args: dir.args.iter().map(|arg| arg.to_string()).collect(),
+            params: convert_params(&dir.params),
+            line: start + 1,
+            end_line: end + 1,
+            source: self.source(start, end),
+        }
     }
 }
 
@@ -468,7 +579,12 @@ fn clean_paren_tokens(tokens: &[String]) -> Vec<String> {
     out
 }
 
-fn convert_instance(inst: &Instance<'_>, line: usize) -> InstanceData {
+fn convert_instance(
+    inst: &Instance<'_>,
+    line: usize,
+    end_line: usize,
+    source: SourceSlice,
+) -> InstanceData {
     let had_paren_list = inst
         .positional
         .first()
@@ -506,15 +622,8 @@ fn convert_instance(inst: &Instance<'_>, line: usize) -> InstanceData {
         }),
         params: convert_params(&inst.params),
         line,
-    }
-}
-
-fn convert_directive(dir: &Directive<'_>, line: usize) -> DirectiveData {
-    DirectiveData {
-        name: dir.name.to_ascii_lowercase(),
-        args: dir.args.iter().map(|arg| arg.to_string()).collect(),
-        params: convert_params(&dir.params),
-        line,
+        end_line,
+        source,
     }
 }
 

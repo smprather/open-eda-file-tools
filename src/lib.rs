@@ -123,6 +123,7 @@ struct Document {
     power_supply: Option<PowerSupplyData>,
     /// Path the document was parsed from (None for synthetic documents).
     source_path: Option<String>,
+    digest: String,
     /// Byte length of the source, used to detect a changed file before writing.
     source_len: usize,
     /// FNV-1a hash of the source bytes.
@@ -1059,6 +1060,11 @@ impl Deref for TimingTable {
 }
 #[pymethods]
 impl Document {
+    #[getter]
+    fn digest(&self) -> &str {
+        &self.digest
+    }
+
     fn cells(&self) -> Vec<String> {
         self.cells.iter().map(|cell| cell.name.clone()).collect()
     }
@@ -3835,6 +3841,7 @@ impl From<liberty::Document> for Document {
             output_voltages: value.output_voltages,
             power_supply: value.power_supply,
             source_path: value.source_path,
+            digest: value.digest.expect("file parser must return a digest"),
             source_len: value.source_len,
             source_hash: value.source_hash,
             cell_spans: value.cell_spans,

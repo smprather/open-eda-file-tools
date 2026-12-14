@@ -2061,7 +2061,8 @@ library (ccs_parity) {
                 .parse_document()
                 .unwrap();
         let slice_doc =
-            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None).unwrap();
+            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None, None)
+                .unwrap();
 
         let s_arc = &stream_doc.cells[0].pins[0].timing_arcs[0];
         let f_arc = &slice_doc.cells[0].pins[0].timing_arcs[0];
@@ -2138,8 +2139,9 @@ library (ccs_parity) {
         assert!(lib.len() > PARALLEL_SCAN_MIN_BYTES);
 
         let bytes = lib.as_bytes();
-        let seq = super::super::parse_slice_document(bytes, None, false, false, None).unwrap();
-        let par = super::super::parse_slice_document(bytes, None, false, true, None).unwrap();
+        let seq =
+            super::super::parse_slice_document(bytes, None, false, false, None, None).unwrap();
+        let par = super::super::parse_slice_document(bytes, None, false, true, None, None).unwrap();
 
         assert_eq!(par.cells.len(), 350);
         assert_eq!(seq.cells.len(), 350);
@@ -2171,7 +2173,7 @@ library (ccs_parity) {
         // Empty-match filter must not loop or fail.
         let empty_filter = CellFilter::Names(["DOES_NOT_EXIST".to_string()].into_iter().collect());
         let filtered =
-            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None)
+            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None, None)
                 .unwrap();
         assert!(filtered.cells.is_empty());
 
@@ -2181,36 +2183,72 @@ library (ccs_parity) {
         let target = "cell (C0200) {";
         let idx = broken_syntax.find(target).unwrap();
         broken_syntax.replace_range(idx..idx + target.len(), "cell (C0200) { bad_tok ;");
-        let seq_err =
-            super::super::parse_slice_document(broken_syntax.as_bytes(), None, false, false, None)
-                .unwrap_err();
-        let par_err =
-            super::super::parse_slice_document(broken_syntax.as_bytes(), None, false, true, None)
-                .unwrap_err();
+        let seq_err = super::super::parse_slice_document(
+            broken_syntax.as_bytes(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let par_err = super::super::parse_slice_document(
+            broken_syntax.as_bytes(),
+            None,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
 
         // 2) Unterminated block comment mid-file
         let mut broken_comment = lib.clone();
         let idx = broken_comment.find(target).unwrap();
         broken_comment.replace_range(idx..idx + target.len(), "cell (C0200) { /* unterminated");
-        let seq_err =
-            super::super::parse_slice_document(broken_comment.as_bytes(), None, false, false, None)
-                .unwrap_err();
-        let par_err =
-            super::super::parse_slice_document(broken_comment.as_bytes(), None, false, true, None)
-                .unwrap_err();
+        let seq_err = super::super::parse_slice_document(
+            broken_comment.as_bytes(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let par_err = super::super::parse_slice_document(
+            broken_comment.as_bytes(),
+            None,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
 
         // 3) Extra '}' closing library early mid-file
         let mut broken_brace = lib.clone();
         let idx = broken_brace.find(target).unwrap();
         broken_brace.insert_str(idx, "}\n");
-        let seq_err =
-            super::super::parse_slice_document(broken_brace.as_bytes(), None, false, false, None)
-                .unwrap_err();
-        let par_err =
-            super::super::parse_slice_document(broken_brace.as_bytes(), None, false, true, None)
-                .unwrap_err();
+        let seq_err = super::super::parse_slice_document(
+            broken_brace.as_bytes(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let par_err = super::super::parse_slice_document(
+            broken_brace.as_bytes(),
+            None,
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
     }
 }

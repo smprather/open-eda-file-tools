@@ -1,7 +1,7 @@
 # SPICE Tools (`spice_tools` / `spice-tools`)
 
 `spice_tools` reads one plain or gzipped SPICE-family netlist
-(`.sp`, `.cdl`, `.net`, `.cir`) into a small structural model: title,
+(`.sp`, `.cdl`, `.net`, `.cir`, `.dspf`) into a small structural model: title,
 dialect, subcircuits with ports and default parameters, top-level
 instances, and directives. This is a deliberately small placeholder
 slice — enough to answer "what subcircuits and instances are in this
@@ -27,6 +27,8 @@ netlist = spice_tools.parse("design.sp", dialect="ngspice")
 
 netlist.title               # str | None
 netlist.dialect             # "hspice" | "ngspice" | "spectre" | "ltspice"
+netlist.digest              # blake3:<hex> of the original file bytes
+netlist.source              # complete decoded text, preserving line endings
 netlist.subckts()           # list[Subckt], file order, duplicates kept
 netlist.subckt("inv")       # ASCII case-insensitive; last wins; KeyError if absent
 netlist.instances()         # top-level instances only
@@ -40,6 +42,15 @@ order). `Instance` exposes `name`, `kind` (the uppercased first letter),
 `Directive` exposes `name` (without the dot), `args`, `params`, and
 `line`. `Param` exposes `name` and `value`. All values are strings
 exactly as written; nothing is evaluated.
+
+`Subckt`, `Instance`, and `Directive` expose `line`, `end_line`, and `source`.
+Both line numbers are 1-based and inclusive, and `source` is exactly
+`"".join(netlist.source.splitlines(keepends=True)[record.line - 1:record.end_line])`
+for each record. A subcircuit includes its `.ends` card or extends through
+EOF. Continuations, whitespace, comments inside a block, and missing final
+newlines are preserved. The reader decodes UTF-8 first and falls back to
+Latin-1 for the entire file. DSPF `*|` cards are retained as source comments.
+The digest includes the compressed bytes for gzip input.
 
 The plain-Rust API is `open_eda_file_tools_core::spice` with
 `parse(path, dialect)` and `parse_text(text, dialect)`.
@@ -88,7 +99,7 @@ way. Tokens the parser leaves valueless (flags) appear with an empty
   an unterminated `.subckt` in the block, parsing recovers after it.
 - `.protect` … `.unprotect` interiors are skipped the same way.
 - A top-level `.end` is kept as a directive and stops the file; content
-  after it is ignored.
+  after it remains available through `SpiceFile.source`.
 
 Nested `.subckt` inside a `.subckt` body is an error naming the nested
 subcircuit and its line. A duplicated subcircuit name is not diagnosed:
@@ -129,9 +140,9 @@ Every command accepts `--dialect auto|hspice|ngspice|spectre|ltspice`
 
 ## Errors
 
-An unreadable file raises `OSError`; an unknown dialect name,
-non-UTF-8 input, nested `.subckt`, empty `.subckt` name, or unterminated
-`.control`/`.protect` block raises `ValueError`;
+An unreadable file raises `OSError`. An unknown dialect name, nested
+`.subckt`, empty `.subckt` name, or unterminated `.control`/`.protect` block
+raises `ValueError`.
 `SpiceFile.subckt(name)` raises `KeyError` when absent. The CLI turns
 these into a one-line `Error:` message with exit code 1.
 

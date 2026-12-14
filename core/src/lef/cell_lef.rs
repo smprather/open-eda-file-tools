@@ -6,10 +6,9 @@
 //! never changes meaning based on a design's `UNITS DISTANCE MICRONS` value.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -184,6 +183,7 @@ pub struct SiteData {
 /// Cell macros and collected sites, layers, vias and rules from one or more LEF files.
 #[derive(Debug, Default)]
 pub struct LibraryData {
+    digests: BTreeMap<PathBuf, String>,
     macros: Vec<Arc<MacroData>>,
     macro_index: FastHashMap<String, usize>,
     pub(crate) duplicates: Vec<String>,
@@ -197,6 +197,11 @@ pub struct LibraryData {
 }
 
 impl LibraryData {
+    /// Content identities of the source files, keyed by the requested paths.
+    pub fn digests(&self) -> &BTreeMap<PathBuf, String> {
+        &self.digests
+    }
+
     /// Macros in first-seen order, with the last definition of each name.
     pub fn macros(&self) -> &[Arc<MacroData>] {
         &self.macros
@@ -755,11 +760,17 @@ pub fn parse_library(
         MacroMode::Dimensions
     };
     let mut library = LibraryData::default();
-    let files = parse_lef_files(paths, |path| parse_library_file(path, selection, mode));
+    let files = parse_lef_files(paths, |path| {
+        parse_metadata_file(path, mode, selection, false, false, false, collect_pins)
+    });
     let mut parsed_files = Vec::with_capacity(files.len());
     let mut total_macros = 0usize;
-    for file in files {
-        let macros = file?;
+    for (path, file) in paths.iter().zip(files) {
+        let (file, digest) = file?;
+        if let Some(digest) = digest {
+            library.digests.insert(path.clone(), digest);
+        }
+        let macros = file.macros;
         total_macros += macros.len();
         parsed_files.push(macros);
     }
@@ -793,14 +804,6 @@ fn parse_lef_files<T: Send>(
     }
 }
 
-fn parse_library_file(
-    path: &Path,
-    selection: Option<&HashSet<String>>,
-    mode: MacroMode,
-) -> LefResult<Vec<MacroData>> {
-    Ok(parse_metadata_file(path, mode, selection, false, false, false)?.macros)
-}
-
 #[derive(Default)]
 struct MetadataFile {
     macros: Vec<MacroData>,
@@ -821,54 +824,6 @@ impl MetadataFile {
 }
 
 const PARALLEL_LEF_MIN_BYTES: usize = 128 * 1024;
-const PREAD_LEF_MIN_BYTES: u64 = 4 * 1024 * 1024;
-const PREAD_LEF_CHUNK: usize = 1024 * 1024;
-
-/// Read a LEF file (plain, gzip, BGZF, or custom stream) into a contiguous
-/// byte buffer. Uses parallel `pread` for large local uncompressed files and
-/// `FastGzReader` / parallel `BgzfStreamReader` for `.lef.gz`.
-fn read_lef_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    if let Some(mut reader) = crate::input::open_custom(path)? {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        return Ok(buf);
-    }
-    let mut file = File::open(path)?;
-    let meta = file.metadata()?;
-    let mut magic = [0u8; 2];
-    let n = file.read(&mut magic)?;
-    if !crate::input::has_gzip_magic(&magic[..n]) && meta.is_file() {
-        let len = meta.len();
-        let mut buf = vec![0u8; len as usize];
-        #[cfg(unix)]
-        if len >= PREAD_LEF_MIN_BYTES && crate::threads::budget() > 1 {
-            use std::os::unix::fs::FileExt;
-            crate::threads::install(|| {
-                buf.par_chunks_mut(PREAD_LEF_CHUNK)
-                    .enumerate()
-                    .try_for_each(|(i, chunk)| {
-                        file.read_exact_at(chunk, (i * PREAD_LEF_CHUNK) as u64)
-                    })
-            })?;
-            return Ok(buf);
-        }
-        buf[..n].copy_from_slice(&magic[..n]);
-        if (n as u64) < len {
-            file.read_exact(&mut buf[n..])?;
-        }
-        return Ok(buf);
-    }
-    drop(file);
-    let mut reader = crate::input::open_file(path)?;
-    let hint = if meta.is_file() {
-        (meta.len() as usize).saturating_mul(4).min(256 << 20)
-    } else {
-        64 * 1024
-    };
-    let mut buf = Vec::with_capacity(hint);
-    reader.read_to_end(&mut buf)?;
-    Ok(buf)
-}
 
 fn find_macro_split_candidates(bytes: &[u8], start: usize, target_chunks: usize) -> Vec<usize> {
     let n = target_chunks.clamp(1, 64);
@@ -1035,9 +990,11 @@ fn parse_metadata_file(
     parse_sites: bool,
     parse_layers: bool,
     parse_vias: bool,
-) -> LefResult<MetadataFile> {
+    digest: bool,
+) -> LefResult<(MetadataFile, Option<String>)> {
+    let (bytes, stored_digest) =
+        crate::input::read_bytes(path, digest).map_err(|err| io_error(path, err))?;
     let parse = || {
-        let bytes = read_lef_bytes(path).map_err(LefError::Io)?;
         let budget = crate::threads::budget();
         if budget <= 1 || bytes.len() < PARALLEL_LEF_MIN_BYTES {
             let (file, _, _) = parse_top_level_chunk(
@@ -1166,7 +1123,13 @@ fn parse_metadata_file(
         }
         Ok(file)
     };
-    parse().map_err(|err| match err {
+    let result = if digest && stored_digest.is_none() {
+        crate::input::with_digest(&bytes, parse, || Ok(()))
+            .map(|(file, digest)| (file, Some(digest)))
+    } else {
+        parse().map(|file| (file, stored_digest))
+    };
+    result.map_err(|err| match err {
         LefError::Io(err) => io_error(path, err),
         err => err,
     })
@@ -2461,12 +2424,21 @@ fn parse_metadata_library(
 ) -> LefResult<LibraryData> {
     let mut library = LibraryData::default();
     let files = parse_lef_files(paths, |path| {
-        parse_metadata_file(path, mode, selection, parse_sites, parse_layers, parse_vias)
+        parse_metadata_file(
+            path,
+            mode,
+            selection,
+            parse_sites,
+            parse_layers,
+            parse_vias,
+            true,
+        )
     });
     let mut parsed_files = Vec::with_capacity(files.len());
     let mut total_macros = 0usize;
-    for file in files {
-        let file = file?;
+    for (path, file) in paths.iter().zip(files) {
+        let (file, digest) = file?;
+        library.digests.insert(path.clone(), digest.unwrap());
         total_macros += file.macros.len();
         parsed_files.push(file);
     }

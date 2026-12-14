@@ -65,6 +65,16 @@ impl SpiceInstance {
     fn line(&self) -> usize {
         self.0.line
     }
+
+    #[getter]
+    fn end_line(&self) -> usize {
+        self.0.end_line
+    }
+
+    #[getter]
+    fn source(&self) -> &str {
+        self.0.source()
+    }
 }
 
 #[pyclass(skip_from_py_object)]
@@ -90,6 +100,16 @@ impl SpiceDirective {
     #[getter]
     fn line(&self) -> usize {
         self.0.line
+    }
+
+    #[getter]
+    fn end_line(&self) -> usize {
+        self.0.end_line
+    }
+
+    #[getter]
+    fn source(&self) -> &str {
+        self.0.source()
     }
 }
 
@@ -140,6 +160,16 @@ impl SpiceSubckt {
     fn line(&self) -> usize {
         self.0.line
     }
+
+    #[getter]
+    fn end_line(&self) -> usize {
+        self.0.end_line
+    }
+
+    #[getter]
+    fn source(&self) -> &str {
+        self.0.source()
+    }
 }
 
 #[pyclass(skip_from_py_object)]
@@ -148,6 +178,19 @@ pub struct SpiceFile(spice::SpiceFile);
 
 #[pymethods]
 impl SpiceFile {
+    #[getter]
+    fn source(&self) -> &str {
+        self.0.source()
+    }
+
+    #[getter]
+    fn digest(&self) -> &str {
+        self.0
+            .digest
+            .as_deref()
+            .expect("file parser must return a digest")
+    }
+
     #[getter]
     fn title(&self) -> Option<&str> {
         self.0.title.as_deref()

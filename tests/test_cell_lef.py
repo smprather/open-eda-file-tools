@@ -1028,3 +1028,19 @@ def test_malformed_routing_rule_names_the_layer(tmp_path, rule, error):
     path = write_lef(tmp_path, "malformed.lef", f"LAYER Metal4 TYPE ROUTING ; {rule} END Metal4")
     with pytest.raises(ValueError, match=rf"malformed\.lef: LAYER Metal4 .*{error}"):
         parse_lef(path)
+
+
+
+def test_digests_cover_each_path_and_ignore_macro_selection(tmp_path):
+    tech = tmp_path / "tech.lef"
+    cells = tmp_path / "cells.lef.gz"
+    tech.write_bytes(b'VERSION 5.8 ;\nEND LIBRARY\n')
+    cells.write_bytes(bytes.fromhex(
+        "1f8b08000000000002ff0b730d0af6f4f75330d5b350b0e672f57351f0f1740a720c8ae4020070b042421a000000"
+    ))
+    expected = {
+        tech: "blake3:56d086b66161a80a79f59dca034eb0c6d766add609be9c71abdd949dd4c99ce9",
+        cells: "blake3:8ae17e93230de2e761f00f16202f7224d760422d455edac345fc38087f3ab118",
+    }
+    assert parse_lef([tech, cells]).digests == expected
+    assert parse_lef([str(tech), str(cells)], macros=[]).digests == expected

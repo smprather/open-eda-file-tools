@@ -265,3 +265,21 @@ def test_openlane_gcd_spef() -> None:
     assert nets[0].name == "A[0]"
     assert sum(net.total_cap for net in nets) == pytest.approx(1.0196748797)
     assert sum(net.res_count for net in nets) == 1235
+
+
+
+def test_digests_match_in_both_modes_and_include_all_gzip_members(tmp_path):
+    plain = tmp_path / "design.spef"
+    compressed = tmp_path / "design.spef.gz"
+    plain.write_bytes(b'*SPEF "IEEE 1481-1999"\n*DESIGN "tiny"\n*D_NET clk 0\n*END\n')
+    compressed.write_bytes(bytes.fromhex(
+        "1f8b08000000000002ffd30a0e70755350f2747575553034b130d435b4b4b454e2d272710df674f753502ac9ccab047101c5"
+        "b38148280000001f8b08000000000002ff8bf7730d5148cec95630e0d272f573e10200232bb29c10000000"
+    ))
+    for path, digest in [
+        (plain, "blake3:638409082f3cbfe289effaa0927a7110d5d8629e4de28a9a12ec49e64f9081a5"),
+        (compressed, "blake3:5fb688f51ed6ed5537154dd8ecd34e31cee4c2b6a85f26002e15f88199e7ec75"),
+    ]:
+        assert pex_tools.parse(path).digest == digest
+        assert pex_tools.parse(path, keep_entries=False).digest == digest
+        assert pex_tools.parse(path, keep_entries=False, mode="stream").digest == digest

@@ -279,6 +279,11 @@ pub struct PexFile(pex::PexFile);
 #[pymethods]
 impl PexFile {
     #[getter]
+    fn digest(&self) -> &str {
+        &self.0.digest
+    }
+
+    #[getter]
     fn header(&self) -> PexHeader {
         PexHeader(self.0.header.clone())
     }

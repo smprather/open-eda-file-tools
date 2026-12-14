@@ -21,6 +21,8 @@ jobs:
       CARGO_NET_OFFLINE: "true"
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Install Tcl 8.6 (sdc-tools)
         run: sudo apt-get update && sudo apt-get install -y tcl
@@ -34,11 +36,23 @@ jobs:
           uv sync --dev
           uv run maturin develop --release
 
-      - name: Rust workspace tests
+      - name: Test changed components
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: uv run python scripts/test_changed.py "$TEST_BASE"
+
+      - name: Rust workspace tests for release verification
+        if: github.event_name == 'workflow_dispatch'
         run: cargo test --workspace --offline --locked
 
-      - name: Test
+      - name: Python suite for release verification
+        if: github.event_name == 'workflow_dispatch'
         run: uv run pytest -q
+
+      - name: Liberty performance for release verification
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture
 
       - name: Lint
         run: uv run ruff check .

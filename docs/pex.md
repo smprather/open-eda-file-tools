@@ -46,6 +46,11 @@ for net in parsed.nets:
         print(cap.id, cap.node1, cap.node2, cap.value, cap.ext)
 ```
 
+`parsed.digest` contains `blake3:<hex>` for the whole file as stored on disk,
+including gzip framing. Both parse modes return the same digest regardless of
+whether they retain entries.
+
+
 ## Rust API
 
 The `open_eda_file_tools_core::pex` module accepts plain and gzipped SPEF and

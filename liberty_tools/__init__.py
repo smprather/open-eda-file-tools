@@ -73,6 +73,11 @@ class LibertyDocument:
         self._native = native
 
     @property
+    def digest(self) -> str:
+        """BLAKE3 digest of the file bytes as stored on disk."""
+        return self._native.digest
+
+    @property
     def library_name(self) -> str:
         """Name of the ``library`` group."""
         return self._native.library_name
