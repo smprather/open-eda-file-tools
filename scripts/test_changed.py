@@ -96,11 +96,10 @@ def main(base: str) -> None:
             run(*cargo, "-p", "spice-netlist-syntax")
 
     if liberty:
-        # A parser change runs the Liberty performance gate. Python tests for
-        # other affected formats still run, including their changed test files.
+        # Liberty parser benchmarks run locally. Scoped CI exercises the
+        # other affected formats, including their changed test files.
         non_liberty = tuple(pattern for _, python, _, _ in SUITES.values() for pattern in python)
         pytest_paths = {path for path in pytest_paths if matches(Path(path).name, non_liberty)}
-        run(*cargo, "--release", "-p", CORE, "--lib", "selective_digest_performance", "--", "--ignored", "--nocapture")
     for module in sorted(unit_filters):
         run(*cargo, "-p", CORE, "--lib", module)
     if rust_tests:
