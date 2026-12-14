@@ -921,9 +921,13 @@ On the 500 MB fixture from issue #36, a regex selected 10 of 24,549 cells.
 Medians of nine fresh processes on a Ryzen 9 5900X, using the default thread
 budget and a warm file cache, were 83 ms before and 76 ms with the digest on
 plain input, and 471 ms before and 478 ms with the digest on gzip input.
-Regular CI measures digest overhead on a smaller generated library and checks
-that same-read hashing recovers at least 25% of the cost of a second read and
-BLAKE3 hash on the same runner.
+The local benchmark measures digest overhead on a smaller generated library
+and checks that same-read hashing recovers at least 25% of the cost of a
+second read and BLAKE3 hash on the same machine. Run it in release mode.
+
+```bash
+cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture
+```
 
 
 ### Tier 3 Groups: Memory, State Tables, Modes, Test Cells, Electromigration

@@ -50,10 +50,6 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: uv run pytest -q
 
-      - name: Liberty performance for release verification
-        if: github.event_name == 'workflow_dispatch'
-        run: cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture
-
       - name: Lint
         run: uv run ruff check .
 

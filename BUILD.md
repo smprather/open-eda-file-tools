@@ -288,9 +288,18 @@ uv run pex-tools --help
 
 # Tests and static checks (whole project)
 uv run pytest -q                     # Python/CLI tests; perf tests skip without --runperf
-uv run pytest --runperf              # scale tests (minutes, generates a ~225 MB design)
 uv run ruff check . && uv run ty check
 cargo test && cargo fmt --all --check
+```
+
+Run performance benchmarks locally in a release build.
+
+```bash
+# DEF scale tests (minutes, generates a ~225 MB design)
+uv run pytest tests/test_perf.py --runperf
+
+# Liberty selective parsing and same-read digest
+cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture
 ```
 
 ## Documentation

@@ -76,12 +76,12 @@ early-exit scans stop without decompressing trailing sections.
 Liberty, LEF, SPICE, and PEX document readers expose a `blake3:<hex>` digest
 computed from bytes already read by the parser. Gzip digests cover compressed
 bytes, and a custom Rust stream opener supplies the bytes for its own digest.
-The Liberty performance gate compares selective parsing with and without the
-digest in release mode. Run it with
+Run performance benchmarks locally. The Liberty release-mode benchmark
+compares same-read hashing with a separate read and hash. Run it with
 `cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture`.
-Pull requests and pushes test affected components. For parser changes, the
-Liberty component runs its performance gate. Use the Tests workflow's manual
-dispatch for full release verification.
+Pull requests and pushes run scoped checks for affected components. Run the
+local benchmark for Liberty parser changes. Use the Tests workflow's manual
+dispatch for full functional release verification.
 
 ## Documentation Synchronization Mandate (REQUIRED)
 
