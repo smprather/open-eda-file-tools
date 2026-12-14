@@ -23,7 +23,6 @@
 //!    the RFC 1952 trailer — achieving total parse time at the raw single-stream
 //!    DEFLATE hardware speed limit.
 
-use std::collections::HashSet;
 use std::io;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
@@ -37,10 +36,10 @@ use super::simd_scan::{
     skip_braces_fast, skip_braces_with_progress,
 };
 use super::{
-    CellData, DeferredCell, Document, FNV_OFFSET, FNV_PRIME, ParseError, ParseLoadError,
-    ParseProgress, Parser, ProgressCursor, TemplateIndex, UnitContext, apply_units, is_symbol,
-    parse_deferred_cell, resolve_bus_types, resolve_bus_types_in, resolve_table_templates_indexed,
-    skip_ws_and_comments_slice,
+    CellData, CellFilter, DeferredCell, Document, FNV_OFFSET, FNV_PRIME, ParseError,
+    ParseLoadError, ParseProgress, Parser, ProgressCursor, TemplateIndex, UnitContext, apply_units,
+    is_symbol, parse_deferred_cell, resolve_bus_types, resolve_bus_types_in,
+    resolve_table_templates_indexed, skip_ws_and_comments_slice,
 };
 
 /// Minimum compressed `.lib.gz` size before engaging the overlapped pipeline.
@@ -709,7 +708,7 @@ fn find_semicolon_slice(buf: &[u8], mut pos: usize, limit: usize) -> Option<usiz
 /// streams, or non-standard layouts.
 pub(super) fn try_parse_gzip_pipelined(
     compressed: &[u8],
-    filter: Option<&HashSet<String>>,
+    filter: Option<&CellFilter>,
     skip_tables: bool,
     progress: Option<&ParseProgress>,
 ) -> Result<Option<Document>, ParseLoadError> {
@@ -1071,7 +1070,7 @@ pub(super) fn try_parse_gzip_pipelined(
                                         break;
                                     }
                                 };
-                                if filter.is_none_or(|f| f.contains(cell_name)) {
+                                if filter.is_none_or(|f| f.matches(cell_name)) {
                                     let name_owned = cell_name.to_owned();
                                     local_spans.push((name_owned.clone(), item_start, body_end));
                                     batch_cells.push(DeferredCell {
@@ -1468,7 +1467,7 @@ pub(super) fn try_parse_gzip_pipelined(
         late_slice.extend_from_slice(&late_tail);
         late_slice.extend_from_slice(b"\n}\n");
 
-        let late_doc = match Parser::from_slice(&late_slice, filter.cloned(), skip_tables)
+        let late_doc = match Parser::from_slice(&late_slice, filter, skip_tables)
             .and_then(|mut p| p.parse_document())
         {
             Ok(doc) => doc,
@@ -1763,9 +1762,9 @@ mod tests {
         assert!(rendered.contains("area : 77.5;"));
 
         // Cell filter & skip_tables parity
-        let mut filter = HashSet::new();
-        filter.insert("C0010".to_string());
-        filter.insert("C0250".to_string());
+        let filter = ["C0010".to_string(), "C0250".to_string()]
+            .into_iter()
+            .collect();
         let gz_filt =
             super::super::parse_file_document(gz_path.to_str().unwrap(), Some(filter), true)
                 .unwrap();
@@ -1773,6 +1772,16 @@ mod tests {
         assert_eq!(gz_filt.cells[0].name, "C0010");
         assert_eq!(gz_filt.cells[1].name, "C0250");
         assert!(gz_filt.cells[0].pins[0].timing_arcs[0].tables.is_empty());
+
+        let regex = CellFilter::regex(r"^(C0010|C0250|SCALED_X)$").unwrap();
+        let regex_doc = try_parse_gzip_pipelined(&compressed, Some(&regex), true, None)
+            .unwrap()
+            .expect("regex selection should use the gzip pipeline");
+        assert_eq!(regex_doc.cell_spans, gz_filt.cell_spans);
+        assert_eq!(regex_doc.cells.len(), 2);
+        assert!(regex_doc.cells[0].pins[0].timing_arcs[0].tables.is_empty());
+        assert_eq!(regex_doc.scaled_cells.len(), 1);
+        assert_eq!(regex_doc.scaled_cells[0].1.name, "SCALED_X");
 
         // Corrupted CRC32 trailer must fail with Io(InvalidData).
         let mut bad_crc = compressed.clone();

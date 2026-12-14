@@ -15,7 +15,7 @@ the input format or backend still use the filename to select the parser.
 
 | Task | Best Entry Point | Key Flag / Option | Output / Return |
 | --- | --- | --- | --- |
-| Parse full Liberty `.lib` / `.lib.gz` | `liberty_tools.parse_file(path, cells=...)` | `cells=["..."]` skips unselected cells at byte level | `LibertyDocument` |
+| Parse Liberty `.lib` / `.lib.gz` | `liberty_tools.parse_file(path)` | `cells=["..."]` or `cell_regex=r"..."` skips unselected cells at byte level | `LibertyDocument` |
 | Parse Liberty structure only (pins, `ff`/`latch`, arcs — no float tables) | `liberty_tools.parse_file(path, skip_tables=True)` | `skip_tables=True` skips table bodies | `LibertyDocument` (table lists empty) |
 | Lazy random-access cell lookup on huge `.lib` | `liberty_tools.LibraryIndex.open(path)` | `.cell(name)` parses one cell on demand | `LibraryIndex` |
 | Extract timing or switching-energy tables to Polars | `doc.to_polars(kind="timing" \| "power", **filters)` | `when="..."` uses Boolean implication | `polars.DataFrame` |
@@ -121,6 +121,8 @@ import liberty_tools as lt
 # Parse a .lib or .lib.gz file (parallelizes cell parsing above the size
 # threshold on the shared native thread pool, honoring set_threads/get_threads).
 # - cells=[...]: skip unselected cell bodies at parse time.
+# - cell_regex: Rust regex search on cell names in the same pass. Use ^ and $ to
+#   anchor. Invalid patterns and combinations with cells raise ValueError.
 # - skip_tables=True: byte-skip floating-point table bodies, including CCS power and
 #   LVF sigma tables, when only pins, directions, attributes, ff/latch, or
 #   timing-arc scalars are needed.
@@ -128,7 +130,9 @@ lt.parse_file(
     path: str | Path,
     cells: Sequence[str] | None = None,
     *,
+    cell_regex: str | None = None,
     skip_tables: bool = False,
+    progress: Callable[[int, int], object] | None = None,
 ) -> lt.LibertyDocument
 lt.set_threads(threads: int | None = None) -> None  # process-wide native CPU limit (None/0 = all CPUs)
 lt.get_threads() -> int

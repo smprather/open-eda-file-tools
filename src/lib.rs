@@ -3228,20 +3228,37 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false, *, progress=None))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, progress=None))]
 fn parse_file(
     py: Python<'_>,
     path: &str,
     cells: Option<Vec<String>>,
     skip_tables: bool,
+    cell_regex: Option<&str>,
     progress: Option<Py<PyAny>>,
 ) -> PyResult<Document> {
+    let regex = cell_regex
+        .map(|pattern| {
+            py.detach(|| CellFilter::regex(pattern)).map_err(|err| {
+                PyValueError::new_err(format!("invalid cell_regex {pattern:?}: {err}"))
+            })
+        })
+        .transpose()?;
+    let filter = match (cells, regex) {
+        (Some(_), Some(_)) => {
+            return Err(PyValueError::new_err(
+                "cells and cell_regex are mutually exclusive",
+            ));
+        }
+        (Some(names), None) => Some(CellFilter::Names(names.into_iter().collect())),
+        (None, regex) => regex,
+    };
     let path = path.to_string();
-    let filter = cells.map(|items| items.into_iter().collect::<HashSet<_>>());
     let Some(callback) = progress else {
         return py
             .detach(move || {
-                liberty::parse_file_document(&path, filter, skip_tables).map(Document::from)
+                liberty::parse_file_document_filtered(&path, filter.as_ref(), skip_tables, None)
+                    .map(Document::from)
             })
             .map_err(parse_load_error_to_py);
     };
@@ -3255,9 +3272,9 @@ fn parse_file(
             let (finished, result) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
-                let parsed = liberty::parse_file_document_with_progress(
+                let parsed = liberty::parse_file_document_filtered(
                     &path,
-                    filter,
+                    filter.as_ref(),
                     skip_tables,
                     Some(progress),
                 );

@@ -2424,6 +2424,7 @@ def parse_file(
     path: str | Path,
     cells: Sequence[str] | None = None,
     *,
+    cell_regex: str | None = None,
     skip_tables: bool = False,
     progress: Callable[[int, int], object] | None = None,
 ) -> LibertyDocument:
@@ -2437,6 +2438,10 @@ def parse_file(
         path: ``.lib`` or ``.lib.gz`` path.
         cells: Optional cell-name whitelist. Unselected cell bodies are skipped
             at parse time without materializing their contents.
+        cell_regex: Optional Rust regex searched within each cell name during
+            parsing. Use ``^`` and ``$`` to anchor a match. Scaled cells are
+            matched by base name. Invalid patterns and combinations with
+            ``cells`` raise ``ValueError`` before any file I/O.
         skip_tables: When ``True``, parses structure (cells, pins, timing arcs,
             scalar attributes, ``ff``/``latch`` groups) and skips all
             floating-point table bodies (``cell_rise``, ``cell_fall``,
@@ -2451,11 +2456,18 @@ def parse_file(
 
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
+        >>> buffers = parse_file("library.lib.gz", cell_regex=r"^(BUF|INV)_X\\d+$")
         >>> pins_only = parse_file("library.lib", skip_tables=True)
     """
     cell_list = list(cells) if cells is not None else None
     return LibertyDocument(
-        _native.parse_file(str(path), cells=cell_list, skip_tables=skip_tables, progress=progress)
+        _native.parse_file(
+            str(path),
+            cells=cell_list,
+            cell_regex=cell_regex,
+            skip_tables=skip_tables,
+            progress=progress,
+        )
     )
 
 

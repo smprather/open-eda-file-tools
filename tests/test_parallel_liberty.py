@@ -233,6 +233,75 @@ def test_parallel_and_single_threaded_parse_match(
     assert out_seq.read_text(encoding="utf-8") == out_par.read_text(encoding="utf-8")
 
 
+@pytest.fixture(scope="module", params=[".lib", ".lib.gz"])
+def regex_library(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest) -> Path:
+    text = _generate_library(6000).removesuffix("}\n") + (
+        '  scaled_cell ("CELL_0003", typ) { area : 2.5; }\n'
+        '  scaled_cell ("CELL_0004", typ) { area : 3.5; }\n'
+        "}\n"
+    )
+    # Unselected bodies should be skipped without parsing their contents.
+    text = text.replace("area : 1.000;", "area 1.000;", 1)
+    path = tmp_path_factory.mktemp("regex_library") / f"library{request.param}"
+    data = text.encode()
+    assert len(data) > 4 * 1024 * 1024
+    if request.param == ".lib.gz":
+        data = gzip.compress(data, compresslevel=1)
+        assert len(data) >= 128 * 1024
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.parametrize("thread_limit", [1, 4])
+@pytest.mark.parametrize("skip_tables", [False, True])
+def test_cell_regex_matches_equivalent_whitelist(
+    regex_library: Path, thread_limit: int, skip_tables: bool
+) -> None:
+    lt.set_threads(thread_limit)
+    expected = lt.parse_file(
+        regex_library, cells=["CELL_0003", "CELL_5111"], skip_tables=skip_tables
+    )
+    updates: list[tuple[int, int]] = []
+
+    def progress(done: int, total: int) -> None:
+        updates.append((done, total))
+
+    actual = lt.parse_file(
+        regex_library, cell_regex=r"(?:0{3}3|51{3})$", skip_tables=skip_tables, progress=progress
+    )
+    assert _snapshot(actual) == _snapshot(expected)
+    assert actual.to_string() == expected.to_string()
+    assert actual.scaled_cells() == [("typ", "CELL_0003")]
+    assert actual.scaled_cell("CELL_0003", "typ").area == 2.5
+    total = updates[0][1]
+    assert total > 0
+    assert updates[0] == (0, total)
+    assert updates[-1] == (total, total)
+
+
+def test_cell_regex_matching_nothing_keeps_library_metadata(regex_library: Path) -> None:
+    lt.set_threads(4)
+    expected = lt.parse_file(regex_library, cells=[])
+    actual = lt.parse_file(regex_library, cell_regex=r"^NOT_A_CELL$")
+    assert actual.cells() == []
+    assert actual.scaled_cells() == []
+    assert _snapshot(actual) == _snapshot(expected)
+    assert actual.get("delay_model") == "table_lookup"
+    assert actual.time_unit == "1ps"
+    assert actual.templates()
+
+
+def test_invalid_cell_regex_is_rejected_before_opening_file(tmp_path: Path) -> None:
+    pattern = "BAD_GROUP("
+    with pytest.raises(ValueError, match=r"BAD_GROUP\("):
+        lt.parse_file(tmp_path / "missing.lib", cell_regex=pattern)
+
+
+def test_cells_and_cell_regex_are_mutually_exclusive(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"cells.*cell_regex"):
+        lt.parse_file(tmp_path / "missing.lib", cells=[], cell_regex="BUF")
+
+
 @pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("thread_limit", [1, 4])
 @pytest.mark.parametrize("filtered", [False, True])

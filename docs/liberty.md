@@ -553,10 +553,20 @@ doc = lt.parse_file(
     cells=["and2d102srdh", "and2d12sr"],
 )
 
+buffers = lt.parse_file("library.lib.gz", cell_regex=r"^(BUF|INV)_X\d+$")
+
 # Skip timing, power, and CCSN table bodies when only pins,
 # directions, attributes, or ff/latch groups are needed:
 structural = lt.parse_file("generic80_ss_125c_1p116v_0p84v.lib", skip_tables=True)
 ```
+
+`cell_regex` uses [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax)
+and searches each cell name. Use `^` and `$` to match the entire name. The
+parser tests names as it reads the file and skips unselected cell bodies. This
+avoids a separate name-discovery pass and a second decompression for `.lib.gz`.
+An invalid pattern or a combination of `cells` and `cell_regex` raises
+`ValueError` before file I/O. A pattern that matches nothing produces a
+document with no cells and preserves the library metadata.
 
 Structural parsing preserves CCS `dynamic_current`, `switching_group`, and
 `pg_current` metadata, with empty power-vector lists. Selected-cell parsing
@@ -580,7 +590,7 @@ with cell filters, `skip_tables`, and either thread mode.
 ## Current API
 
 ```python
-lt.parse_file(path, cells=None, *, skip_tables=False, progress=None) -> LibertyDocument
+lt.parse_file(path, cells=None, *, cell_regex=None, skip_tables=False, progress=None) -> LibertyDocument
 lt.compare(a, b, *, cells=None, cell=None, interpolate=False) -> Comparison
 
 lt.UnitMismatch        # a table not compared: the unit dimension differs
@@ -932,8 +942,8 @@ typed `doc.voltage_maps()` list. `wire_load`, `wire_load_selection`,
 typed groups, also exposed through `LibraryIndex`. `doc.scaled_cells()` lists
 `(operating_condition, cell_name)` pairs for `scaled_cell` groups: scaled cells
 are parsed with the full cell parser but live outside `doc.cells()` and the
-table exports, so `timing_tables()` and `to_polars()` are unchanged. The
-`cells=[...]` filter selects scaled cells by their base cell name. All three
+table exports, so `timing_tables()` and `to_polars()` are unchanged. Both
+`cells` and `cell_regex` select scaled cells by their base cell name. All three
 parse paths (sequential, parallel, indexed header) expose the same library
 groups.
 

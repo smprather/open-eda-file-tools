@@ -6,7 +6,7 @@ define the public Liberty surface. The LEF and DEF native classes and functions
 are declared explicitly below.
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from os import PathLike
 from typing import Any, Literal, final
 
@@ -15,6 +15,14 @@ _Extrapolation = Literal["linear", "clamp", "error"]
 
 def _sequential_flags(path: str) -> list[tuple[str, bool]]: ...
 def _has_gzip_magic(prefix: bytes) -> bool: ...
+def parse_file(
+    path: str,
+    cells: Sequence[str] | None = None,
+    skip_tables: bool = False,
+    *,
+    cell_regex: str | None = None,
+    progress: Callable[[int, int], object] | None = None,
+) -> Document: ...
 
 @final
 class Document:

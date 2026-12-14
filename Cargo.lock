@@ -655,6 +655,7 @@ dependencies = [
  "memchr",
  "quine-mc_cluskey",
  "rayon",
+ "regex",
  "spice-netlist-syntax",
 ]
 

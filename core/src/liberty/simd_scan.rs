@@ -18,13 +18,11 @@
 //!   `&[u8]` inside `values(...)` / `index_1..3(...)` with zero `String`
 //!   allocations.
 
-use std::collections::HashSet;
-
 use rayon::prelude::*;
 
 use super::{
-    CcsVectorEntry, CcsVectorSet, DeferredCell, FNV_OFFSET, FNV_PRIME, ParseError, TimingTableData,
-    is_symbol, line_col_at, skip_ws_and_comments_slice,
+    CcsVectorEntry, CcsVectorSet, CellFilter, DeferredCell, FNV_OFFSET, FNV_PRIME, ParseError,
+    TimingTableData, is_symbol, line_col_at, skip_ws_and_comments_slice,
 };
 
 // ---------------------------------------------------------------------------
@@ -1644,7 +1642,7 @@ fn scan_cell_chunk(
     start: usize,
     chunk_end: usize,
     limit: usize,
-    filter: Option<&HashSet<String>>,
+    filter: Option<&CellFilter>,
     progress: Option<&super::ParseProgress>,
 ) -> ChunkScanResult {
     let mut cells = Vec::new();
@@ -1713,7 +1711,7 @@ fn scan_cell_chunk(
                 valid = false;
                 break;
             };
-            if filter.is_none_or(|f| f.contains(cell_name)) {
+            if filter.is_none_or(|f| f.matches(cell_name)) {
                 cells.push(DeferredCell {
                     name: cell_name.to_owned(),
                     item_start,
@@ -1755,7 +1753,7 @@ pub(super) fn parallel_scan_deferred_cells(
     full: &[u8],
     start_pos: usize,
     limit: usize,
-    filter: Option<&HashSet<String>>,
+    filter: Option<&CellFilter>,
     progress: Option<&super::ParseProgress>,
 ) -> (Vec<DeferredCell>, usize) {
     let remaining = limit.saturating_sub(start_pos);
@@ -2171,10 +2169,9 @@ library (ccs_parity) {
         }
 
         // Empty-match filter must not loop or fail.
-        let mut empty_filter = HashSet::new();
-        empty_filter.insert("DOES_NOT_EXIST".to_string());
+        let empty_filter = CellFilter::Names(["DOES_NOT_EXIST".to_string()].into_iter().collect());
         let filtered =
-            super::super::parse_slice_document(bytes, Some(empty_filter), false, true, None)
+            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None)
                 .unwrap();
         assert!(filtered.cells.is_empty());
 
