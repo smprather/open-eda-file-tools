@@ -1,5 +1,6 @@
 use flate2::write::GzEncoder;
 use rayon::prelude::*;
+use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -947,6 +948,25 @@ const PARALLEL_MIN_BYTES: usize = 64 * 1024;
 const PARALLEL_MIN_CELLS: usize = 2;
 
 #[doc(hidden)]
+pub enum CellFilter {
+    Names(HashSet<String>),
+    Regex(Regex),
+}
+
+impl CellFilter {
+    pub fn regex(pattern: &str) -> Result<Self, regex::Error> {
+        Regex::new(pattern).map(Self::Regex)
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Names(names) => names.contains(name),
+            Self::Regex(regex) => regex.is_match(name),
+        }
+    }
+}
+
+#[doc(hidden)]
 pub fn parse_file_document(
     path: &str,
     filter: Option<HashSet<String>>,
@@ -962,17 +982,28 @@ pub fn parse_file_document_with_progress(
     skip_tables: bool,
     progress: Option<&ParseProgress>,
 ) -> Result<Document, ParseLoadError> {
+    parse_file_document_filtered(
+        path,
+        filter.map(CellFilter::Names).as_ref(),
+        skip_tables,
+        progress,
+    )
+}
+
+#[doc(hidden)]
+pub fn parse_file_document_filtered(
+    path: &str,
+    filter: Option<&CellFilter>,
+    skip_tables: bool,
+    progress: Option<&ParseProgress>,
+) -> Result<Document, ParseLoadError> {
     let parallel = crate::threads::budget() > 1;
     let file_path = Path::new(path);
     let data = match read_file_classified(file_path, progress).map_err(ParseLoadError::Io)? {
         LoadedFile::Gzip(compressed) => {
             if parallel
-                && let Some(mut document) = gzip_pipe::try_parse_gzip_pipelined(
-                    &compressed,
-                    filter.as_ref(),
-                    skip_tables,
-                    progress,
-                )?
+                && let Some(mut document) =
+                    gzip_pipe::try_parse_gzip_pipelined(&compressed, filter, skip_tables, progress)?
             {
                 document.source_path = Some(path.to_string());
                 return Ok(document);
@@ -997,7 +1028,7 @@ pub fn parse_file_document_with_progress(
 
 fn parse_slice_document(
     data: &[u8],
-    filter: Option<HashSet<String>>,
+    filter: Option<&CellFilter>,
     skip_tables: bool,
     parallel: bool,
     progress: Option<&ParseProgress>,
@@ -3128,7 +3159,7 @@ pub(crate) struct LibraryUnits {
 pub(crate) struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Option<Token<'a>>,
-    cell_filter: Option<HashSet<String>>,
+    cell_filter: Option<&'a CellFilter>,
     /// Skip floating-point table bodies (`cell_rise`, power, CCSN) without
     /// materializing them. Structural metadata (pins, arcs, scalars) is kept.
     skip_tables: bool,
@@ -3198,7 +3229,7 @@ fn inherit_bus_pin_fields(
 impl<'a> Parser<'a> {
     pub fn new(
         reader: Box<dyn Read + 'a>,
-        cell_filter: Option<HashSet<String>>,
+        cell_filter: Option<&'a CellFilter>,
         skip_tables: bool,
     ) -> Result<Self, ParseError> {
         let mut parser = Self {
@@ -3218,7 +3249,7 @@ impl<'a> Parser<'a> {
 
     fn from_slice(
         data: &'a [u8],
-        cell_filter: Option<HashSet<String>>,
+        cell_filter: Option<&'a CellFilter>,
         skip_tables: bool,
     ) -> Result<Self, ParseError> {
         let mut parser = Self {
@@ -3418,7 +3449,7 @@ impl<'a> Parser<'a> {
                     full,
                     item_start,
                     limit,
-                    self.cell_filter.as_ref(),
+                    self.cell_filter,
                     self.lexer.progress.as_ref().map(|cursor| cursor.progress),
                 );
                 ParseProgress::check_parse(self.lexer.progress.as_ref().map(|c| c.progress))?;
@@ -3444,8 +3475,7 @@ impl<'a> Parser<'a> {
                             let cell_name = args.first().cloned().unwrap_or_default();
                             if self
                                 .cell_filter
-                                .as_ref()
-                                .map_or(true, |filter| filter.contains(&cell_name))
+                                .is_none_or(|filter| filter.matches(&cell_name))
                             {
                                 if self.deferred_cells.is_some() {
                                     let body_start = self.previous_end;
@@ -3479,8 +3509,7 @@ impl<'a> Parser<'a> {
                             let operating_condition = args.get(1).cloned().unwrap_or_default();
                             if self
                                 .cell_filter
-                                .as_ref()
-                                .map_or(true, |filter| filter.contains(&cell_name))
+                                .is_none_or(|filter| filter.matches(&cell_name))
                             {
                                 if self.deferred_scaled_cells.is_some() {
                                     let body_start = self.previous_end;
@@ -8504,8 +8533,8 @@ mod bus_bundle_tests {
 
         // The cell filter selects normal cells only; scaled cells of an
         // unselected name are excluded too.
-        let filter: std::collections::HashSet<String> = ["OTHER".to_string()].into_iter().collect();
-        let filtered = Parser::from_slice(text.as_bytes(), Some(filter), false)
+        let filter = CellFilter::Names(["OTHER".to_string()].into_iter().collect());
+        let filtered = Parser::from_slice(text.as_bytes(), Some(&filter), false)
             .unwrap()
             .parse_document()
             .unwrap();

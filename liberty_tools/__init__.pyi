@@ -841,6 +841,7 @@ def parse_file(
     path: str | Path,
     cells: Sequence[str] | None = None,
     *,
+    cell_regex: str | None = None,
     skip_tables: bool = False,
     progress: Callable[[int, int], object] | None = None,
 ) -> LibertyDocument: ...
