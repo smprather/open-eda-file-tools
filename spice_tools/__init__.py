@@ -185,6 +185,11 @@ class Subckt:
         return self._native.ends_name
 
     @property
+    def ends_line(self) -> int | None:
+        """1-based first line of the closing ``.ends`` card, if present."""
+        return self._native.ends_line
+
+    @property
     def line(self) -> int:
         """1-based line of the ``.subckt`` header."""
         return self._native.line

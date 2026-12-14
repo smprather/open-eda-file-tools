@@ -430,6 +430,7 @@ def test_source_spans_preserve_latin1_dspf_and_line_endings(tmp_path, compressed
     assert sub.ports == ["a", "y", "vss"]
     assert (top.line, top.end_line) == (3, 4)
     assert (sub.line, sub.end_line) == (5, 11)
+    assert sub.ends_line == 11
     assert (resistor.line, resistor.end_line) == (8, 9)
     assert (inside.line, inside.end_line) == (10, 10)
     lines = net.source.splitlines(keepends=True)
@@ -449,6 +450,7 @@ def test_unterminated_source_spans_to_eof_and_survives_parent(tmp_path):
     sub = spice_tools.parse(path).subckt("demo")
     assert sub.source == raw
     assert (sub.line, sub.end_line) == (1, 3)
+    assert sub.ends_line is None
     instance, = sub.instances()
     assert instance.source == "R1 a b 1k\u2028"
     assert (instance.line, instance.end_line) == (2, 2)

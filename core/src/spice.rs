@@ -106,9 +106,11 @@ pub struct SubcktData {
     pub directives: Vec<DirectiveData>,
     /// Name carried by a mismatching `.ends <name>` line, when present.
     pub ends_name: Option<String>,
+    /// 1-based first line of the closing `.ends` card, if present.
+    pub ends_line: Option<usize>,
     /// 1-based line of the `.subckt` header.
     pub line: usize,
-    /// 1-based line of `.ends`, or the final line if the block reaches EOF.
+    /// 1-based final line of the block, including any `.ends` continuation.
     pub end_line: usize,
     source: SourceSlice,
 }
@@ -527,11 +529,11 @@ impl Converter<'_> {
             return Err(Error::Message(format!("empty .subckt name at line {line}")));
         }
         let body = self.convert_body(&sub.body, false)?;
-        let (_, end) = self.cursor.next().unwrap();
-        let end_line = if end == usize::MAX {
-            self.offsets.len() - 1
+        let (start, end) = self.cursor.next().unwrap();
+        let (ends_line, end_line) = if start == usize::MAX {
+            (None, self.offsets.len() - 1)
         } else {
-            end + 1
+            (Some(start + 1), end + 1)
         };
         Ok(SubcktData {
             name: sub.name.to_string(),
@@ -540,6 +542,7 @@ impl Converter<'_> {
             instances: body.instances,
             directives: body.directives,
             ends_name: sub.ends_name.as_ref().map(|name| name.to_string()),
+            ends_line,
             line,
             end_line,
             source: self.source(line - 1, end_line - 1),

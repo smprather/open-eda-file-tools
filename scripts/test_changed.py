@@ -71,7 +71,12 @@ def main(base: str) -> None:
         ["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"],
         text=True,
     ).split("\0")
-    liberty = any(matches(path, LIBERTY_SOURCE) for path in changed)
+    # This binding stub is shared by all formats. Type checking covers its
+    # signatures, and affected parser paths select their own runtime suites.
+    liberty = any(
+        path != "liberty_tools/_native.pyi" and matches(path, LIBERTY_SOURCE)
+        for path in changed
+    )
     pytest_paths = {path for path in changed if matches(path, ("tests/test_*.py",)) and Path(path).is_file()}
     rust_tests = {
         Path(path).stem for path in changed

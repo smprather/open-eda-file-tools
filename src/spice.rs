@@ -157,6 +157,11 @@ impl SpiceSubckt {
     }
 
     #[getter]
+    fn ends_line(&self) -> Option<usize> {
+        self.0.ends_line
+    }
+
+    #[getter]
     fn line(&self) -> usize {
         self.0.line
     }

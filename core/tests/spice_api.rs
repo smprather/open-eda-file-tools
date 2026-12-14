@@ -57,6 +57,21 @@ fn keeps_mismatched_ends_name() {
 }
 
 #[test]
+fn distinguishes_ends_card_from_eof() {
+    let text = ".subckt a x y\nR1 x y 1\n.ends\n+ a\n.subckt b x y\nR2 x y 2";
+    let file = parse_text(text, None).unwrap();
+    let [closed, open] = file.subckts.as_slice() else {
+        panic!("expected both subcircuits");
+    };
+    assert_eq!((closed.ends_line, closed.end_line), (Some(3), 4));
+    assert_eq!((open.ends_line, open.end_line), (None, 6));
+    assert_eq!(
+        (closed.ends_name.as_deref(), open.ends_name.as_deref()),
+        (None, None)
+    );
+}
+
+#[test]
 fn title_continuation_stays_with_the_title() {
     let file = parse_text("RC low\n+ pass\n.subckt inv a y\n.ends\n", None).unwrap();
     assert_eq!(file.title.as_deref(), Some("RC low pass"));

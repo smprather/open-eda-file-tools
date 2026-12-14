@@ -1004,6 +1004,7 @@ sub.name -> str
 sub.ports -> list[str]
 sub.params -> list[spice_tools.Param]        # .subckt header defaults
 sub.ends_name -> str | None                  # set only on mismatching .ends <name>
+sub.ends_line -> int | None                  # first physical line of .ends, or None if missing
 sub.line -> int             # 1-based start line
 sub.end_line -> int         # 1-based inclusive end line
 sub.source -> str           # original decoded text for those lines
