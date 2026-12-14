@@ -34,12 +34,13 @@ use rayon::prelude::*;
 
 use super::simd_scan::{
     HASH_CHUNK_BYTES, hash_chunk_4lane, is_fast_ident_byte, scan_simple_token_fast,
-    skip_braces_fast,
+    skip_braces_fast, skip_braces_with_progress,
 };
 use super::{
-    CellData, DeferredCell, Document, FNV_OFFSET, FNV_PRIME, ParseError, ParseLoadError, Parser,
-    TemplateIndex, UnitContext, apply_units, is_symbol, parse_deferred_cell, resolve_bus_types,
-    resolve_bus_types_in, resolve_table_templates_indexed, skip_ws_and_comments_slice,
+    CellData, DeferredCell, Document, FNV_OFFSET, FNV_PRIME, ParseError, ParseLoadError,
+    ParseProgress, Parser, ProgressCursor, TemplateIndex, UnitContext, apply_units, is_symbol,
+    parse_deferred_cell, resolve_bus_types, resolve_bus_types_in, resolve_table_templates_indexed,
+    skip_ws_and_comments_slice,
 };
 
 /// Minimum compressed `.lib.gz` size before engaging the overlapped pipeline.
@@ -165,7 +166,12 @@ impl<'a> GzSliceStream<'a> {
         self.eof
     }
 
-    fn decompress_append(&mut self, out: &mut Vec<u8>, target_bytes: usize) -> io::Result<usize> {
+    fn decompress_append(
+        &mut self,
+        out: &mut Vec<u8>,
+        target_bytes: usize,
+        progress: Option<&ParseProgress>,
+    ) -> io::Result<usize> {
         if self.eof {
             return Ok(0);
         }
@@ -174,19 +180,32 @@ impl<'a> GzSliceStream<'a> {
         let goal_len = start_len + target_bytes;
 
         while out.len() < goal_len && !self.eof {
+            ParseProgress::check_io(progress)?;
             if out.len() == out.capacity() {
                 let extra = (goal_len - out.len()).max(64 * 1024);
                 out.reserve(extra);
             }
             let prev_in = self.decompressor.total_in();
             let prev_out = self.decompressor.total_out();
-            let status = self
-                .decompressor
-                .decompress_vec(&self.data[self.in_pos..], out, FlushDecompress::None)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let input = &self.data[self.in_pos..];
+            let status = if progress.is_some() {
+                let spare = out.spare_capacity_mut();
+                let len = spare.len().min(PRODUCER_STRIDE_BYTES);
+                self.decompressor
+                    .decompress_uninit(input, &mut spare[..len], FlushDecompress::None)
+            } else {
+                self.decompressor
+                    .decompress_vec(input, out, FlushDecompress::None)
+            }
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             let consumed = (self.decompressor.total_in() - prev_in) as usize;
             let produced = (self.decompressor.total_out() - prev_out) as usize;
             self.in_pos += consumed;
+            if let Some(p) = progress {
+                // SAFETY: decompress_uninit initialized exactly `produced` bytes.
+                unsafe { out.set_len(out.len() + produced) };
+                p.inflated.store(self.in_pos, Ordering::Relaxed);
+            }
 
             match status {
                 Status::Ok | Status::BufError => {
@@ -269,7 +288,10 @@ fn inflate_bgzf_block(
 /// decompress all blocks (in parallel across Rayon workers when
 /// `threads::budget() > 1`, or sequentially reusing one inflate state on 1T).
 /// Returns `None` if `compressed` is not a multi-block BGZF stream.
-fn try_decompress_bgzf(compressed: &[u8]) -> Option<io::Result<Vec<u8>>> {
+fn try_decompress_bgzf(
+    compressed: &[u8],
+    progress: Option<&ParseProgress>,
+) -> Option<io::Result<Vec<u8>>> {
     if compressed.len() < 28 {
         return None;
     }
@@ -286,6 +308,9 @@ fn try_decompress_bgzf(compressed: &[u8]) -> Option<io::Result<Vec<u8>>> {
     let mut total_out = 0usize;
 
     while pos < compressed.len() {
+        if let Err(err) = ParseProgress::check_io(progress) {
+            return Some(Err(err));
+        }
         if pos + 18 > compressed.len() {
             return None;
         }
@@ -349,27 +374,25 @@ fn try_decompress_bgzf(compressed: &[u8]) -> Option<io::Result<Vec<u8>>> {
         rem = tail;
     }
 
+    let inflate = |dec: &mut Decompress, (in_start, in_len, xlen, dst): (_, _, _, &mut [u8])| {
+        ParseProgress::check_io(progress)?;
+        inflate_bgzf_block(dec, &compressed[in_start..in_start + in_len], xlen, dst)?;
+        if let Some(p) = progress {
+            p.inflated.fetch_add(in_len, Ordering::Relaxed);
+        }
+        Ok(())
+    };
     let res: io::Result<()> = if crate::threads::budget() > 1 {
         crate::threads::install(|| {
-            tasks.into_par_iter().try_for_each_init(
-                || Decompress::new(false),
-                |dec, (in_start, in_len, xlen, dst)| {
-                    inflate_bgzf_block(dec, &compressed[in_start..in_start + in_len], xlen, dst)
-                },
-            )
+            tasks
+                .into_par_iter()
+                .try_for_each_init(|| Decompress::new(false), inflate)
         })
     } else {
         let mut dec = Decompress::new(false);
         tasks
             .into_iter()
-            .try_for_each(|(in_start, in_len, xlen, dst)| {
-                inflate_bgzf_block(
-                    &mut dec,
-                    &compressed[in_start..in_start + in_len],
-                    xlen,
-                    dst,
-                )
-            })
+            .try_for_each(|task| inflate(&mut dec, task))
     };
 
     Some(res.map(|()| out))
@@ -377,8 +400,15 @@ fn try_decompress_bgzf(compressed: &[u8]) -> Option<io::Result<Vec<u8>>> {
 
 /// Decompress an in-memory `.gz` slice (single-member, multi-member, or BGZF)
 /// with exact `ISIZE` preallocation and zero intermediate `BufReader` copies.
-pub(super) fn decompress_gzip_slice(compressed: &[u8]) -> io::Result<Vec<u8>> {
-    if let Some(res) = try_decompress_bgzf(compressed) {
+pub(super) fn decompress_gzip_slice(
+    compressed: &[u8],
+    progress: Option<&ParseProgress>,
+) -> io::Result<Vec<u8>> {
+    if let Some(p) = progress {
+        p.inflated.store(0, Ordering::Relaxed);
+        p.inflate_len.store(compressed.len(), Ordering::Relaxed);
+    }
+    if let Some(res) = try_decompress_bgzf(compressed, progress) {
         return res;
     }
 
@@ -414,7 +444,7 @@ pub(super) fn decompress_gzip_slice(compressed: &[u8]) -> io::Result<Vec<u8>> {
             .capacity()
             .saturating_sub(out.len())
             .max(2 * 1024 * 1024);
-        stream.decompress_append(&mut out, step)?;
+        stream.decompress_append(&mut out, step, progress)?;
     }
     Ok(out)
 }
@@ -681,6 +711,7 @@ pub(super) fn try_parse_gzip_pipelined(
     compressed: &[u8],
     filter: Option<&HashSet<String>>,
     skip_tables: bool,
+    progress: Option<&ParseProgress>,
 ) -> Result<Option<Document>, ParseLoadError> {
     if compressed.len() < PIPELINE_MIN_COMPRESSED_BYTES || crate::threads::budget() <= 1 {
         return Ok(None);
@@ -708,6 +739,10 @@ pub(super) fn try_parse_gzip_pipelined(
         .min(MAX_ISIZE_PREALLOC);
     if expected_isize == 0 || expected_isize > max_reasonable {
         return Ok(None);
+    }
+    if let Some(p) = progress {
+        p.inflate_len.store(expected_isize, Ordering::Relaxed);
+        p.source_len.store(expected_isize, Ordering::Relaxed);
     }
 
     let shared = SharedAppendBuf::with_capacity(expected_isize);
@@ -744,8 +779,9 @@ pub(super) fn try_parse_gzip_pipelined(
                 let wait_for_more = |prev_len: usize| -> (usize, bool) {
                     let mut spins = 0u32;
                     loop {
-                        let cur = ready_ref.load(Ordering::Acquire);
+                        // Once done is observed, ready must include the final bytes.
                         let is_done = done_ref.load(Ordering::Acquire);
+                        let cur = ready_ref.load(Ordering::Acquire);
                         if cur > prev_len || is_done {
                             return (cur, is_done);
                         }
@@ -877,6 +913,7 @@ pub(super) fn try_parse_gzip_pipelined(
                 // Phase 2: Stream-scan cells as the producer advances `ready`,
                 // dispatching completed batches straight to Rayon workers!
                 let mut pos = first_cell_pos;
+                let mut scan_progress = progress.map(|p| ProgressCursor::new(p, &p.scanned, 0));
                 let mut next_batch_id = 0usize;
                 let mut library_closed = false;
                 let mut local_spans: Vec<(String, usize, usize)> = Vec::new();
@@ -894,6 +931,9 @@ pub(super) fn try_parse_gzip_pipelined(
                         let mut batch_cells: Vec<DeferredCell> = Vec::new();
 
                         loop {
+                            if ParseProgress::is_cancelled(progress) {
+                                return;
+                            }
                             let next_pos = match skip_ws_and_comments_slice(buf, pos, cur_len) {
                                 Ok(p) => p,
                                 Err(_) => {
@@ -905,6 +945,11 @@ pub(super) fn try_parse_gzip_pipelined(
                                 }
                             };
                             pos = next_pos;
+                            if let Some(cursor) = scan_progress.as_mut()
+                                && cursor.checkpoint(pos).is_err()
+                            {
+                                return;
+                            }
                             if pos >= cur_len {
                                 break;
                             }
@@ -1010,7 +1055,13 @@ pub(super) fn try_parse_gzip_pipelined(
                                     return;
                                 }
                                 let body_start = before_brace + 1;
-                                let body_end = match skip_braces_fast(buf, body_start, cur_len, 1) {
+                                let body_end = match skip_braces_with_progress(
+                                    buf,
+                                    body_start,
+                                    cur_len,
+                                    1,
+                                    scan_progress.as_mut(),
+                                ) {
                                     Ok(end) => end,
                                     Err(_) => {
                                         if is_done {
@@ -1099,7 +1150,13 @@ pub(super) fn try_parse_gzip_pipelined(
                                             break;
                                         }
                                         if buf[after_pws] == b'{' {
-                                            match skip_braces_fast(buf, after_pws + 1, cur_len, 1) {
+                                            match skip_braces_with_progress(
+                                                buf,
+                                                after_pws + 1,
+                                                cur_len,
+                                                1,
+                                                scan_progress.as_mut(),
+                                            ) {
                                                 Ok(mut end) => {
                                                     if let Ok(sw) = skip_ws_and_comments_slice(
                                                         buf, end, cur_len,
@@ -1163,6 +1220,9 @@ pub(super) fn try_parse_gzip_pipelined(
                                 let batch_id = next_batch_id;
                                 next_batch_id += 1;
                                 parse_scope.spawn(move |_| {
+                                    if ParseProgress::is_cancelled(progress) {
+                                        return;
+                                    }
                                     // SAFETY: `safe_len` was published via `Acquire`.
                                     let data = unsafe { shared_ref.read_prefix(safe_len) };
                                     let parsed: Vec<Result<CellData, ParseError>> = sub
@@ -1176,6 +1236,7 @@ pub(super) fn try_parse_gzip_pipelined(
                                                 templates_ref,
                                                 template_axes_ref,
                                                 tmpl_idx_ref,
+                                                progress,
                                             )
                                         })
                                         .collect();
@@ -1214,6 +1275,11 @@ pub(super) fn try_parse_gzip_pipelined(
                 }
                 if producer_fallback_ref.load(Ordering::Acquire) {
                     consumer_aborted_ref.store(true, Ordering::Release);
+                    return;
+                }
+                if let Some(cursor) = scan_progress.as_mut()
+                    && cursor.publish(cur_len).is_err()
+                {
                     return;
                 }
                 dispatch_hash_and_crc(
@@ -1263,7 +1329,8 @@ pub(super) fn try_parse_gzip_pipelined(
             let mut written = 0usize;
 
             loop {
-                if consumer_aborted.load(Ordering::Relaxed) {
+                if consumer_aborted.load(Ordering::Relaxed) || ParseProgress::is_cancelled(progress)
+                {
                     break;
                 }
                 if written == shared.cap {
@@ -1286,6 +1353,9 @@ pub(super) fn try_parse_gzip_pipelined(
                         written += produced;
                         if produced > 0 {
                             ready.store(written, Ordering::Release);
+                            if let Some(p) = progress {
+                                p.inflated.store(written, Ordering::Relaxed);
+                            }
                         }
                         match status {
                             Status::StreamEnd => {
@@ -1323,6 +1393,8 @@ pub(super) fn try_parse_gzip_pipelined(
             done.store(true, Ordering::Release);
         });
     });
+
+    ParseProgress::check_io(progress).map_err(ParseLoadError::Io)?;
 
     if let Some(err) = producer_io_err.into_inner().unwrap() {
         return Err(ParseLoadError::Io(err));
@@ -1465,8 +1537,9 @@ pub(super) fn try_parse_gzip_pipelined(
             let all_templates = &document.templates;
             let all_axes = &document.template_axes;
             let new_index = TemplateIndex::new(all_templates);
-            crate::threads::install(|| {
-                document.cells.par_iter_mut().for_each(|cell| {
+            crate::threads::install(|| -> Result<(), ParseError> {
+                document.cells.par_iter_mut().try_for_each(|cell| {
+                    ParseProgress::check_parse(progress)?;
                     if units_changed {
                         apply_units(std::slice::from_mut(cell), new_units);
                     }
@@ -1478,17 +1551,24 @@ pub(super) fn try_parse_gzip_pipelined(
                             &new_index,
                         );
                     }
-                });
-                document.scaled_cells.par_iter_mut().for_each(|(_, cell)| {
-                    apply_units(std::slice::from_mut(cell), new_units);
-                    resolve_table_templates_indexed(
-                        std::slice::from_mut(cell),
-                        all_templates,
-                        all_axes,
-                        &new_index,
-                    );
-                });
-            });
+                    Ok::<(), ParseError>(())
+                })?;
+                document
+                    .scaled_cells
+                    .par_iter_mut()
+                    .try_for_each(|(_, cell)| {
+                        ParseProgress::check_parse(progress)?;
+                        apply_units(std::slice::from_mut(cell), new_units);
+                        resolve_table_templates_indexed(
+                            std::slice::from_mut(cell),
+                            all_templates,
+                            all_axes,
+                            &new_index,
+                        );
+                        Ok(())
+                    })
+            })
+            .map_err(ParseLoadError::Parse)?;
         }
     }
 
@@ -1601,10 +1681,12 @@ mod tests {
         let raw = build_realistic_test_lib(120);
         let bgzf = build_bgzf(raw.as_bytes(), 32_768);
 
-        let prev = crate::threads::get_threads();
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         for t in [1usize, 4usize] {
             crate::threads::set_threads(Some(t)).unwrap();
-            let decompressed = decompress_gzip_slice(&bgzf).unwrap();
+            let decompressed = decompress_gzip_slice(&bgzf, None).unwrap();
             assert_eq!(decompressed, raw.as_bytes());
         }
 
@@ -1612,10 +1694,10 @@ mod tests {
         let mut bad = bgzf.clone();
         let n = bad.len();
         bad[n - 6] ^= 0xff;
-        let err = decompress_gzip_slice(&bad).unwrap_err();
+        let err = decompress_gzip_slice(&bad, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let _ = crate::threads::set_threads(Some(prev));
+        crate::threads::set_threads(None).unwrap();
     }
 
     #[test]
@@ -1633,7 +1715,9 @@ mod tests {
             compressed.len()
         );
 
-        let prev = crate::threads::get_threads();
+        let _serial = crate::threads::TEST_LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         crate::threads::set_threads(Some(4)).unwrap();
 
         let tmp = std::env::temp_dir().join(format!("gzip_pipe_test_{}", std::process::id()));
@@ -1694,7 +1778,7 @@ mod tests {
         let mut bad_crc = compressed.clone();
         let clen = bad_crc.len();
         bad_crc[clen - 7] ^= 0x55;
-        let err = try_parse_gzip_pipelined(&bad_crc, None, false).unwrap_err();
+        let err = try_parse_gzip_pipelined(&bad_crc, None, false, None).unwrap_err();
         assert!(matches!(err, ParseLoadError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
 
         // Truncated streams must fail with an I/O error end-to-end.
@@ -1703,7 +1787,7 @@ mod tests {
         let err = super::super::parse_file_document(trunc_path.to_str().unwrap(), None, false)
             .unwrap_err();
         assert!(matches!(err, ParseLoadError::Io(_)));
-        assert!(decompress_gzip_slice(&compressed[..compressed.len() / 2]).is_err());
+        assert!(decompress_gzip_slice(&compressed[..compressed.len() / 2], None).is_err());
 
         // Mid-file syntax error must match uncompressed error line & column exactly.
         let mut broken = raw.clone();
@@ -1741,6 +1825,6 @@ mod tests {
         assert_eq!(multi_doc.source_hash, plain_doc.source_hash);
 
         let _ = std::fs::remove_dir_all(&tmp);
-        let _ = crate::threads::set_threads(Some(prev));
+        crate::threads::set_threads(None).unwrap();
     }
 }

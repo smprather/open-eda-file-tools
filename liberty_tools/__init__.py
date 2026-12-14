@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -2425,12 +2425,13 @@ def parse_file(
     cells: Sequence[str] | None = None,
     *,
     skip_tables: bool = False,
+    progress: Callable[[int, int], object] | None = None,
 ) -> LibertyDocument:
     """Parse a Liberty file into a :class:`LibertyDocument`.
 
     Large files parse cell bodies in parallel across the shared native thread
-    pool within the :func:`set_threads` CPU limit (``set_threads(1)`` runs
-    strictly single-threaded).
+    pool within the :func:`set_threads` CPU limit (``set_threads(1)`` uses
+    one native parser thread).
 
     Args:
         path: ``.lib`` or ``.lib.gz`` path.
@@ -2441,6 +2442,12 @@ def parse_file(
             floating-point table bodies (``cell_rise``, ``cell_fall``,
             transitions, constraints, internal power, CCSN waves, driver
             waveforms) at the byte level, leaving table lists empty.
+        progress: Optional ``progress(done, total)`` callback. Both arguments
+            are integer work units. ``total`` stays fixed, and ``done`` starts
+            at zero and reaches ``total`` on success. Intermediate updates are
+            at least 50 ms and one percentage point apart. The callback runs
+            on the calling thread with the GIL held. Its return value is ignored.
+            An exception cancels parsing and propagates to the caller.
 
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
@@ -2448,7 +2455,7 @@ def parse_file(
     """
     cell_list = list(cells) if cells is not None else None
     return LibertyDocument(
-        _native.parse_file(str(path), cells=cell_list, skip_tables=skip_tables)
+        _native.parse_file(str(path), cells=cell_list, skip_tables=skip_tables, progress=progress)
     )
 
 

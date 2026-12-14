@@ -545,6 +545,16 @@ pub(crate) fn skip_braces_fast(
     limit: usize,
     depth: usize,
 ) -> Result<usize, ParseError> {
+    skip_braces_with_progress(full, pos, limit, depth, None)
+}
+
+pub(super) fn skip_braces_with_progress(
+    full: &[u8],
+    pos: usize,
+    limit: usize,
+    depth: usize,
+    progress: Option<&mut super::ProgressCursor<'_>>,
+) -> Result<usize, ParseError> {
     #[cfg(target_arch = "x86_64")]
     {
         if limit.saturating_sub(pos) >= 128
@@ -552,10 +562,10 @@ pub(crate) fn skip_braces_fast(
             && std::is_x86_feature_detected!("pclmulqdq")
         {
             // SAFETY: runtime feature check above guarantees AVX2 + PCLMULQDQ.
-            return unsafe { skip_braces_avx2(full, pos, limit, depth) };
+            return unsafe { skip_braces_avx2(full, pos, limit, depth, progress) };
         }
     }
-    skip_braces_scalar(full, pos, limit, depth)
+    skip_braces_scalar(full, pos, limit, depth, progress)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -565,6 +575,7 @@ unsafe fn skip_braces_avx2(
     mut pos: usize,
     limit: usize,
     mut depth: usize,
+    mut progress: Option<&mut super::ProgressCursor<'_>>,
 ) -> Result<usize, ParseError> {
     use std::arch::x86_64::*;
 
@@ -584,6 +595,9 @@ unsafe fn skip_braces_avx2(
     let mut open_quote_pos: usize = pos;
 
     while depth > 0 && pos + 64 <= limit {
+        if let Some(cursor) = progress.as_deref_mut() {
+            cursor.checkpoint(pos)?;
+        }
         // SAFETY: loop condition guarantees `pos + 64 <= limit <= full.len()`.
         let (v0, v1) = unsafe {
             let ptr = full.as_ptr().add(pos);
@@ -721,7 +735,8 @@ unsafe fn skip_braces_avx2(
             pos -= 1;
         }
         let block_end = (pos + 64).min(limit);
-        let (new_pos, new_depth) = skip_braces_scalar_until(full, pos, limit, block_end, depth)?;
+        let (new_pos, new_depth) =
+            skip_braces_scalar_until(full, pos, limit, block_end, depth, progress.as_deref_mut())?;
         pos = new_pos;
         depth = new_depth;
         if depth == 0 {
@@ -752,7 +767,7 @@ unsafe fn skip_braces_avx2(
             pos -= 1;
         }
     }
-    skip_braces_scalar(full, pos, limit, depth)
+    skip_braces_scalar(full, pos, limit, depth, progress)
 }
 
 #[inline]
@@ -785,8 +800,12 @@ fn skip_braces_scalar_until(
     limit: usize,
     target: usize,
     mut depth: usize,
+    mut progress: Option<&mut super::ProgressCursor<'_>>,
 ) -> Result<(usize, usize), ParseError> {
     while depth > 0 && pos < target {
+        if let Some(cursor) = progress.as_deref_mut() {
+            cursor.checkpoint(pos)?;
+        }
         pos = skip_ws_and_comments_slice(full, pos, limit).map_err(|err_pos| {
             let (line, column) = line_col_at(full, err_pos);
             ParseError::new(line, column, "unterminated block comment")
@@ -848,13 +867,14 @@ fn skip_braces_scalar_until(
     Ok((pos, depth))
 }
 
-pub(crate) fn skip_braces_scalar(
+fn skip_braces_scalar(
     full: &[u8],
     pos: usize,
     limit: usize,
     depth: usize,
+    progress: Option<&mut super::ProgressCursor<'_>>,
 ) -> Result<usize, ParseError> {
-    let (end, rem) = skip_braces_scalar_until(full, pos, limit, limit, depth)?;
+    let (end, rem) = skip_braces_scalar_until(full, pos, limit, limit, depth, progress)?;
     if rem != 0 {
         let (line, column) = line_col_at(full, end);
         return Err(ParseError::new(
@@ -1625,12 +1645,17 @@ fn scan_cell_chunk(
     chunk_end: usize,
     limit: usize,
     filter: Option<&HashSet<String>>,
+    progress: Option<&super::ParseProgress>,
 ) -> ChunkScanResult {
     let mut cells = Vec::new();
     let mut pos = start;
     let mut valid = true;
+    let mut cursor = progress.map(|p| super::ProgressCursor::new(p, &p.scanned, start));
 
     loop {
+        if super::ParseProgress::is_cancelled(progress) {
+            break;
+        }
         let Ok(next_pos) = skip_ws_and_comments_slice(full, pos, limit) else {
             valid = false;
             break;
@@ -1680,7 +1705,9 @@ fn scan_cell_chunk(
                 break;
             }
             let body_start = before_brace + 1;
-            let Ok(body_end) = skip_braces_fast(full, body_start, limit, 1) else {
+            let Ok(body_end) =
+                skip_braces_with_progress(full, body_start, limit, 1, cursor.as_mut())
+            else {
                 // Leave `pos = item_start` so sequential parser re-parses and
                 // reports the exact ParseError with line/column.
                 valid = false;
@@ -1707,6 +1734,9 @@ fn scan_cell_chunk(
             break;
         }
     }
+    if let Some(cursor) = cursor.as_mut() {
+        let _ = cursor.publish(pos);
+    }
 
     ChunkScanResult {
         cells,
@@ -1726,12 +1756,13 @@ pub(super) fn parallel_scan_deferred_cells(
     start_pos: usize,
     limit: usize,
     filter: Option<&HashSet<String>>,
+    progress: Option<&super::ParseProgress>,
 ) -> (Vec<DeferredCell>, usize) {
     let remaining = limit.saturating_sub(start_pos);
     let max_chunks = crate::threads::budget().min(16);
     let n_chunks = (remaining / PARALLEL_SCAN_MIN_CHUNK).min(max_chunks);
     if n_chunks < 2 {
-        let res = scan_cell_chunk(full, start_pos, limit, limit, filter);
+        let res = scan_cell_chunk(full, start_pos, limit, limit, filter, progress);
         return (res.cells, res.end_pos);
     }
 
@@ -1753,7 +1784,7 @@ pub(super) fn parallel_scan_deferred_cells(
     let results: Vec<ChunkScanResult> = crate::threads::install(|| {
         (0..chunk_count)
             .into_par_iter()
-            .map(|k| scan_cell_chunk(full, splits[k], splits[k + 1], limit, filter))
+            .map(|k| scan_cell_chunk(full, splits[k], splits[k + 1], limit, filter, progress))
             .collect()
     });
 
@@ -1868,7 +1899,7 @@ mod tests {
         for pad in 0..130 {
             let mut buf = vec![b' '; pad];
             buf.extend_from_slice(body.as_bytes());
-            let scalar = skip_braces_scalar(&buf, 0, buf.len(), 1).unwrap();
+            let scalar = skip_braces_scalar(&buf, 0, buf.len(), 1, None).unwrap();
             let fast = skip_braces_fast(&buf, 0, buf.len(), 1).unwrap();
             assert_eq!(fast, scalar, "mismatch at padding {pad}");
             assert_eq!(&buf[fast..], b" trailing_after_cell");
@@ -1899,7 +1930,7 @@ mod tests {
             for pad in 0..70 {
                 let mut buf = vec![b' '; pad];
                 buf.extend_from_slice(body.as_bytes());
-                let scalar_err = skip_braces_scalar(&buf, 0, buf.len(), 1).unwrap_err();
+                let scalar_err = skip_braces_scalar(&buf, 0, buf.len(), 1, None).unwrap_err();
                 let fast_err = skip_braces_fast(&buf, 0, buf.len(), 1).unwrap_err();
                 assert_eq!(
                     fast_err.to_string(),
@@ -2032,7 +2063,7 @@ library (ccs_parity) {
                 .parse_document()
                 .unwrap();
         let slice_doc =
-            super::super::parse_slice_document(lib.as_bytes(), None, false, false).unwrap();
+            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None).unwrap();
 
         let s_arc = &stream_doc.cells[0].pins[0].timing_arcs[0];
         let f_arc = &slice_doc.cells[0].pins[0].timing_arcs[0];
@@ -2109,8 +2140,8 @@ library (ccs_parity) {
         assert!(lib.len() > PARALLEL_SCAN_MIN_BYTES);
 
         let bytes = lib.as_bytes();
-        let seq = super::super::parse_slice_document(bytes, None, false, false).unwrap();
-        let par = super::super::parse_slice_document(bytes, None, false, true).unwrap();
+        let seq = super::super::parse_slice_document(bytes, None, false, false, None).unwrap();
+        let par = super::super::parse_slice_document(bytes, None, false, true, None).unwrap();
 
         assert_eq!(par.cells.len(), 350);
         assert_eq!(seq.cells.len(), 350);
@@ -2143,7 +2174,8 @@ library (ccs_parity) {
         let mut empty_filter = HashSet::new();
         empty_filter.insert("DOES_NOT_EXIST".to_string());
         let filtered =
-            super::super::parse_slice_document(bytes, Some(empty_filter), false, true).unwrap();
+            super::super::parse_slice_document(bytes, Some(empty_filter), false, true, None)
+                .unwrap();
         assert!(filtered.cells.is_empty());
 
         // Error parity across seq and par:
@@ -2153,10 +2185,10 @@ library (ccs_parity) {
         let idx = broken_syntax.find(target).unwrap();
         broken_syntax.replace_range(idx..idx + target.len(), "cell (C0200) { bad_tok ;");
         let seq_err =
-            super::super::parse_slice_document(broken_syntax.as_bytes(), None, false, false)
+            super::super::parse_slice_document(broken_syntax.as_bytes(), None, false, false, None)
                 .unwrap_err();
         let par_err =
-            super::super::parse_slice_document(broken_syntax.as_bytes(), None, false, true)
+            super::super::parse_slice_document(broken_syntax.as_bytes(), None, false, true, None)
                 .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
 
@@ -2165,10 +2197,10 @@ library (ccs_parity) {
         let idx = broken_comment.find(target).unwrap();
         broken_comment.replace_range(idx..idx + target.len(), "cell (C0200) { /* unterminated");
         let seq_err =
-            super::super::parse_slice_document(broken_comment.as_bytes(), None, false, false)
+            super::super::parse_slice_document(broken_comment.as_bytes(), None, false, false, None)
                 .unwrap_err();
         let par_err =
-            super::super::parse_slice_document(broken_comment.as_bytes(), None, false, true)
+            super::super::parse_slice_document(broken_comment.as_bytes(), None, false, true, None)
                 .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
 
@@ -2177,10 +2209,10 @@ library (ccs_parity) {
         let idx = broken_brace.find(target).unwrap();
         broken_brace.insert_str(idx, "}\n");
         let seq_err =
-            super::super::parse_slice_document(broken_brace.as_bytes(), None, false, false)
+            super::super::parse_slice_document(broken_brace.as_bytes(), None, false, false, None)
                 .unwrap_err();
         let par_err =
-            super::super::parse_slice_document(broken_brace.as_bytes(), None, false, true)
+            super::super::parse_slice_document(broken_brace.as_bytes(), None, false, true, None)
                 .unwrap_err();
         assert_eq!(par_err.to_string(), seq_err.to_string());
     }

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import gzip
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import get_ident
+from time import monotonic
 from typing import Any
 
 import pytest
@@ -227,6 +231,102 @@ def test_parallel_and_single_threaded_parse_match(
     seq.write(out_seq)
     par.write(out_par)
     assert out_seq.read_text(encoding="utf-8") == out_par.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("thread_limit", [1, 4])
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("skip_tables", [False, True])
+def test_parse_progress_matches_regular_parse(
+    tmp_path: Path, compressed: bool, thread_limit: int, filtered: bool, skip_tables: bool
+) -> None:
+    text = _generate_library(6000 if compressed and thread_limit > 1 else 200)
+    if compressed:
+        path = tmp_path / "progress.lib.gz"
+        path.write_bytes(gzip.compress(text.encode()))
+    else:
+        path = tmp_path / "progress.lib"
+        path.write_text(text, encoding="utf-8")
+    lt.set_threads(thread_limit)
+    cells = ["EMPTY_CELL", "CELL_0003"] if filtered else None
+    expected = lt.parse_file(path, cells=cells, skip_tables=skip_tables)
+    updates: list[tuple[int, int]] = []
+
+    def progress(done: int, total: int) -> None:
+        updates.append((done, total))
+
+    actual = lt.parse_file(path, cells=cells, skip_tables=skip_tables, progress=progress)
+    total = updates[0][1]
+    assert total > 0
+    assert updates[0] == (0, total)
+    assert updates[-1] == (total, total)
+    assert all(type(done) is int and type(size) is int for done, size in updates)
+    assert all(0 <= done <= total and size == total for done, size in updates)
+    assert all(a[0] < b[0] for a, b in zip(updates, updates[1:]))
+    assert _snapshot(actual) == _snapshot(expected)
+    assert actual.to_string() == expected.to_string()
+
+
+def test_progress_throttle_on_large_library(tmp_path: Path) -> None:
+    path = tmp_path / "large.lib"
+    path.write_text(_generate_library(30_000), encoding="utf-8")
+    lt.set_threads(1)
+    updates: list[tuple[int, int, float]] = []
+    caller = get_ident()
+
+    def progress(done: int, total: int) -> None:
+        assert get_ident() == caller
+        updates.append((done, total, monotonic()))
+
+    lt.parse_file(path, progress=progress)
+    assert 2 < len(updates) <= 101
+    for (previous, _, prev_time), (done, total, now) in zip(updates, updates[1:-1]):
+        assert (done - previous) * 100 >= total
+        assert now - prev_time >= 0.045
+
+
+@pytest.mark.parametrize("thread_limit", [1, 4])
+def test_progress_exception_aborts_active_gzip_parse(tmp_path: Path, thread_limit: int) -> None:
+    path = tmp_path / "cancel.lib.gz"
+    path.write_bytes(gzip.compress(_generate_library(30_000).encode(), compresslevel=1))
+    lt.set_threads(thread_limit)
+
+    class Cancelled(Exception):
+        pass
+
+    error = Cancelled("cancelled by the caller")
+    updates: list[tuple[int, int]] = []
+
+    def cancel(done: int, total: int) -> None:
+        updates.append((done, total))
+        if done:
+            raise error
+
+    callback_ref = weakref.ref(cancel)
+    with pytest.raises(Cancelled) as exc:
+        lt.parse_file(path, progress=cancel)
+    assert exc.value is error
+    assert len(updates) == 2
+    assert 0 < updates[-1][0] < updates[-1][1]
+
+    # Drop traceback frames and ensure the native call retained no callback.
+    error.__traceback__ = None
+    del exc, cancel
+    gc.collect()
+    assert callback_ref() is None
+    assert lt.parse_file(path, cells=["CELL_0003"]).cells() == ["CELL_0003"]
+
+
+@pytest.mark.parametrize("thread_limit", [1, 4])
+def test_progress_handles_concatenated_gzip_members(tmp_path: Path, thread_limit: int) -> None:
+    text = _generate_library(300).encode()
+    midpoint = len(text) // 2
+    path = tmp_path / "multi.lib.gz"
+    path.write_bytes(gzip.compress(text[:midpoint]) + gzip.compress(text[midpoint:]))
+    lt.set_threads(thread_limit)
+    doc = lt.parse_file(path, progress=lambda _done, _total: None)
+    assert len(doc.cells()) == 301
+    assert doc.to_string().encode() == text
 
 
 def test_parallel_parse_error_parity(tmp_path: Path) -> None:
