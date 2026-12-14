@@ -253,11 +253,10 @@ def test_unknown_dialect_raises(tmp_path):
         spice_tools.parse(write_netlist(tmp_path), dialect="bogus")
 
 
-def test_non_utf8_raises_value_error(tmp_path):
+def test_non_utf8_uses_latin1(tmp_path):
     path = tmp_path / "bad.sp"
     path.write_bytes(b"\xff\xfe\x00bad")
-    with pytest.raises(ValueError):
-        spice_tools.parse(path)
+    assert spice_tools.parse(path).source == "ÿþ\x00bad"
 
 
 def test_missing_file_raises_oserror(tmp_path):
@@ -404,3 +403,52 @@ def test_spectre_paren_nodes_are_clean(tmp_path):
     assert device.nodes == ["d", "g", "s", "b"]
     assert device.positional == ["d", "g", "s", "b", "nch"]
     assert device.model_or_value == "nch"
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_source_spans_preserve_latin1_dspf_and_line_endings(tmp_path, compressed):
+    raw = (
+        b"*|DSPF 1.0\r\n"
+        b"* caf\xe9 \xb5m\r\n"
+        b'.include "common.lib"\r\n'
+        b"+ tt\r\n"
+        b".subckt inv a\r\n"
+        b"+ y vss\r\n"
+        b"*|NET y 0.1\r\n"
+        b"R1 y vss 1\r\n"
+        b"+ tc=0\r\n"
+        b'.include "cell.lib"\r\n'
+        b".ends inv"
+    )
+    path = tmp_path / "cell.dspf"
+    path.write_bytes(gzip.compress(raw) if compressed else raw)
+    net = spice_tools.parse(path)
+    assert net.source.encode("latin-1") == raw
+    top, = net.directives()
+    sub = net.subckt("inv")
+    resistor, inside = sub.statements()
+    assert sub.ports == ["a", "y", "vss"]
+    assert (top.line, top.end_line) == (3, 4)
+    assert (sub.line, sub.end_line) == (5, 11)
+    assert (resistor.line, resistor.end_line) == (8, 9)
+    assert (inside.line, inside.end_line) == (10, 10)
+    lines = net.source.splitlines(keepends=True)
+    for record in (top, sub, resistor, inside):
+        assert record.source == "".join(lines[record.line - 1:record.end_line])
+    assert "".join(lines[:top.line - 1]) + top.source + sub.source == net.source
+    if not compressed:
+        assert net.digest == "blake3:00cdbb239b4fc40b40f6f9adcf678bc6e506c458d79bc57326c07c3ff765c182"
+    else:
+        assert net.digest.startswith("blake3:")
+
+
+def test_unterminated_source_spans_to_eof_and_survives_parent(tmp_path):
+    path = tmp_path / "unfinished.sp"
+    raw = ".subckt demo a b\rR1 a b 1k\u2028* trailing comment"
+    path.write_text(raw, encoding="utf-8")
+    sub = spice_tools.parse(path).subckt("demo")
+    assert sub.source == raw
+    assert (sub.line, sub.end_line) == (1, 3)
+    instance, = sub.instances()
+    assert instance.source == "R1 a b 1k\u2028"
+    assert (instance.line, instance.end_line) == (2, 2)

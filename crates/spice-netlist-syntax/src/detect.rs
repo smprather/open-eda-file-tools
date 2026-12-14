@@ -70,7 +70,7 @@ pub fn score_dialect(input: &str) -> DialectScores {
     let mut parens = 0;
     let mut meas_refs = 0;
 
-    for raw in input.lines() {
+    for raw in crate::parser::physical_lines(input) {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('*') {
             continue;

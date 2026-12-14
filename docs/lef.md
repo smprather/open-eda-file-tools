@@ -32,6 +32,11 @@ for pin in macro.pins():
             print(polygon.layer, polygon.mask, polygon.bbox, polygon.points)
 ```
 
+`library.digests` maps each input `pathlib.Path` to its whole-file `blake3:<hex>`
+digest. The result uses the bytes as stored on disk, including gzip framing,
+and is independent of macro selection.
+
+
 ### Technology layers and vias
 
 Pass technology LEFs first to preserve their layer order. `macros=` filters

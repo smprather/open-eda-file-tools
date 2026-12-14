@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const GZIP_MAGIC: &[u8] = b"\x1f\x8b";
 const INPUT_BUFFER_SIZE: usize = 256 * 1024;
@@ -58,27 +58,169 @@ pub(crate) fn open_custom(path: &Path) -> io::Result<Option<Box<dyn BufRead + Se
 
 pub(crate) fn open_file(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
     let mut file = File::open(path)?;
+    let (header, length) = read_prefix(&mut file)?;
+    Ok(decode(file, &header[..length]))
+}
+
+fn read_prefix(mut reader: impl Read) -> io::Result<([u8; 18], usize)> {
     // Peek up to 18 bytes so we can detect gzip magic AND RFC 1952 BGZF framing
     // (`FEXTRA` subfield `BC`) without seeking.
     let mut header = [0u8; 18];
     let mut length = 0;
     while length < header.len() {
-        match file.read(&mut header[length..]) {
+        match reader.read(&mut header[length..]) {
             Ok(0) => break,
             Ok(count) => length += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     }
-    if has_gzip_magic(&header[..length]) {
-        if is_bgzf_header(&header[..length]) && crate::threads::budget() > 1 {
-            return Ok(Box::new(BgzfStreamReader::new(file, &header[..length])));
+    Ok((header, length))
+}
+
+fn decode(input: impl Read + Send + 'static, header: &[u8]) -> Box<dyn BufRead + Send> {
+    if has_gzip_magic(header) {
+        if is_bgzf_header(header) && crate::threads::budget() > 1 {
+            return Box::new(BgzfStreamReader::new(input, header));
         }
-        return Ok(Box::new(FastGzReader::new(file, &header[..length])));
+        return Box::new(FastGzReader::new(input, header));
     }
-    let reader = BufReader::with_capacity(INPUT_BUFFER_SIZE, file);
-    let input = Cursor::new(header).take(length as u64).chain(reader);
-    Ok(Box::new(input))
+    let mut prefix = [0; 18];
+    prefix[..header.len()].copy_from_slice(header);
+    let reader = BufReader::with_capacity(INPUT_BUFFER_SIZE, input);
+    Box::new(Cursor::new(prefix).take(header.len() as u64).chain(reader))
+}
+
+pub(crate) fn format_digest(hash: blake3::Hash) -> String {
+    format!("blake3:{}", hash.to_hex())
+}
+
+/// Compute the identity of a borrowed input buffer alongside work that uses
+/// the same bytes. Both jobs share the reader's Rayon budget.
+pub(crate) fn with_digest<T: Send, E: Send>(
+    bytes: &[u8],
+    parse: impl FnOnce() -> Result<T, E> + Send,
+    check: impl Fn() -> Result<(), E> + Send,
+) -> Result<(T, String), E> {
+    let parallel = bytes.len() >= 1024 * 1024 && crate::threads::budget() > 1;
+    let digest = move || {
+        let mut hasher = blake3::Hasher::new();
+        for chunk in bytes.chunks(8 * 1024 * 1024) {
+            check()?;
+            if parallel {
+                hasher.update_rayon(chunk);
+            } else {
+                hasher.update(chunk);
+            }
+        }
+        check()?;
+        Ok(format_digest(hasher.finalize()))
+    };
+    if parallel {
+        let (parsed, hash) = crate::threads::install(|| rayon::join(parse, digest));
+        Ok((parsed?, hash?))
+    } else {
+        Ok((parse()?, digest()?))
+    }
+}
+
+/// Hash streaming input below the decompressor. A second handle can finish
+/// reading the raw stream if the decoder stops after the last gzip member.
+#[derive(Clone)]
+pub(crate) struct DigestInput(Arc<Mutex<(Box<dyn Read + Send>, blake3::Hasher)>>);
+
+impl DigestInput {
+    fn new(reader: impl Read + Send + 'static, prefix: &[u8]) -> Self {
+        let mut digest = blake3::Hasher::new();
+        digest.update(prefix);
+        Self(Arc::new(Mutex::new((Box::new(reader), digest))))
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<String> {
+        io::copy(&mut self, &mut io::sink())?;
+        Ok(format_digest(self.0.lock().unwrap().1.finalize()))
+    }
+}
+
+impl Read for DigestInput {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let (reader, digest) = &mut *self.0.lock().unwrap();
+        let count = reader.read(bytes)?;
+        digest.update(&bytes[..count]);
+        Ok(count)
+    }
+}
+
+/// Open a decoded stream and track the identity of its original bytes.
+pub(crate) fn open_with_digest(path: &Path) -> io::Result<(Box<dyn BufRead + Send>, DigestInput)> {
+    if let Some(reader) = open_custom(path)? {
+        let input = DigestInput::new(reader, &[]);
+        return Ok((
+            Box::new(BufReader::with_capacity(INPUT_BUFFER_SIZE, input.clone())),
+            input,
+        ));
+    }
+    let mut file = File::open(path)?;
+    let (header, length) = read_prefix(&mut file)?;
+    let prefix = &header[..length];
+    let input = DigestInput::new(file, prefix);
+    Ok((decode(input.clone(), prefix), input))
+}
+
+/// Buffer a complete LEF or PEX input. For gzip, collect the digest as the
+/// decoder reads the compressed bytes. For plain/custom input the caller can
+/// hash the returned buffer in parallel with parsing it.
+pub(crate) fn read_bytes(path: &Path, digest: bool) -> io::Result<(Vec<u8>, Option<String>)> {
+    if let Some(mut reader) = open_custom(path)? {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        return Ok((bytes, None));
+    }
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let (header, length) = read_prefix(&mut file)?;
+    let prefix = &header[..length];
+    if has_gzip_magic(prefix) {
+        let mut bytes = Vec::with_capacity((meta.len() as usize).saturating_mul(4).min(256 << 20));
+        if digest {
+            let input = DigestInput::new(file, prefix);
+            decode(input.clone(), prefix).read_to_end(&mut bytes)?;
+            return Ok((bytes, Some(input.finish()?)));
+        }
+        decode(file, prefix).read_to_end(&mut bytes)?;
+        return Ok((bytes, None));
+    }
+
+    let file_len = if meta.is_file() {
+        meta.len() as usize
+    } else {
+        length
+    };
+    #[cfg(unix)]
+    if file_len >= 4 * 1024 * 1024 && crate::threads::budget() > 1 {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::FileExt;
+        const CHUNK: usize = 1024 * 1024;
+        let mut bytes = vec![0; file_len + 1];
+        bytes.truncate(file_len);
+        bytes[..length].copy_from_slice(prefix);
+        crate::threads::install(|| {
+            bytes
+                .par_chunks_mut(CHUNK)
+                .enumerate()
+                .try_for_each(|(i, chunk)| {
+                    let skip = if i == 0 { length } else { 0 };
+                    file.read_exact_at(&mut chunk[skip..], (i * CHUNK + skip) as u64)
+                })
+        })?;
+        file.seek(SeekFrom::Start(file_len as u64))?;
+        file.read_to_end(&mut bytes)?;
+        return Ok((bytes, None));
+    }
+    let mut bytes = Vec::with_capacity(file_len.saturating_add(1));
+    bytes.extend_from_slice(prefix);
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, None))
 }
 
 fn is_bgzf_header(hdr: &[u8]) -> bool {
@@ -97,8 +239,8 @@ fn is_bgzf_header(hdr: &[u8]) -> bool {
 /// `flate2::Decompress::new_gzip(15)` (`zlib-rs`). Avoids `BufReader::new`'s
 /// 8 KiB double-buffering and decompresses straight into large caller buffers
 /// (such as `Lexer`'s 1 MiB buffer) with zero extra copies.
-struct FastGzReader {
-    file: File,
+struct FastGzReader<R> {
+    file: R,
     in_buf: Vec<u8>,
     in_pos: usize,
     in_end: usize,
@@ -110,8 +252,8 @@ struct FastGzReader {
     done: bool,
 }
 
-impl FastGzReader {
-    fn new(file: File, prefix: &[u8]) -> Self {
+impl<R: Read> FastGzReader<R> {
+    fn new(file: R, prefix: &[u8]) -> Self {
         let mut in_buf = vec![0u8; GZ_IN_BUF_SIZE];
         in_buf[..prefix.len()].copy_from_slice(prefix);
         Self {
@@ -221,7 +363,7 @@ impl FastGzReader {
     }
 }
 
-impl Read for FastGzReader {
+impl<R: Read> Read for FastGzReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.out_pos < self.out_end {
             let avail = self.out_end - self.out_pos;
@@ -243,7 +385,7 @@ impl Read for FastGzReader {
     }
 }
 
-impl BufRead for FastGzReader {
+impl<R: Read> BufRead for FastGzReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.out_pos >= self.out_end {
             if self.out_buf.is_empty() {
@@ -272,25 +414,25 @@ impl BufRead for FastGzReader {
 /// (~4 MiB uncompressed) in parallel across Rayon workers, so early-exit scans
 /// (like `END COMPONENTS`) never decompress the rest of the file. Falls back
 /// transparently to `FastGzReader` if any block is not strict BGZF.
-struct BgzfStreamReader {
-    state: BgzfState,
+struct BgzfStreamReader<R> {
+    state: BgzfState<R>,
 }
 
-enum BgzfState {
+enum BgzfState<R> {
     Parallel {
-        file: File,
+        file: R,
         pending: Vec<u8>,
         eof: bool,
         out_buf: Vec<u8>,
         out_pos: usize,
         out_end: usize,
     },
-    Fallback(FastGzReader),
+    Fallback(FastGzReader<R>),
     Transitioning,
 }
 
-impl BgzfStreamReader {
-    fn new(file: File, prefix: &[u8]) -> Self {
+impl<R: Read> BgzfStreamReader<R> {
+    fn new(file: R, prefix: &[u8]) -> Self {
         let mut pending = Vec::with_capacity(2 * 1024 * 1024);
         pending.extend_from_slice(prefix);
         Self {
@@ -515,7 +657,7 @@ impl BgzfStreamReader {
     }
 }
 
-impl Read for BgzfStreamReader {
+impl<R: Read> Read for BgzfStreamReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let filled = self.fill_buf()?;
         let n = filled.len().min(buf.len());
@@ -525,7 +667,7 @@ impl Read for BgzfStreamReader {
     }
 }
 
-impl BufRead for BgzfStreamReader {
+impl<R: Read> BufRead for BgzfStreamReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         let needs_refill = matches!(
             &self.state,

@@ -8,6 +8,7 @@ are declared explicitly below.
 
 from collections.abc import Callable, Iterator, Sequence
 from os import PathLike
+from pathlib import Path
 from typing import Any, Literal, final
 
 _StrPath = str | PathLike[str]
@@ -26,6 +27,8 @@ def parse_file(
 
 @final
 class Document:
+    @property
+    def digest(self) -> str: ...
     @property
     def bus_naming_style(self) -> str: ...
     def bus_types(self) -> list[str]: ...
@@ -435,6 +438,8 @@ class LefVia:
 class LefLibrary:
     """Cell macros and technology definitions parsed from one or more LEF files."""
 
+    @property
+    def digests(self) -> dict[Path, str]: ...
     def macro_names(self) -> list[str]: ...
     def macros(self) -> list[LefMacro]: ...
     def macro(self, name: str) -> LefMacro: ...
@@ -678,6 +683,8 @@ class PexSummary:
 
 @final
 class PexFile:
+    @property
+    def digest(self) -> str: ...
     header: PexHeader
     nets: list[PexNet]
 
@@ -701,6 +708,10 @@ class SpiceInstance:
     nodes: list[str]
     model_or_value: str | None
     line: int
+    @property
+    def end_line(self) -> int: ...
+    @property
+    def source(self) -> str: ...
     def params(self) -> list[SpiceParam]: ...
 
 @final
@@ -708,6 +719,10 @@ class SpiceDirective:
     name: str
     args: list[str]
     line: int
+    @property
+    def end_line(self) -> int: ...
+    @property
+    def source(self) -> str: ...
     def params(self) -> list[SpiceParam]: ...
 
 @final
@@ -716,12 +731,20 @@ class SpiceSubckt:
     ports: list[str]
     ends_name: str | None
     line: int
+    @property
+    def end_line(self) -> int: ...
+    @property
+    def source(self) -> str: ...
     def params(self) -> list[SpiceParam]: ...
     def instances(self) -> list[SpiceInstance]: ...
     def directives(self) -> list[SpiceDirective]: ...
 
 @final
 class SpiceFile:
+    @property
+    def digest(self) -> str: ...
+    @property
+    def source(self) -> str: ...
     title: str | None
     dialect: str
     def subckts(self) -> list[SpiceSubckt]: ...

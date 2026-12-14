@@ -3,7 +3,7 @@
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -607,6 +607,11 @@ pub struct LefLibrary {
 
 #[pymethods]
 impl LefLibrary {
+    #[getter]
+    fn digests(&self) -> &BTreeMap<PathBuf, String> {
+        self.inner.digests()
+    }
+
     fn macro_names(&self) -> Vec<String> {
         self.inner
             .macros()

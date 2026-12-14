@@ -13,6 +13,8 @@ name = "open_eda_file_tools_core"
 crate-type = ["rlib"]
 
 [dependencies]
+# `pure` keeps the offline core build independent of a C toolchain.
+blake3 = { version = "=1.8.2", features = ["pure", "rayon"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hashbrown = { version = "0.17", default-features = false }
 memchr = "2.8"

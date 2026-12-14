@@ -15,8 +15,7 @@
 
 use memchr::memchr;
 use rayon::prelude::*;
-use std::fs::File;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead};
 use std::path::Path;
 
 use crate::Error;
@@ -125,6 +124,8 @@ pub struct PexSummary {
 /// Header and electrical nets in file order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PexFile {
+    /// BLAKE3 digest of the original file bytes, including any gzip framing.
+    pub digest: String,
     pub header: PexHeader,
     pub nets: Vec<PexNet>,
 }
@@ -391,58 +392,6 @@ fn resolve_name_bytes(token: &[u8], names: &impl NameLookup) -> String {
 
 fn path_io_error(path: &Path, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{}: {err}", path.display()))
-}
-
-const PREAD_PEX_MIN_BYTES: u64 = 4 * 1024 * 1024;
-const PREAD_PEX_CHUNK: usize = 1024 * 1024;
-
-/// Load a SPEF/DSPF file into a contiguous byte buffer, using parallel Unix
-/// `pread` for large uncompressed local files and `FastGzReader` / parallel
-/// `BgzfStreamReader` for gzipped inputs.
-fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let load = || -> io::Result<Vec<u8>> {
-        if let Some(mut reader) = crate::input::open_custom(path)? {
-            let mut data = Vec::new();
-            reader.read_to_end(&mut data)?;
-            return Ok(data);
-        }
-        let mut file = File::open(path)?;
-        let meta = file.metadata()?;
-        let mut magic = [0u8; 2];
-        let n = file.read(&mut magic)?;
-        if !crate::input::has_gzip_magic(&magic[..n]) && meta.is_file() {
-            let len = meta.len();
-            let mut data = vec![0u8; len as usize];
-            #[cfg(unix)]
-            if len >= PREAD_PEX_MIN_BYTES && crate::threads::budget() > 1 {
-                use std::os::unix::fs::FileExt;
-                crate::threads::install(|| {
-                    data.par_chunks_mut(PREAD_PEX_CHUNK)
-                        .enumerate()
-                        .try_for_each(|(i, chunk)| {
-                            file.read_exact_at(chunk, (i * PREAD_PEX_CHUNK) as u64)
-                        })
-                })?;
-                return Ok(data);
-            }
-            data[..n].copy_from_slice(&magic[..n]);
-            if (n as u64) < len {
-                file.read_exact(&mut data[n..])?;
-            }
-            return Ok(data);
-        }
-        drop(file);
-        let mut reader = crate::input::open_file(path)?;
-        let hint = if meta.is_file() {
-            (meta.len() as usize).saturating_mul(5).min(256 << 20)
-        } else {
-            64 * 1024
-        };
-        let mut data = Vec::with_capacity(hint);
-        reader.read_to_end(&mut data)?;
-        Ok(data)
-    };
-    load().map_err(|err| path_io_error(path, err))
 }
 
 #[inline]
@@ -1254,6 +1203,13 @@ fn find_last_net_start_after_zero(buf: &[u8]) -> Option<usize> {
 
 fn open_stream(path: &Path) -> Result<(PexHeader, OwnedNameMap, NetStream<'_>), Error> {
     let reader = crate::input::open(path).map_err(|err| path_io_error(path, err))?;
+    read_stream_header(path, reader)
+}
+
+fn read_stream_header(
+    path: &Path,
+    reader: Box<dyn BufRead + Send>,
+) -> Result<(PexHeader, OwnedNameMap, NetStream<'_>), Error> {
     let mut stream = NetStream {
         path,
         reader,
@@ -1273,26 +1229,14 @@ fn open_stream(path: &Path) -> Result<(PexHeader, OwnedNameMap, NetStream<'_>), 
     Ok((header, names, stream))
 }
 
-fn parse_nets<T: Send>(
-    path: &Path,
+fn parse_buffer<T: Send>(
+    data: &[u8],
     keep_entries: bool,
-    mode: SummaryMode,
     convert: impl Fn(ParsedNet) -> T + Sync,
 ) -> Result<(PexHeader, Vec<T>), Error> {
-    match mode {
-        SummaryMode::Parallel => {
-            let data = read_bytes(path)?;
-            let (header, names, first_net) = parse_header_borrowed(&data);
-            let results =
-                parse_slice_parallel(&data, first_net, &names, keep_entries, false, &convert)?;
-            Ok((header, results))
-        }
-        SummaryMode::Stream => {
-            let (header, names, stream) = open_stream(path)?;
-            let results = stream.read_nets(&names, keep_entries, &convert)?;
-            Ok((header, results))
-        }
-    }
+    let (header, names, first_net) = parse_header_borrowed(data);
+    let results = parse_slice_parallel(data, first_net, &names, keep_entries, false, &convert)?;
+    Ok((header, results))
 }
 
 /// Select how per-net summaries are read.
@@ -1319,19 +1263,32 @@ pub fn header(path: &Path) -> Result<PexHeader, Error> {
 /// resistor lists empty while retaining each net's capacitance totals.
 /// Use [`summaries`] to include per-net resistor counts and totals.
 pub fn parse(path: &Path, keep_entries: bool) -> Result<PexFile, Error> {
-    let (header, nets) = parse_nets(
-        path,
-        keep_entries,
-        SummaryMode::Parallel,
-        ParsedNet::into_net,
-    )?;
-    Ok(PexFile { header, nets })
+    let (data, stored_digest) =
+        crate::input::read_bytes(path, true).map_err(|err| path_io_error(path, err))?;
+    let parse = || parse_buffer(&data, keep_entries, ParsedNet::into_net);
+    let ((header, nets), digest) = match stored_digest {
+        Some(digest) => (parse()?, digest),
+        None => crate::input::with_digest(&data, parse, || Ok(()))?,
+    };
+    Ok(PexFile {
+        header,
+        nets,
+        digest,
+    })
 }
 
 /// Read a file with entries omitted, buffering bounded net batches at a time.
 pub fn parse_streaming(path: &Path) -> Result<PexFile, Error> {
-    let (header, nets) = parse_nets(path, false, SummaryMode::Stream, ParsedNet::into_net)?;
-    Ok(PexFile { header, nets })
+    let (reader, input) =
+        crate::input::open_with_digest(path).map_err(|err| path_io_error(path, err))?;
+    let (header, names, stream) = read_stream_header(path, reader)?;
+    let nets = stream.read_nets(&names, false, &ParsedNet::into_net)?;
+    let digest = input.finish().map_err(|err| path_io_error(path, err))?;
+    Ok(PexFile {
+        header,
+        nets,
+        digest,
+    })
 }
 
 /// Read per-net electrical RC totals in file order without retaining entries.
@@ -1346,7 +1303,18 @@ pub fn summaries_with_header(
     path: &Path,
     mode: SummaryMode,
 ) -> Result<(PexHeader, Vec<PexSummary>), Error> {
-    parse_nets(path, false, mode, |net| net.summary)
+    match mode {
+        SummaryMode::Parallel => {
+            let (data, _) =
+                crate::input::read_bytes(path, false).map_err(|err| path_io_error(path, err))?;
+            parse_buffer(&data, false, |net| net.summary)
+        }
+        SummaryMode::Stream => {
+            let (header, names, stream) = open_stream(path)?;
+            let results = stream.read_nets(&names, false, &|net| net.summary)?;
+            Ok((header, results))
+        }
+    }
 }
 
 /// Bin each electrical net by its declared total capacitance.

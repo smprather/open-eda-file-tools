@@ -113,7 +113,8 @@ pub fn logical_line_spans<'a>(
 ) -> Vec<(usize, usize, Cow<'a, str>)> {
     let mut out: Vec<(usize, usize, Cow<'a, str>)> = Vec::new();
     let cont = dialect.continuation_char();
-    for (lineno, raw) in input.lines().enumerate() {
+    for (lineno, line) in physical_lines(input).enumerate() {
+        let raw = line.trim_end_matches(LINE_ENDINGS);
         let trimmed = raw.trim_start();
         if trimmed.starts_with(cont) && !dialect.is_comment_line(trimmed) {
             let rest = trimmed[1..].trim();
@@ -147,6 +148,28 @@ pub fn logical_line_spans<'a>(
         }
     }
     out
+}
+
+const LINE_ENDINGS: [char; 10] = [
+    '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
+/// Physical source lines, including their original line endings. The boundaries
+/// match Python's `str.splitlines(keepends=True)`.
+pub fn physical_lines(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if input.is_empty() {
+            return None;
+        }
+        let end = match input.match_indices(LINE_ENDINGS).next() {
+            Some((index, "\r")) if input.as_bytes().get(index + 1) == Some(&b'\n') => index + 2,
+            Some((index, separator)) => index + separator.len(),
+            None => input.len(),
+        };
+        let (line, rest) = input.split_at(end);
+        input = rest;
+        Some(line)
+    })
 }
 
 /// All `.subckt NAME` definitions in the file as `(name, 0-based start line)`.

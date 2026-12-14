@@ -912,6 +912,18 @@ table.value_at(row, col, depth=None)
 table.to_polars()
 ```
 
+`doc.digest` is `blake3:<hex>` for the whole file as stored on disk. For gzip
+input it covers the compressed bytes. Cell selection, table skipping, progress
+callbacks, and thread limits leave the digest unchanged. The parser computes
+it from the same file read.
+
+On the 500 MB fixture from issue #36, a regex selected 10 of 24,549 cells.
+Medians of nine fresh processes on a Ryzen 9 5900X, using the default thread
+budget and a warm file cache, were 83 ms before and 76 ms with the digest on
+plain input, and 471 ms before and 478 ms with the digest on gzip input.
+Regular CI measures the digest overhead on a smaller generated library.
+
+
 ### Tier 3 Groups: Memory, State Tables, Modes, Test Cells, Electromigration
 
 `cell.memory()` returns the cell `memory` group (`type`, `address_width`,

@@ -105,6 +105,16 @@ class Instance:
         """1-based line of the card's first physical line."""
         return self._native.line
 
+    @property
+    def end_line(self) -> int:
+        """1-based line of the record's last physical line."""
+        return self._native.end_line
+
+    @property
+    def source(self) -> str:
+        """Verbatim decoded record text, including its line endings."""
+        return self._native.source
+
     def __repr__(self) -> str:
         return f"Instance({self.name!r}, line={self.line})"
 
@@ -133,6 +143,16 @@ class Directive:
     @property
     def line(self) -> int:
         return self._native.line
+
+    @property
+    def end_line(self) -> int:
+        """1-based line of the record's last physical line."""
+        return self._native.end_line
+
+    @property
+    def source(self) -> str:
+        """Verbatim decoded record text, including its line endings."""
+        return self._native.source
 
     def __repr__(self) -> str:
         return f"Directive({self.name!r}, line={self.line})"
@@ -169,6 +189,16 @@ class Subckt:
         """1-based line of the ``.subckt`` header."""
         return self._native.line
 
+    @property
+    def end_line(self) -> int:
+        """1-based line of the record's last physical line."""
+        return self._native.end_line
+
+    @property
+    def source(self) -> str:
+        """Verbatim decoded record text, including its line endings."""
+        return self._native.source
+
     def instances(self) -> list[Instance]:
         """Instances directly in the body, in file order."""
         return [Instance(inst) for inst in self._native.instances()]
@@ -194,6 +224,16 @@ class SpiceFile:
 
     def __init__(self, native: _NativeSpiceFile) -> None:
         self._native = native
+
+    @property
+    def source(self) -> str:
+        """The complete decoded input, with its original line endings."""
+        return self._native.source
+
+    @property
+    def digest(self) -> str:
+        """BLAKE3 digest of the file bytes as stored on disk."""
+        return self._native.digest
 
     @property
     def title(self) -> str | None:
@@ -239,7 +279,7 @@ def parse(path: _StrPath, dialect: str = "auto") -> SpiceFile:
     """Parse a plain or gzipped SPICE-family netlist file.
 
     Args:
-        path: Path to ``.sp``, ``.cdl``, ``.net``, or ``.cir`` (plain/gzip).
+        path: Path to ``.sp``, ``.cdl``, ``.net``, ``.cir``, or ``.dspf`` (plain/gzip).
         dialect: ``"auto"`` (detect), ``"hspice"``, ``"ngspice"``,
             ``"spectre"``, or ``"ltspice"``.
 
@@ -248,6 +288,7 @@ def parse(path: _StrPath, dialect: str = "auto") -> SpiceFile:
     ``.control``/``.endc`` and ``.protect``/``.unprotect`` interiors are
     skipped, and a top-level ``.end`` stops the file. Raises ``OSError``
     for an unreadable file and ``ValueError`` for an unknown dialect.
+    Input is decoded as UTF-8, or entirely as Latin-1 if UTF-8 decoding fails.
     """
     native_dialect = None if _ascii_lower(dialect) == "auto" else dialect
     return SpiceFile(_parse_spice(path, native_dialect))
