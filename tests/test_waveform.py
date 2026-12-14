@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from click import unstyle
 from click.testing import CliRunner
 
 import waveform_tools
@@ -414,7 +415,7 @@ def test_cli_plot_selection(tmp_path):
     runner = CliRunner()
     result = runner.invoke(main, ["variables", str(path)])
     assert result.exit_code != 0
-    assert "use --plot" in result.output
+    assert "use --plot" in unstyle(result.output)
     result = runner.invoke(main, ["variables", str(path), "--plot", "1"])
     assert result.exit_code == 0, result.output
     assert "frequency" not in result.output
