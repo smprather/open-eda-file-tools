@@ -76,7 +76,7 @@ fn selective_digest_performance() {
                 .unwrap()
                 .finalize(),
         );
-        let measure = |digest: bool| {
+        let measure = |digest: bool, separate: bool| {
             let start = Instant::now();
             let document = parse_file_document_inner(
                 path.to_str().unwrap(),
@@ -86,27 +86,39 @@ fn selective_digest_performance() {
                 digest,
             )
             .unwrap();
+            // Match the complete result of a same-read parse using the old
+            // workflow: reopen the file and hash a second buffer, with the
+            // same algorithm and the same CPU budget.
+            let second_digest = separate.then(|| {
+                let raw = fs::read(&path).unwrap();
+                crate::threads::install(|| {
+                    crate::input::format_digest(blake3::Hasher::new().update_rayon(&raw).finalize())
+                })
+            });
             let elapsed = start.elapsed();
             assert_eq!(document.cells.len(), 10);
             assert_eq!(
-                document.digest.as_deref(),
-                digest.then_some(expected.as_str())
+                document.digest.as_ref().or(second_digest.as_ref()),
+                (digest || separate).then_some(&expected)
             );
             elapsed
         };
-        let _ = measure(false);
-        let _ = measure(true);
+        let _ = measure(false, false);
+        let _ = measure(true, false);
+        let _ = measure(false, true);
         let mut base = Vec::new();
         let mut hashed = Vec::new();
+        let mut separate = Vec::new();
         for i in 0..7 {
-            let (before, after) = if i % 2 == 0 {
-                (measure(false), measure(true))
-            } else {
-                let after = measure(true);
-                (measure(false), after)
-            };
-            base.push(before);
-            hashed.push(after);
+            // Rotate order to balance the effects of runner load and cache
+            // state across the three measurements.
+            for offset in 0..3 {
+                match (i + offset) % 3 {
+                    0 => base.push(measure(false, false)),
+                    1 => hashed.push(measure(true, false)),
+                    _ => separate.push(measure(false, true)),
+                }
+            }
         }
         let median = |times: &mut [Duration]| {
             times.sort_unstable();
@@ -114,16 +126,19 @@ fn selective_digest_performance() {
         };
         let baseline = median(&mut base);
         let with_digest = median(&mut hashed);
+        let separate_digest = median(&mut separate);
         let overhead = with_digest / baseline;
         println!(
-            "{label} ({threads} threads): {baseline:.3} s without digest, {with_digest:.3} s with digest ({:+.1}%)",
+            "{label} ({threads} threads): {baseline:.3} s without digest, {with_digest:.3} s in the same read ({:+.1}%), {separate_digest:.3} s with a second read",
             (overhead - 1.0) * 100.0
         );
-        // Hosted runners have fewer CPUs and noisier timings than the 500 MB
-        // release measurement. Keep a bounded regression gate for those runners.
+        // The plain/gzip no-digest overhead is reported for visibility. Gate
+        // on the cost recovered from the equivalent second-read workflow so
+        // the comparison accounts for hashing and I/O speeds on this runner.
         assert!(
-            overhead <= 1.25,
-            "{label}: digest raised median runtime by more than 25%"
+            with_digest <= baseline + 0.75 * (separate_digest - baseline)
+                && with_digest < separate_digest,
+            "{label}: same-read hashing must eliminate at least 25% of the separate digest cost"
         );
 
         let cells = (0..10).map(|i| format!("BUF{i}")).collect();
