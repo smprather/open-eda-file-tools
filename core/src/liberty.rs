@@ -1285,6 +1285,7 @@ fn parse_slice_document(
     }
     if !parallel || data.len() < PARALLEL_MIN_BYTES {
         let mut parser = Parser::from_slice(data, filter, tables == TableLoading::Skip)?;
+        parser.pack_cell_tables = tables == TableLoading::Compact;
         if let Some(p) = progress {
             p.scanned.store(data.len(), Relaxed);
             parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, 0));
@@ -1292,15 +1293,6 @@ fn parse_slice_document(
         let mut document = parser.parse_document()?;
         document.source_len = data.len();
         document.source_hash = hash_source.then(|| simd_scan::fast_source_hash(data, false));
-        if tables == TableLoading::Compact {
-            for cell in document
-                .cells
-                .iter_mut()
-                .chain(document.scaled_cells.iter_mut().map(|(_, cell)| cell))
-            {
-                table_storage::pack_cell(cell, progress)?;
-            }
-        }
         return Ok(document);
     }
 
@@ -3517,6 +3509,8 @@ pub(crate) struct Parser<'a> {
     /// Skip floating-point table bodies (`cell_rise`, power, CCSN) without
     /// materializing them. Structural metadata (pins, arcs, scalars) is kept.
     skip_tables: bool,
+    /// Freeze each cell before accumulating the rest of a sequential parse.
+    pack_cell_tables: bool,
     /// Validate nested groups while retaining only direct cell attributes.
     project_cells: bool,
     /// End offset of the most recently consumed token. `advance()` overwrites
@@ -3591,6 +3585,7 @@ impl<'a> Parser<'a> {
             current: None,
             cell_filter,
             skip_tables,
+            pack_cell_tables: false,
             project_cells: false,
             previous_end: 0,
             cell_spans: Vec::new(),
@@ -3611,6 +3606,7 @@ impl<'a> Parser<'a> {
             current: None,
             cell_filter,
             skip_tables,
+            pack_cell_tables: false,
             project_cells: false,
             previous_end: 0,
             cell_spans: Vec::new(),
@@ -3632,6 +3628,7 @@ impl<'a> Parser<'a> {
             current: None,
             cell_filter: None,
             skip_tables,
+            pack_cell_tables: false,
             project_cells: false,
             previous_end: start,
             cell_spans: Vec::new(),
@@ -4131,7 +4128,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error_here("expected '(' or ':' after cell item name"));
             }
         }
-        let cell = CellData {
+        let mut cell = CellData {
             name,
             area,
             pins,
@@ -4152,6 +4149,9 @@ impl<'a> Parser<'a> {
             pg_pins,
             units: UnitContext::default(),
         };
+        if self.pack_cell_tables {
+            table_storage::pack_cell(&mut cell, self.lexer.progress.as_ref().map(|c| c.progress))?;
+        }
         Ok((cell, memory))
     }
 
