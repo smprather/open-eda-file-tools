@@ -42,15 +42,6 @@ impl Stream {
     pub(super) fn full(&self) -> FloatValues<'_> {
         self.window(0..self.len())
     }
-
-    #[cfg(test)]
-    pub(super) fn storage_bytes(&self) -> usize {
-        match self {
-            Self::Raw(values) => values.len() * size_of::<f64>(),
-            Self::Packed(values) => values.storage_bytes(),
-            Self::Repeated(values) => values.len() * size_of::<f64>(),
-        }
-    }
 }
 
 fn stream_fingerprint(times: &Stream, values: &Stream) -> u64 {
@@ -106,11 +97,6 @@ impl WaveStreams {
 
     fn same_content(&self, other: &Self) -> bool {
         self.matches(&other.times, &other.values)
-    }
-
-    #[cfg(test)]
-    pub(super) fn storage_bytes(&self) -> usize {
-        self.times.storage_bytes() + self.values.storage_bytes()
     }
 }
 
@@ -770,81 +756,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "local probe: ASAP7 wave stream sharing counts"]
-    fn asap7_wave_stream_sharing_probe() {
-        use std::collections::HashMap;
-
-        use super::super::Document;
-        let path = std::env::var("OEFT_ASAP7_LIB").unwrap_or_else(|_| {
-            "/tmp/open-eda-liberty-memory/asap7/asap7sc7p5t_AO_RVT_FF_ccs_211120.lib.gz".to_owned()
-        });
-        struct Counters {
-            total: usize,
-            groups: HashMap<usize, (usize, usize)>,
-        }
-        impl Counters {
-            fn visit(&mut self, set: &mut CcsVectorSet) {
-                if let Some(waves) = &set.frozen {
-                    self.total += 1;
-                    let streams = &waves.streams;
-                    let entry = self
-                        .groups
-                        .entry(Arc::as_ptr(streams) as usize)
-                        .or_insert_with(|| (0, streams.storage_bytes()));
-                    entry.0 += 1;
-                }
-            }
-            fn walk(&mut self, tables: &mut [super::super::TimingTableData]) {
-                for table in tables {
-                    self.visit(&mut table.compact_vectors);
-                    let vectors = &mut table.vectors;
-                    self.walk(vectors);
-                }
-            }
-            fn report(&self, label: &str) -> (usize, usize, usize) {
-                let saved: usize = self.groups.values().map(|(n, b)| (n - 1) * b).sum();
-                println!(
-                    "{label}: frozen_sets={} unique_streams={} modeled_saved_bytes={saved}",
-                    self.total,
-                    self.groups.len()
-                );
-                (self.total, self.groups.len(), saved)
-            }
-        }
-        fn count(doc: &mut Document) -> Counters {
-            let counters = std::cell::RefCell::new(Counters {
-                total: 0,
-                groups: HashMap::new(),
-            });
-            let mut visit_tables =
-                |tables: &mut [super::super::TimingTableData]| counters.borrow_mut().walk(tables);
-            let mut visit_noise = |set: &mut CcsVectorSet| counters.borrow_mut().visit(set);
-            super::super::visit_cell_tables(&mut doc.cells, &mut visit_tables, &mut visit_noise);
-            for (_, cell) in &mut doc.scaled_cells {
-                super::super::visit_cell_tables(
-                    std::slice::from_mut(cell),
-                    &mut visit_tables,
-                    &mut visit_noise,
-                );
-            }
-            drop(visit_tables);
-            drop(visit_noise);
-            let mut counters = counters.into_inner();
-            counters.walk(&mut doc.driver_waveforms);
-            counters
-        }
-        let started = Instant::now();
-        let mut doc =
-            crate::liberty::parse_file_document_for_binding(&path, None, false, None).unwrap();
-        let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let before = count(&mut doc);
-        before.report("after binding parse");
-        doc.share_table_storage(None).unwrap();
-        let after = count(&mut doc);
-        let (_, _, saved) = after.report("after share_table_storage");
-        println!("parse_ms={parse_ms:.1} modeled_saved_bytes={saved}");
-    }
     fn manual_wave_set(
         times: Stream,
         values: Stream,
