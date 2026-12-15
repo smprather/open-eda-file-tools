@@ -16,6 +16,7 @@ mod digest_perf;
 mod gzip_pipe;
 mod progress;
 pub(crate) mod simd_scan;
+mod table_storage;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
 pub use progress::ParseProgress;
 use progress::ProgressCursor;
@@ -829,6 +830,8 @@ impl CcsVectorSet {
             vectors: Vec::new(),
             compact_vectors: CcsVectorSet::default(),
             local_axes,
+            shared_text: None,
+            shared_grid: None,
         }
     }
 
@@ -879,9 +882,49 @@ pub struct TimingTableData {
     #[doc(hidden)]
     pub compact_vectors: CcsVectorSet,
     local_axes: [bool; 3],
+    shared_text: Option<Arc<table_storage::TableText>>,
+    shared_grid: Option<Arc<table_storage::Grid>>,
 }
 
 impl TimingTableData {
+    #[doc(hidden)]
+    pub fn table_name(&self) -> &str {
+        self.shared_text
+            .as_ref()
+            .map_or(&self.name, |text| &text.name)
+    }
+
+    #[doc(hidden)]
+    pub fn table_sigma_type(&self) -> Option<&str> {
+        self.shared_text
+            .as_ref()
+            .map_or(&self.sigma_type, |text| &text.sigma_type)
+            .as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn table_template(&self) -> Option<&str> {
+        self.shared_text
+            .as_ref()
+            .map_or(&self.template, |text| &text.template)
+            .as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn table_axis_vars(&self) -> &[Option<String>; 3] {
+        self.shared_text
+            .as_ref()
+            .map_or(&self.axis_vars, |text| &text.axis_vars)
+    }
+
+    #[doc(hidden)]
+    pub fn table_axes(&self) -> [&[f64]; 3] {
+        match &self.shared_grid {
+            Some(grid) => grid.each_ref().map(|axis| axis.as_ref()),
+            None => [&self.index_1, &self.index_2, &self.index_3],
+        }
+    }
+
     #[inline]
     #[doc(hidden)]
     pub fn has_vectors(&self) -> bool {
@@ -1004,6 +1047,22 @@ pub fn parse_file_document_filtered(
     progress: Option<&ParseProgress>,
 ) -> Result<Document, ParseLoadError> {
     parse_file_document_inner(path, filter, skip_tables, progress, true)
+}
+
+#[doc(hidden)]
+pub fn parse_file_document_for_binding(
+    path: &str,
+    filter: Option<&CellFilter>,
+    skip_tables: bool,
+    progress: Option<&ParseProgress>,
+) -> Result<Document, ParseLoadError> {
+    let mut document = parse_file_document_filtered(path, filter, skip_tables, progress)?;
+    if !skip_tables {
+        document
+            .share_table_storage(progress)
+            .map_err(ParseLoadError::Parse)?;
+    }
+    Ok(document)
 }
 
 fn parse_file_document_inner(
@@ -1349,15 +1408,24 @@ pub fn compare_token_streams(
 
 #[doc(hidden)]
 pub fn table_position(table: &TimingTableData, idx: usize) -> (usize, usize, usize) {
-    if !table.index_3.is_empty() {
-        let n3 = table.index_3.len();
-        let n2 = table.index_2.len().max(1);
+    table_position_for_axes(table.table_axes(), idx)
+}
+
+#[inline]
+#[doc(hidden)]
+pub fn table_position_for_axes(
+    [axis_1, axis_2, axis_3]: [&[f64]; 3],
+    idx: usize,
+) -> (usize, usize, usize) {
+    if !axis_3.is_empty() {
+        let n3 = axis_3.len();
+        let n2 = axis_2.len().max(1);
         let plane = n2 * n3;
         (idx / plane, (idx % plane) / n3, idx % n3)
-    } else if !table.index_2.is_empty() {
-        let n2 = table.index_2.len();
+    } else if !axis_2.is_empty() {
+        let n2 = axis_2.len();
         (idx / n2, idx % n2, 0)
-    } else if !table.index_1.is_empty() {
+    } else if !axis_1.is_empty() {
         (idx, 0, 0)
     } else {
         (0, idx, 0)
@@ -5493,6 +5561,8 @@ impl<'a> Parser<'a> {
             vectors,
             compact_vectors: CcsVectorSet::default(),
             local_axes,
+            shared_text: None,
+            shared_grid: None,
         })
     }
 
@@ -6907,147 +6977,106 @@ fn resolve_table_templates_indexed(
     template_axes: &[[Vec<f64>; 3]],
     index: &TemplateIndex<'_>,
 ) {
-    fn resolve_stages(
+    visit_cell_tables(
+        cells,
+        &mut |tables| resolve_table_templates_in_indexed(tables, templates, template_axes, index),
+        &mut |pool| pool.resolve_templates(templates, template_axes, index),
+    );
+}
+
+fn visit_cell_tables(
+    cells: &mut [CellData],
+    visit: &mut impl FnMut(&mut [TimingTableData]),
+    visit_noise: &mut impl FnMut(&mut CcsVectorSet),
+) {
+    fn stages(
         stages: &mut [CcsnStageData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
         for stage in stages {
-            if let Some(table) = stage.dc_current.as_mut() {
-                resolve_table_templates_in_indexed(
-                    std::slice::from_mut(table),
-                    templates,
-                    template_axes,
-                    index,
-                );
-            }
-            resolve_table_templates_in_indexed(
-                &mut stage.output_voltage_rise,
-                templates,
-                template_axes,
-                index,
-            );
-            resolve_table_templates_in_indexed(
-                &mut stage.output_voltage_fall,
-                templates,
-                template_axes,
-                index,
-            );
-            stage
-                .compact_output_voltage_rise
-                .resolve_templates(templates, template_axes, index);
-            stage
-                .compact_output_voltage_fall
-                .resolve_templates(templates, template_axes, index);
+            visit(stage.dc_current.as_mut_slice());
+            visit(&mut stage.output_voltage_rise);
+            visit(&mut stage.output_voltage_fall);
+            visit_noise(&mut stage.compact_output_voltage_rise);
+            visit_noise(&mut stage.compact_output_voltage_fall);
         }
     }
-    fn resolve_powers(
-        powers: &mut [InternalPowerData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+    fn groups(
+        timing: &mut [TimingArcData],
+        power: &mut [InternalPowerData],
+        electromigration: &mut [ElectromigrationData],
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
-        for group in powers {
-            resolve_table_templates_in_indexed(&mut group.tables, templates, template_axes, index);
-            resolve_table_templates_in_indexed(
-                &mut group.sigma_tables,
-                templates,
-                template_axes,
-                index,
-            );
+        for arc in timing {
+            visit(&mut arc.tables);
+            visit(&mut arc.sigma_tables);
+            stages(&mut arc.ccsn_stages, visit, visit_noise);
+        }
+        for group in power {
+            visit(&mut group.tables);
+            visit(&mut group.sigma_tables);
+        }
+        for group in electromigration {
+            visit(&mut group.tables);
         }
     }
-    fn resolve_arcs(
-        arcs: &mut [TimingArcData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
-    ) {
-        for arc in arcs {
-            resolve_table_templates_in_indexed(&mut arc.tables, templates, template_axes, index);
-            resolve_table_templates_in_indexed(
-                &mut arc.sigma_tables,
-                templates,
-                template_axes,
-                index,
-            );
-            resolve_stages(&mut arc.ccsn_stages, templates, template_axes, index);
-        }
-    }
-    fn resolve_pins(
+    fn pins(
         pins: &mut [PinData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
         for pin in pins {
-            resolve_arcs(&mut pin.timing_arcs, templates, template_axes, index);
-            resolve_powers(&mut pin.internal_powers, templates, template_axes, index);
-            resolve_stages(&mut pin.ccsn_stages, templates, template_axes, index);
-            resolve_table_templates_in_indexed(
-                &mut pin.receiver_capacitances,
-                templates,
-                template_axes,
-                index,
+            groups(
+                &mut pin.timing_arcs,
+                &mut pin.internal_powers,
+                &mut pin.electromigrations,
+                visit,
+                visit_noise,
             );
-            for em in &mut pin.electromigrations {
-                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
-            }
+            stages(&mut pin.ccsn_stages, visit, visit_noise);
+            visit(&mut pin.receiver_capacitances);
         }
     }
-    fn resolve_containers(
+    fn containers(
         buses: &mut [BusData],
         bundles: &mut [BundleData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
         for bus in buses {
-            resolve_arcs(&mut bus.timing_arcs, templates, template_axes, index);
-            resolve_pins(&mut bus.pins, templates, template_axes, index);
-            resolve_powers(&mut bus.internal_powers, templates, template_axes, index);
-            for em in &mut bus.electromigrations {
-                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
-            }
+            groups(
+                &mut bus.timing_arcs,
+                &mut bus.internal_powers,
+                &mut bus.electromigrations,
+                visit,
+                visit_noise,
+            );
+            pins(&mut bus.pins, visit, visit_noise);
         }
         for bundle in bundles {
-            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes, index);
-            resolve_pins(&mut bundle.pins, templates, template_axes, index);
-            resolve_powers(&mut bundle.internal_powers, templates, template_axes, index);
-            for em in &mut bundle.electromigrations {
-                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
-            }
+            groups(
+                &mut bundle.timing_arcs,
+                &mut bundle.internal_powers,
+                &mut bundle.electromigrations,
+                visit,
+                visit_noise,
+            );
+            pins(&mut bundle.pins, visit, visit_noise);
         }
     }
     for cell in cells {
-        resolve_pins(&mut cell.pins, templates, template_axes, index);
-        resolve_containers(
-            &mut cell.buses,
-            &mut cell.bundles,
-            templates,
-            template_axes,
-            index,
-        );
-        if let Some(test_cell) = cell.test_cell.as_mut() {
-            resolve_pins(&mut test_cell.pins, templates, template_axes, index);
-            resolve_containers(
-                &mut test_cell.buses,
-                &mut test_cell.bundles,
-                templates,
-                template_axes,
-                index,
-            );
+        pins(&mut cell.pins, visit, visit_noise);
+        containers(&mut cell.buses, &mut cell.bundles, visit, visit_noise);
+        if let Some(test) = cell.test_cell.as_mut() {
+            pins(&mut test.pins, visit, visit_noise);
+            containers(&mut test.buses, &mut test.bundles, visit, visit_noise);
         }
         for dynamic in &mut cell.dynamic_currents {
             for group in &mut dynamic.switching_groups {
                 for current in &mut group.pg_currents {
-                    resolve_table_templates_in_indexed(
-                        &mut current.vectors,
-                        templates,
-                        template_axes,
-                        index,
-                    );
+                    visit(&mut current.vectors);
                 }
             }
         }

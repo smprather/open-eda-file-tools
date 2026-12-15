@@ -5,7 +5,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
-use open_eda_file_tools_core::liberty::{TimingTableData, table_position};
+use open_eda_file_tools_core::liberty::{TimingTableData, table_position_for_axes};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
@@ -40,20 +40,25 @@ impl<'a> TableRows<'a> {
             self.related_pin,
             self.category,
             self.when,
-            Some(&self.table.name),
+            Some(self.table.table_name()),
         ]
     }
 
     fn points(&self) -> impl Iterator<Item = ([Option<f64>; 3], [usize; 3], f64)> {
-        self.table.values.iter().enumerate().map(|(flat, &value)| {
-            let (row, col, depth) = table_position(self.table, flat);
-            let axes = [
-                self.table.index_1.get(row).copied(),
-                self.table.index_2.get(col).copied(),
-                self.table.index_3.get(depth).copied(),
-            ];
-            (axes, [row, col, depth], value)
-        })
+        let [axis_1, axis_2, axis_3] = self.table.table_axes();
+        self.table
+            .values
+            .iter()
+            .enumerate()
+            .map(move |(flat, &value)| {
+                let (row, col, depth) = table_position_for_axes([axis_1, axis_2, axis_3], flat);
+                let axes = [
+                    axis_1.get(row).copied(),
+                    axis_2.get(col).copied(),
+                    axis_3.get(depth).copied(),
+                ];
+                (axes, [row, col, depth], value)
+            })
     }
 
     pub(crate) fn append_dicts(

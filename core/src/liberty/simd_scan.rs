@@ -1420,6 +1420,8 @@ pub(crate) fn try_parse_timing_table_slice(
                     vectors: Vec::new(),
                     compact_vectors,
                     local_axes,
+                    shared_text: None,
+                    shared_grid: None,
                 },
                 pos + 1,
             ));

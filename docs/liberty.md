@@ -38,6 +38,10 @@ CPU limit set with `liberty_tools.set_threads(n)` (shared with `def_tools` and
 `parse_file()` concurrently across multiple files from Python threads shares
 the same bounded pool without N×M thread oversubscription.
 
+Parsed Python libraries share identical table axes, grids, and metadata
+throughout the document. Axes are matched by their exact floating-point bits,
+and retain their original order.
+
 ## Timing Tables
 
 Get one timing table from an arc:

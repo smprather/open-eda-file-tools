@@ -903,12 +903,15 @@ impl Electromigration {
         attribute_value(&self.attributes, key)
     }
     fn tables(&self) -> Vec<String> {
-        self.tables.iter().map(|table| table.name.clone()).collect()
+        self.tables
+            .iter()
+            .map(|table| table.table_name().to_owned())
+            .collect()
     }
     fn table(&self, name: &str) -> PyResult<TimingTable> {
         self.tables
             .iter()
-            .position(|table| table.name == name)
+            .position(|table| table.table_name() == name)
             .map(|index| self.data.child(|data| &data.tables, index))
             .map(TimingTable::from)
             .ok_or_else(|| PyKeyError::new_err(format!("unknown electromigration table {name:?}")))
@@ -2052,18 +2055,22 @@ impl InternalPower {
     }
 
     fn tables(&self) -> Vec<String> {
-        self.tables.iter().map(|table| table.name.clone()).collect()
+        self.tables
+            .iter()
+            .map(|table| table.table_name().to_owned())
+            .collect()
     }
 
     fn _table_shapes(&self) -> Vec<(&str, usize, bool)> {
         self.tables
             .iter()
             .map(|table| {
-                let ndim = [&table.index_1, &table.index_2, &table.index_3]
+                let ndim = table
+                    .table_axes()
                     .iter()
                     .rposition(|axis| !axis.is_empty())
                     .map_or(0, |idx| idx + 1);
-                (table.name.as_str(), ndim, table.has_vectors())
+                (table.table_name(), ndim, table.has_vectors())
             })
             .collect()
     }
@@ -2071,7 +2078,7 @@ impl InternalPower {
     fn table(&self, name: &str) -> PyResult<TimingTable> {
         self.tables
             .iter()
-            .position(|table| table.name == name)
+            .position(|table| table.table_name() == name)
             .map(|index| self.data.child(|data| &data.tables, index))
             .map(TimingTable::from)
             .ok_or_else(|| PyKeyError::new_err(format!("unknown power table {name:?}")))
@@ -2127,11 +2134,10 @@ impl InternalPower {
             .iter()
             .enumerate()
             .filter(|(_, table)| {
-                table.name == name
+                table.table_name() == name
                     && sigma_type.is_none_or(|wanted| {
                         table
-                            .sigma_type
-                            .as_deref()
+                            .table_sigma_type()
                             .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
                     })
             })
@@ -2145,8 +2151,8 @@ impl InternalPower {
                     .map(|table| {
                         format!(
                             "{}:{}",
-                            table.name,
-                            table.sigma_type.as_deref().unwrap_or("")
+                            table.table_name(),
+                            table.table_sigma_type().unwrap_or("")
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2161,7 +2167,7 @@ impl InternalPower {
             _ => {
                 let types = indices
                     .iter()
-                    .filter_map(|&index| self.sigma_tables[index].sigma_type.as_deref())
+                    .filter_map(|&index| self.sigma_tables[index].table_sigma_type())
                     .collect::<Vec<_>>()
                     .join(", ");
                 Err(PyValueError::new_err(format!(
@@ -2676,13 +2682,16 @@ impl TimingArc {
     }
 
     fn tables(&self) -> Vec<String> {
-        self.tables.iter().map(|table| table.name.clone()).collect()
+        self.tables
+            .iter()
+            .map(|table| table.table_name().to_owned())
+            .collect()
     }
 
     fn table(&self, name: &str) -> PyResult<TimingTable> {
         self.tables
             .iter()
-            .position(|table| table.name == name)
+            .position(|table| table.table_name() == name)
             .map(|index| self.data.child(|data| &data.tables, index))
             .map(TimingTable::from)
             .ok_or_else(|| PyKeyError::new_err(format!("unknown timing table {name:?}")))
@@ -2706,11 +2715,10 @@ impl TimingArc {
             .iter()
             .enumerate()
             .filter(|(_, table)| {
-                table.name == name
+                table.table_name() == name
                     && sigma_type.is_none_or(|wanted| {
                         table
-                            .sigma_type
-                            .as_deref()
+                            .table_sigma_type()
                             .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
                     })
             })
@@ -2724,8 +2732,8 @@ impl TimingArc {
                     .map(|table| {
                         format!(
                             "{}:{}",
-                            table.name,
-                            table.sigma_type.as_deref().unwrap_or("")
+                            table.table_name(),
+                            table.table_sigma_type().unwrap_or("")
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2740,7 +2748,7 @@ impl TimingArc {
             _ => {
                 let types = indices
                     .iter()
-                    .filter_map(|&index| self.sigma_tables[index].sigma_type.as_deref())
+                    .filter_map(|&index| self.sigma_tables[index].table_sigma_type())
                     .collect::<Vec<_>>()
                     .join(", ");
                 Err(PyValueError::new_err(format!(
@@ -2886,7 +2894,7 @@ impl CcsnStage {
 }
 impl TimingTable {
     fn axes(&self) -> [&[f64]; 3] {
-        [&self.index_1, &self.index_2, &self.index_3]
+        self.data.table_axes()
     }
 
     fn resolve_coordinates(
@@ -2898,7 +2906,7 @@ impl TimingTable {
             for (key, value) in roles.iter() {
                 let keyword: String = key.extract()?;
                 let coordinate: f64 = value.extract()?;
-                let axis = self.axis_vars[..self.axis_count()]
+                let axis = self.data.table_axis_vars()[..self.axis_count()]
                     .iter()
                     .position(|role| {
                         role.as_deref()
@@ -2929,7 +2937,7 @@ impl TimingTable {
                 return Err(PyValueError::new_err(format!(
                     "axis {} ({}) needs a coordinate",
                     axis + 1,
-                    self.axis_vars[axis]
+                    self.data.table_axis_vars()[axis]
                         .clone()
                         .unwrap_or_else(|| "unnamed".to_string())
                 )));
@@ -2951,28 +2959,28 @@ impl TimingTable {
 impl TimingTable {
     #[getter]
     fn name(&self) -> String {
-        self.data.name.clone()
+        self.data.table_name().to_owned()
     }
 
     /// LVF `sigma_type` for an `ocv_sigma_*` table; `None` for a nominal table.
     #[getter]
     fn sigma_type(&self) -> Option<String> {
-        self.data.sigma_type.clone()
+        self.data.table_sigma_type().map(str::to_owned)
     }
 
     #[getter]
     fn index_1(&self) -> Vec<f64> {
-        self.data.index_1.clone()
+        self.axes()[0].to_vec()
     }
 
     #[getter]
     fn index_2(&self) -> Vec<f64> {
-        self.data.index_2.clone()
+        self.axes()[1].to_vec()
     }
 
     #[getter]
     fn index_3(&self) -> Vec<f64> {
-        self.data.index_3.clone()
+        self.axes()[2].to_vec()
     }
 
     #[getter]
@@ -2982,7 +2990,7 @@ impl TimingTable {
 
     #[getter]
     fn template(&self) -> Option<String> {
-        self.data.template.clone()
+        self.data.table_template().map(str::to_owned)
     }
 
     #[getter]
@@ -3019,15 +3027,15 @@ impl TimingTable {
     /// the table actually has. Entries are None when the table has no
     /// template or the template does not name that axis.
     fn axis_roles(&self) -> Vec<Option<String>> {
-        self.axis_vars[..self.axis_count()].to_vec()
+        self.data.table_axis_vars()[..self.axis_count()].to_vec()
     }
 
     /// The variable of one axis: 1 = `index_1`, 2 = `index_2`, 3 = `index_3`.
     fn axis_role(&self, axis: usize) -> Option<String> {
         match axis {
-            1 => self.axis_vars[0].clone(),
-            2 => self.axis_vars[1].clone(),
-            3 => self.axis_vars[2].clone(),
+            1 => self.data.table_axis_vars()[0].clone(),
+            2 => self.data.table_axis_vars()[1].clone(),
+            3 => self.data.table_axis_vars()[2].clone(),
             _ => None,
         }
     }
@@ -3035,19 +3043,19 @@ impl TimingTable {
     /// The variable of the `index_1` axis (e.g. "input_net_transition").
     #[getter]
     fn index_1_variable(&self) -> Option<String> {
-        self.axis_vars[0].clone()
+        self.data.table_axis_vars()[0].clone()
     }
 
     /// The variable of the `index_2` axis (e.g. "total_output_net_capacitance").
     #[getter]
     fn index_2_variable(&self) -> Option<String> {
-        self.axis_vars[1].clone()
+        self.data.table_axis_vars()[1].clone()
     }
 
     /// The variable of the `index_3` axis.
     #[getter]
     fn index_3_variable(&self) -> Option<String> {
-        self.axis_vars[2].clone()
+        self.data.table_axis_vars()[2].clone()
     }
 
     /// The value at a grid point.
@@ -3070,12 +3078,13 @@ impl TimingTable {
             return Ok(None);
         }
         self.validate_coordinates(&coords, axes)?;
-        let index_1 = match find_axis_position(&self.index_1, coords[0].unwrap()) {
+        let [axis_1, axis_2, axis_3] = self.axes();
+        let index_1 = match find_axis_position(axis_1, coords[0].unwrap()) {
             Some(position) => position,
             None => return Ok(None),
         };
         let index_2 = if axes >= 2 {
-            match find_axis_position(&self.index_2, coords[1].unwrap()) {
+            match find_axis_position(axis_2, coords[1].unwrap()) {
                 Some(position) => position,
                 None => return Ok(None),
             }
@@ -3083,20 +3092,14 @@ impl TimingTable {
             0
         };
         let index_3 = if axes >= 3 {
-            match find_axis_position(&self.index_3, coords[2].unwrap()) {
+            match find_axis_position(axis_3, coords[2].unwrap()) {
                 Some(position) => position,
                 None => return Ok(None),
             }
         } else {
             0
         };
-        let flat = flat_index(
-            index_1,
-            index_2,
-            index_3,
-            self.index_2.len(),
-            self.index_3.len(),
-        );
+        let flat = flat_index(index_1, index_2, index_3, axis_2.len(), axis_3.len());
         Ok(self.values.get(flat).copied())
     }
 
@@ -3160,59 +3163,60 @@ impl TimingTable {
     /// `index_2`, `depth` indexes `index_3`.
     #[pyo3(signature = (row, col, depth=None))]
     fn value_at(&self, row: i64, col: i64, depth: Option<i64>) -> PyResult<f64> {
+        let [axis_1, axis_2, axis_3] = self.axes();
         // A negative position is out of range like any other one, so it is
         // reported as an IndexError and not as a conversion overflow.
         if row < 0 {
             return Err(PyIndexError::new_err(format!(
                 "row {row} is out of range (the table has {} rows)",
-                self.index_1.len()
+                axis_1.len()
             )));
         }
         if col < 0 {
             return Err(PyIndexError::new_err(format!(
                 "col {col} is out of range (the table has {} columns)",
-                self.index_2.len()
+                axis_2.len()
             )));
         }
         let depth = depth.unwrap_or(0);
         if depth < 0 {
             return Err(PyIndexError::new_err(format!(
                 "depth {depth} is out of range (the table has {} levels)",
-                self.index_3.len()
+                axis_3.len()
             )));
         }
         let (row, col, depth) = (row as usize, col as usize, depth as usize);
-        if !self.index_1.is_empty() && row >= self.index_1.len() {
+        if !axis_1.is_empty() && row >= axis_1.len() {
             return Err(PyIndexError::new_err(format!(
                 "row {row} is out of range (the table has {} rows)",
-                self.index_1.len()
+                axis_1.len()
             )));
         }
-        if self.index_2.is_empty() {
+        if axis_2.is_empty() {
             if col != 0 {
                 return Err(PyIndexError::new_err(
                     "the table has one axis; col must be 0",
                 ));
             }
-        } else if col >= self.index_2.len() {
+        } else if col >= axis_2.len() {
             return Err(PyIndexError::new_err(format!(
                 "col {col} is out of range (the table has {} columns)",
-                self.index_2.len()
+                axis_2.len()
             )));
         }
-        if self.index_3.is_empty() {
+        if axis_3.is_empty() {
             if depth != 0 {
                 return Err(PyIndexError::new_err(
                     "the table has no third axis; depth must be 0",
                 ));
             }
-        } else if depth >= self.index_3.len() {
+        } else if depth >= axis_3.len() {
             return Err(PyIndexError::new_err(format!(
                 "depth {depth} is out of range (the table has {} levels)",
-                self.index_3.len()
+                axis_3.len()
             )));
         }
-        let flat = flat_index(row, col, depth, self.index_2.len(), self.index_3.len());
+        let flat = flat_index(row, col, depth, axis_2.len(), axis_3.len());
         self.values.get(flat).copied().ok_or_else(|| {
             PyIndexError::new_err(format!(
                 "position ({row}, {col}, {depth}) is outside the table's {} values",
@@ -3263,7 +3267,7 @@ fn parse_file(
     let Some(callback) = progress else {
         return py
             .detach(move || {
-                liberty::parse_file_document_filtered(&path, filter.as_ref(), skip_tables, None)
+                liberty::parse_file_document_for_binding(&path, filter.as_ref(), skip_tables, None)
                     .map(Document::from)
             })
             .map_err(parse_load_error_to_py);
@@ -3278,7 +3282,7 @@ fn parse_file(
             let (finished, result) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
-                let parsed = liberty::parse_file_document_filtered(
+                let parsed = liberty::parse_file_document_for_binding(
                     &path,
                     filter.as_ref(),
                     skip_tables,
@@ -3482,7 +3486,7 @@ impl Document {
                             return Ok(());
                         }
                         for table in tables {
-                            if matches_opt(filters.table, &table.name) {
+                            if matches_opt(filters.table, table.table_name()) {
                                 visit(TableRows {
                                     cell: &cell.name,
                                     pin,
