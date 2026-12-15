@@ -3239,13 +3239,14 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, progress=None, max_memory_bytes=None))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None))]
 fn parse_file(
     py: Python<'_>,
     path: &str,
     cells: Option<Vec<String>>,
     skip_tables: bool,
     cell_regex: Option<&str>,
+    skip_kinds: Option<Vec<String>>,
     progress: Option<Py<PyAny>>,
     max_memory_bytes: Option<i64>,
 ) -> PyResult<Document> {
@@ -3297,10 +3298,11 @@ fn parse_file(
     let Some(callback) = progress else {
         return py
             .detach(move || {
-                liberty::parse_file_document_for_binding_with_limit(
+                liberty::parse_file_document_for_binding_with_options(
                     &path,
                     filter.as_ref(),
                     skip_tables,
+                    skip_kinds,
                     None,
                     max_memory_bytes,
                 )
@@ -3318,10 +3320,11 @@ fn parse_file(
             let (finished, result) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
-                let parsed = liberty::parse_file_document_for_binding_with_limit(
+                let parsed = liberty::parse_file_document_for_binding_with_options(
                     &path,
                     filter.as_ref(),
                     skip_tables,
+                    skip_kinds,
                     Some(progress),
                     max_memory_bytes,
                 );

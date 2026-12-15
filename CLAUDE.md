@@ -277,6 +277,20 @@ Logic-symbol rendering lessons learned:
   line/column and the source hash. Table lists come back empty. Measured on
   the IHP sg13g2 standard-cell library: 23.8 ms → 15.3 ms (36% faster) with
   identical structural output.
+- **`skip_kinds` byte-skips selected table kinds without dropping containers.**
+  `TableSkip` resolves documented family aliases (`cell_delay`, `transition`,
+  `constraint`, `output_current`, `ccst`, `ccsp`, `retaining`,
+  `receiver_capacitance`, `internal_power`, `ocv_sigma`, `ccsn`,
+  `driver_waveform`, `electromigration`, `dynamic_current`) and exact table
+  group names; unknown kinds raise before file I/O. Timing arcs,
+  internal_power groups, CCSN stage scalars, electromigration groups, and
+  dynamic_current/pg_current containers stay present with their skipped table
+  or vector lists empty, matching `skip_tables=True` when every kind is
+  skipped. Unknown kinds are validated even with `skip_tables=True`.
+  The policy flows through sequential, parallel, gzip-pipeline, and late-item
+  parsing, and exact `vector` skipping bypasses the slice table fast path so
+  nested vector groups behave identically on all readers. `skip_tables=True`
+  remains the all-kinds fast path (no table packing or storage sharing pass).
 - **Minimum pulse width has two forms**: the `min_pulse_width_high`/`_low` pin attributes and a `min_pulse_width` timing arc with `rise_constraint`/`fall_constraint` tables. `pin.min_pulse_width()` normalizes both and reports which form it read in `MinPulseWidth.source`; the attribute form wins.
 - **Cells with a `memory` group are clock-role memories**: `cell.memory()` exposes `type`/`address_width`/`word_width` plus every attribute, and the role model treats any cell with a memory group as a memory. Pins, buses and bundles carry `memory_read`/`memory_write` ports (`address`/`clocked_on`/`enable`).
 - **`test_cell` reuses the cell-body parsers**: pins, buses, bundles, ff/latch and a nested statetable parse with the same functions as a cell body, so test pins get named forms and test buses resolve host-cell types first, then library types. Test-cell handles have no document, so `set_attribute` raises `RuntimeError` like any unattached handle.

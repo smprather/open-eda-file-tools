@@ -2070,7 +2070,7 @@ library (ccs_parity) {
         let slice_doc = super::super::parse_slice_document(
             lib.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             false,
             None,
             true,
@@ -2155,7 +2155,7 @@ library (ccs_parity) {
         let seq = super::super::parse_slice_document(
             bytes,
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             false,
             None,
             true,
@@ -2164,7 +2164,7 @@ library (ccs_parity) {
         let par = super::super::parse_slice_document(
             bytes,
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             true,
             None,
             true,
@@ -2203,7 +2203,7 @@ library (ccs_parity) {
         let filtered = super::super::parse_slice_document(
             bytes,
             Some(&empty_filter),
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             true,
             None,
             true,
@@ -2220,7 +2220,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_syntax.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             false,
             None,
             true,
@@ -2229,7 +2229,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_syntax.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             true,
             None,
             true,
@@ -2244,7 +2244,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_comment.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             false,
             None,
             true,
@@ -2253,7 +2253,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_comment.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             true,
             None,
             true,
@@ -2268,7 +2268,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_brace.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             false,
             None,
             true,
@@ -2277,7 +2277,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_brace.as_bytes(),
             None,
-            super::super::TableLoading::Raw,
+            super::super::TableLoading::raw(),
             true,
             None,
             true,

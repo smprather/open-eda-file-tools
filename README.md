@@ -77,6 +77,7 @@ libraries arc by arc. For large files:
 lt.parse_file(path, cells=["and2_x1"])    # skip every other cell while parsing
 lt.parse_file(path, cell_regex=r"^(BUF|INV)_X\d+$")  # prefilter by name in one pass
 lt.parse_file(path, skip_tables=True)     # structure only, no table bodies
+lt.parse_file(path, skip_kinds=["ccsn", "internal_power"])  # byte-skip selected kinds
 lt.parse_file(path, max_memory_bytes=4 * 1024**3)  # Linux RSS ceiling -> MemoryError
 lt.LibraryIndex.open(path).cell("and2_x1")  # index once, parse cells on demand
 ```

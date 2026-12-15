@@ -1392,30 +1392,283 @@ pub fn parse_file_document_for_binding_with_limit(
     progress: Option<&ParseProgress>,
     max_memory_bytes: Option<usize>,
 ) -> Result<Document, ParseLoadError> {
-    parse_file_document_inner(
+    parse_file_document_for_binding_with_options(
         path,
         filter,
-        TableLoading::new(skip_tables, true),
+        skip_tables,
+        None,
         progress,
-        true,
         max_memory_bytes,
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TableLoading {
-    Skip,
-    Raw,
-    Compact,
+#[doc(hidden)]
+pub fn parse_file_document_for_binding_with_options(
+    path: &str,
+    filter: Option<&CellFilter>,
+    skip_tables: bool,
+    skip_kinds: Option<Vec<String>>,
+    progress: Option<&ParseProgress>,
+    max_memory_bytes: Option<usize>,
+) -> Result<Document, ParseLoadError> {
+    let requested = match skip_kinds.as_deref() {
+        Some(kinds) => Some(TableSkip::from_kinds(kinds).map_err(ParseLoadError::SkipKinds)?),
+        None => None,
+    };
+    let tables = if skip_tables {
+        TableLoading::new(true, true)
+    } else {
+        TableLoading::with_skip(requested.unwrap_or_default(), true)
+    };
+    parse_file_document_inner(path, filter, tables, progress, true, max_memory_bytes)
+}
+
+const SKIP_KIND_ALIASES: &[&str] = &[
+    "ccsn",
+    "output_current",
+    "ccst",
+    "ccsp",
+    "driver_waveform",
+    "internal_power",
+    "constraint",
+    "ocv_sigma",
+    "cell_delay",
+    "transition",
+    "retaining",
+    "receiver_capacitance",
+    "electromigration",
+    "dynamic_current",
+];
+
+fn sigma_kind_base(kind: &str) -> Option<&str> {
+    [
+        "ocv_sigma_",
+        "ocv_mean_shift_",
+        "ocv_std_dev_",
+        "ocv_skewness_",
+    ]
+    .iter()
+    .find_map(|prefix| kind.strip_prefix(prefix))
+}
+
+fn is_known_skip_kind(kind: &str) -> bool {
+    SKIP_KIND_ALIASES.contains(&kind)
+        || is_timing_table_group(kind)
+        || is_power_table_group(kind)
+        || is_ccsn_stage_group(kind)
+        || matches!(
+            kind,
+            "dc_current"
+                | "output_voltage_rise"
+                | "output_voltage_fall"
+                | "propagated_noise_high"
+                | "propagated_noise_low"
+                | "normalized_driver_waveform"
+                | "vector"
+                | "em_max_toggle_rate"
+                | "em_max_capacitance"
+                | "em_max_transition"
+        )
+        || sigma_kind_base(kind).is_some_and(|base| {
+            !base.is_empty()
+                && (is_timing_table_group(base)
+                    || is_power_table_group(base)
+                    || is_ccsn_stage_group(base)
+                    || matches!(
+                        base,
+                        "dc_current"
+                            | "output_voltage_rise"
+                            | "output_voltage_fall"
+                            | "propagated_noise_high"
+                            | "propagated_noise_low"
+                    ))
+        })
+}
+
+/// Which Liberty table groups are skipped, by family alias or exact group name.
+/// The skipped group bodies are byte-skipped while their structural containers
+/// (arcs, internal_power groups, CCSN stage metadata) remain, matching
+/// `skip_tables=True` when every kind is skipped.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct TableSkip {
+    skip_all: bool,
+    cell_delay: bool,
+    transition: bool,
+    constraint: bool,
+    output_current: bool,
+    ccst: bool,
+    ccsp: bool,
+    retaining: bool,
+    receiver_capacitance: bool,
+    internal_power: bool,
+    ocv_sigma: bool,
+    ccsn: bool,
+    driver_waveform: bool,
+    dynamic_current: bool,
+    electromigration: bool,
+    names: Option<Arc<HashSet<String>>>,
+}
+
+impl TableSkip {
+    pub fn all() -> Self {
+        Self {
+            skip_all: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_kinds(kinds: &[String]) -> Result<Self, String> {
+        let mut skip = Self::default();
+        let mut names = HashSet::new();
+        for kind in kinds {
+            match kind.as_str() {
+                "cell_delay" => skip.cell_delay = true,
+                "transition" => skip.transition = true,
+                "constraint" => skip.constraint = true,
+                "output_current" => skip.output_current = true,
+                "ccst" => skip.ccst = true,
+                "ccsp" => skip.ccsp = true,
+                "retaining" => skip.retaining = true,
+                "receiver_capacitance" => skip.receiver_capacitance = true,
+                "internal_power" => skip.internal_power = true,
+                "ocv_sigma" => skip.ocv_sigma = true,
+                "ccsn" => skip.ccsn = true,
+                "driver_waveform" => skip.driver_waveform = true,
+                "dynamic_current" => skip.dynamic_current = true,
+                "electromigration" => skip.electromigration = true,
+                _ if is_known_skip_kind(kind) => {
+                    names.insert(kind.clone());
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown skip kind {kind:?}; valid family aliases are: {}; \
+                         exact table group names (including ocv_* and em_* groups) \
+                         are also accepted",
+                        SKIP_KIND_ALIASES.join(", ")
+                    ));
+                }
+            }
+        }
+        if !names.is_empty() {
+            skip.names = Some(Arc::new(names));
+        }
+        Ok(skip)
+    }
+
+    #[inline]
+    fn has_name(&self, name: &str) -> bool {
+        self.names
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+
+    #[inline]
+    pub(super) fn skips_all(&self) -> bool {
+        self.skip_all
+    }
+
+    #[inline]
+    fn skip_timing_table(&self, name: &str) -> bool {
+        if self.skip_all {
+            return true;
+        }
+        let family = match name {
+            "cell_rise" | "cell_fall" => self.cell_delay,
+            "rise_transition" | "fall_transition" => self.transition,
+            "rise_constraint" | "fall_constraint" => self.constraint,
+            "output_current_rise" | "output_current_fall" => self.output_current,
+            "ccst_rise" | "ccst_fall" => self.ccst,
+            "ccsp_rise" | "ccsp_fall" => self.ccsp,
+            "retaining_rise" | "retaining_fall" | "retain_rise_slew" | "retain_fall_slew" => {
+                self.retaining
+            }
+            "receiver_capacitance1_rise"
+            | "receiver_capacitance1_fall"
+            | "receiver_capacitance2_rise"
+            | "receiver_capacitance2_fall" => self.receiver_capacitance,
+            _ => false,
+        };
+        family || self.has_name(name)
+    }
+
+    #[inline]
+    fn skip_sigma_table(&self, name: &str, inside_internal_power: bool) -> bool {
+        self.skip_all
+            || self.ocv_sigma
+            || (inside_internal_power && self.internal_power)
+            || self.has_name(name)
+    }
+
+    #[inline]
+    fn skip_power_table(&self, name: &str) -> bool {
+        self.skip_all || self.internal_power || self.has_name(name)
+    }
+
+    #[inline]
+    fn skip_ccsn_leaf(&self, stage: &str, leaf: &str) -> bool {
+        self.skip_all || self.ccsn || self.has_name(stage) || self.has_name(leaf)
+    }
+
+    #[inline]
+    fn skip_driver_waveform(&self) -> bool {
+        self.skip_all || self.driver_waveform || self.has_name("normalized_driver_waveform")
+    }
+
+    #[inline]
+    fn skip_dynamic_current_vector(&self) -> bool {
+        self.skip_all
+            || self.dynamic_current
+            || self.has_name("vector")
+            || self.has_name("dynamic_current")
+    }
+
+    #[inline]
+    fn skip_vector_group(&self) -> bool {
+        self.skip_all || self.has_name("vector")
+    }
+
+    #[inline]
+    fn skip_electromigration_table(&self, name: &str) -> bool {
+        self.skip_all || self.electromigration || self.has_name(name)
+    }
+}
+
+#[derive(Clone)]
+struct TableLoading {
+    skip: TableSkip,
+    compact: bool,
 }
 
 impl TableLoading {
-    fn new(skip: bool, compact: bool) -> Self {
-        match (skip, compact) {
-            (true, _) => Self::Skip,
-            (false, true) => Self::Compact,
-            (false, false) => Self::Raw,
+    fn new(skip_tables: bool, compact: bool) -> Self {
+        if skip_tables {
+            Self::with_skip(TableSkip::all(), false)
+        } else {
+            Self::with_skip(TableSkip::default(), compact)
         }
+    }
+
+    fn with_skip(skip: TableSkip, compact: bool) -> Self {
+        Self { skip, compact }
+    }
+
+    fn skip(&self) -> &TableSkip {
+        &self.skip
+    }
+
+    fn compact(&self) -> bool {
+        self.compact
+    }
+
+    #[cfg(test)]
+    fn raw() -> Self {
+        Self::new(false, false)
+    }
+
+    #[cfg(test)]
+    fn skip_all() -> Self {
+        Self::new(true, false)
     }
 }
 
@@ -1454,14 +1707,21 @@ fn parse_file_document_unlimited(
     let file_path = Path::new(path);
     let loaded = read_file_classified(file_path, progress, digest).map_err(ParseLoadError::Io)?;
     let parse_slice = |data: &[u8], hash_source| {
-        parse_slice_document(data, filter, tables, parallel, progress, hash_source)
-            .map_err(ParseLoadError::Parse)
+        parse_slice_document(
+            data,
+            filter,
+            tables.clone(),
+            parallel,
+            progress,
+            hash_source,
+        )
+        .map_err(ParseLoadError::Parse)
     };
     let check = || ParseProgress::check_io(progress).map_err(ParseLoadError::Io);
     let parse_gzip = |compressed: &[u8]| {
         if parallel
             && let Some(document) =
-                gzip_pipe::try_parse_gzip_pipelined(compressed, filter, tables, progress)?
+                gzip_pipe::try_parse_gzip_pipelined(compressed, filter, tables.clone(), progress)?
         {
             return Ok(document);
         }
@@ -1497,7 +1757,7 @@ fn parse_file_document_unlimited(
         LoadedFile::Plain(data, None) => parse_slice(&data, true)?,
         LoadedFile::Gzip(data) => parse_gzip(&data)?,
     };
-    if tables == TableLoading::Compact {
+    if tables.compact() {
         document
             .share_table_storage(progress)
             .map_err(ParseLoadError::Parse)?;
@@ -1519,8 +1779,8 @@ fn parse_slice_document(
         p.source_len.store(data.len(), Relaxed);
     }
     if !parallel || data.len() < PARALLEL_MIN_BYTES {
-        let mut parser = Parser::from_slice(data, filter, tables == TableLoading::Skip)?;
-        parser.pack_cell_tables = tables == TableLoading::Compact;
+        let mut parser = Parser::from_slice_with_skip(data, filter, tables.skip().clone())?;
+        parser.pack_cell_tables = tables.compact();
         if let Some(p) = progress {
             p.scanned.store(data.len(), Relaxed);
             parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, 0));
@@ -1531,7 +1791,7 @@ fn parse_slice_document(
         return Ok(document);
     }
 
-    let mut parser = Parser::from_slice(data, filter, tables == TableLoading::Skip)?;
+    let mut parser = Parser::from_slice_with_skip(data, filter, tables.skip().clone())?;
     if let Some(p) = progress {
         parser.lexer.progress = Some(ProgressCursor::new(p, &p.scanned, 0));
     }
@@ -1558,7 +1818,7 @@ fn parse_slice_document(
             cells.push(parse_deferred_cell(
                 data,
                 cell,
-                tables,
+                tables.clone(),
                 units,
                 templates,
                 template_axes,
@@ -1572,7 +1832,7 @@ fn parse_slice_document(
             scaled_cells.push(parse_deferred_scaled_cell(
                 data,
                 cell,
-                tables,
+                tables.clone(),
                 units,
                 templates,
                 template_axes,
@@ -1604,7 +1864,7 @@ fn parse_slice_document(
                                 parse_deferred_cell(
                                     data,
                                     cell,
-                                    tables,
+                                    tables.clone(),
                                     units,
                                     templates,
                                     template_axes,
@@ -1621,7 +1881,7 @@ fn parse_slice_document(
                                 parse_deferred_scaled_cell(
                                     data,
                                     cell,
-                                    tables,
+                                    tables.clone(),
                                     units,
                                     templates,
                                     template_axes,
@@ -1669,11 +1929,11 @@ fn parse_deferred_cell(
     progress: Option<&ParseProgress>,
 ) -> Result<CellData, ParseError> {
     ParseProgress::check_parse(progress)?;
-    let mut parser = Parser::from_subslice(
+    let mut parser = Parser::from_subslice_with_skip(
         data,
         cell.body_start,
         cell.body_end,
-        tables == TableLoading::Skip,
+        tables.skip().clone(),
     )?;
     if let Some(p) = progress {
         parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, cell.body_start));
@@ -1689,7 +1949,7 @@ fn parse_deferred_cell(
         template_axes,
         template_index,
     );
-    if tables == TableLoading::Compact {
+    if tables.compact() {
         table_storage::pack_cell(&mut parsed, progress)?;
     }
     Ok(parsed)
@@ -1714,7 +1974,7 @@ fn parse_deferred_scaled_cell(
             body_start: cell.body_start,
             body_end: cell.body_end,
         },
-        tables,
+        tables.clone(),
         units,
         templates,
         template_axes,
@@ -3744,9 +4004,9 @@ pub(crate) struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Option<Token<'a>>,
     cell_filter: Option<&'a CellFilter>,
-    /// Skip floating-point table bodies (`cell_rise`, power, CCSN) without
-    /// materializing them. Structural metadata (pins, arcs, scalars) is kept.
-    skip_tables: bool,
+    /// Skip selected floating-point table/group bodies without materializing
+    /// them. Structural metadata (pins, arcs, scalars) is kept.
+    table_skip: TableSkip,
     /// Freeze each cell before accumulating the rest of a sequential parse.
     pack_cell_tables: bool,
     /// Validate nested groups while retaining only direct cell attributes.
@@ -3818,11 +4078,24 @@ impl<'a> Parser<'a> {
         cell_filter: Option<&'a CellFilter>,
         skip_tables: bool,
     ) -> Result<Self, ParseError> {
+        let skip = if skip_tables {
+            TableSkip::all()
+        } else {
+            TableSkip::default()
+        };
+        Self::new_with_skip(reader, cell_filter, skip)
+    }
+
+    fn new_with_skip(
+        reader: Box<dyn Read + 'a>,
+        cell_filter: Option<&'a CellFilter>,
+        table_skip: TableSkip,
+    ) -> Result<Self, ParseError> {
         let mut parser = Self {
             lexer: Lexer::new(reader)?,
             current: None,
             cell_filter,
-            skip_tables,
+            table_skip,
             pack_cell_tables: false,
             project_cells: false,
             previous_end: 0,
@@ -3834,16 +4107,30 @@ impl<'a> Parser<'a> {
         Ok(parser)
     }
 
+    #[cfg(test)]
     fn from_slice(
         data: &'a [u8],
         cell_filter: Option<&'a CellFilter>,
         skip_tables: bool,
     ) -> Result<Self, ParseError> {
+        let skip = if skip_tables {
+            TableSkip::all()
+        } else {
+            TableSkip::default()
+        };
+        Self::from_slice_with_skip(data, cell_filter, skip)
+    }
+
+    fn from_slice_with_skip(
+        data: &'a [u8],
+        cell_filter: Option<&'a CellFilter>,
+        table_skip: TableSkip,
+    ) -> Result<Self, ParseError> {
         let mut parser = Self {
             lexer: Lexer::from_subslice(data, 0, data.len()),
             current: None,
             cell_filter,
-            skip_tables,
+            table_skip,
             pack_cell_tables: false,
             project_cells: false,
             previous_end: 0,
@@ -3861,11 +4148,25 @@ impl<'a> Parser<'a> {
         end: usize,
         skip_tables: bool,
     ) -> Result<Self, ParseError> {
+        let skip = if skip_tables {
+            TableSkip::all()
+        } else {
+            TableSkip::default()
+        };
+        Self::from_subslice_with_skip(data, start, end, skip)
+    }
+
+    fn from_subslice_with_skip(
+        data: &'a [u8],
+        start: usize,
+        end: usize,
+        table_skip: TableSkip,
+    ) -> Result<Self, ParseError> {
         let mut parser = Self {
             lexer: Lexer::from_subslice(data, start, end),
             current: None,
             cell_filter: None,
-            skip_tables,
+            table_skip,
             pack_cell_tables: false,
             project_cells: false,
             previous_end: start,
@@ -4184,7 +4485,7 @@ impl<'a> Parser<'a> {
                         }
                         "normalized_driver_waveform" => {
                             let tmpl = args.first().cloned();
-                            if self.skip_tables {
+                            if self.table_skip.skip_driver_waveform() {
                                 self.skip_group_body_fast()?;
                             } else {
                                 units
@@ -4765,7 +5066,7 @@ impl<'a> Parser<'a> {
             if self.consume_symbol(b'(')? {
                 let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
-                    if self.skip_tables {
+                    if self.table_skip.skip_electromigration_table(&item_name) {
                         self.skip_group_body_fast()?;
                     } else {
                         let template = args.first().cloned();
@@ -5040,7 +5341,7 @@ impl<'a> Parser<'a> {
                 let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     if item_name == "vector" {
-                        if self.skip_tables {
+                        if self.table_skip.skip_dynamic_current_vector() {
                             self.skip_group_body_fast()?;
                         } else {
                             let tmpl = args.first().cloned();
@@ -5200,7 +5501,7 @@ impl<'a> Parser<'a> {
                 if is_power_table_group(&item_name) {
                     let template = self.read_single_optional_arg()?;
                     if self.consume_symbol(b'{')? {
-                        if self.skip_tables {
+                        if self.table_skip.skip_power_table(&item_name) {
                             self.skip_group_body_fast()?;
                         } else {
                             tables.push(
@@ -5214,7 +5515,7 @@ impl<'a> Parser<'a> {
                 } else if is_sigma_table_group(&item_name) {
                     let template = self.read_single_optional_arg()?;
                     if self.consume_symbol(b'{')? {
-                        if self.skip_tables {
+                        if self.table_skip.skip_sigma_table(&item_name, true) {
                             self.skip_group_body_fast()?;
                         } else {
                             let mut table =
@@ -5563,7 +5864,7 @@ impl<'a> Parser<'a> {
         let mut axes = [Vec::new(), Vec::new(), Vec::new()];
         while !self.consume_symbol(b'}')? {
             let item_name = self.take_word_cow()?;
-            if !self.skip_tables
+            if !self.table_skip.skips_all()
                 && matches!(item_name.as_ref(), "index_1" | "index_2" | "index_3")
                 && let Some(vals) = self.try_parse_float_parens()?
             {
@@ -5582,7 +5883,7 @@ impl<'a> Parser<'a> {
                 let args = self.read_args(&item_name)?;
                 if self.consume_symbol(b'{')? {
                     self.skip_group_body()?;
-                } else if !self.skip_tables {
+                } else if !self.table_skip.skips_all() {
                     match item_name.as_ref() {
                         "index_1" => axes[0] = parse_float_list(args.first()),
                         "index_2" => axes[1] = parse_float_list(args.first()),
@@ -5625,7 +5926,7 @@ impl<'a> Parser<'a> {
                             | "receiver_capacitance2_fall"
                     );
                     if is_receiver_table {
-                        if self.skip_tables {
+                        if self.table_skip.skip_timing_table(&item_name) {
                             self.skip_group_body_fast()?;
                         } else {
                             let template = args.first().cloned();
@@ -5673,7 +5974,7 @@ impl<'a> Parser<'a> {
                 } else if is_sigma_table_group(&item_name) {
                     let template = self.read_single_optional_arg()?;
                     if self.consume_symbol(b'{')? {
-                        if self.skip_tables {
+                        if self.table_skip.skip_sigma_table(&item_name, false) {
                             self.skip_group_body_fast()?;
                         } else {
                             let mut table =
@@ -5688,7 +5989,7 @@ impl<'a> Parser<'a> {
                 } else if is_timing_table_group(&item_name) {
                     let template = self.read_single_optional_arg()?;
                     if self.consume_symbol(b'{')? {
-                        if self.skip_tables {
+                        if self.table_skip.skip_timing_table(&item_name) {
                             self.skip_group_body_fast()?;
                         } else {
                             tables.push(
@@ -5767,7 +6068,7 @@ impl<'a> Parser<'a> {
                     "dc_current" => {
                         let template = self.read_single_optional_arg()?;
                         if self.consume_symbol(b'{')? {
-                            if self.skip_tables {
+                            if self.table_skip.skip_ccsn_leaf(&name, "dc_current") {
                                 self.skip_group_body_fast()?;
                             } else {
                                 dc_current = Some(
@@ -5782,7 +6083,7 @@ impl<'a> Parser<'a> {
                     "output_voltage_rise" => {
                         let _ = self.read_single_optional_arg()?;
                         if self.consume_symbol(b'{')? {
-                            if self.skip_tables {
+                            if self.table_skip.skip_ccsn_leaf(&name, "output_voltage_rise") {
                                 self.skip_group_body_fast()?;
                             } else {
                                 let table = self.parse_timing_table_body(String::new(), None)?;
@@ -5797,7 +6098,7 @@ impl<'a> Parser<'a> {
                     "output_voltage_fall" => {
                         let _ = self.read_single_optional_arg()?;
                         if self.consume_symbol(b'{')? {
-                            if self.skip_tables {
+                            if self.table_skip.skip_ccsn_leaf(&name, "output_voltage_fall") {
                                 self.skip_group_body_fast()?;
                             } else {
                                 let table = self.parse_timing_table_body(String::new(), None)?;
@@ -5870,7 +6171,9 @@ impl<'a> Parser<'a> {
         mut name: String,
         mut template: Option<String>,
     ) -> Result<TimingTableData, ParseError> {
-        if let Some((full, limit)) = self.lexer.slice_backing() {
+        if !self.table_skip.has_name("vector")
+            && let Some((full, limit)) = self.lexer.slice_backing()
+        {
             let start = self.current_offset();
             match simd_scan::try_parse_timing_table_slice(full, start, limit, name, template) {
                 Ok((table, after_close)) => {
@@ -5913,11 +6216,16 @@ impl<'a> Parser<'a> {
                 if item_name.as_ref() == "vector" {
                     let vtemplate = self.read_single_optional_arg()?;
                     if self.consume_symbol(b'{')? {
-                        if vectors.is_empty() {
-                            vectors.reserve(16);
+                        if self.table_skip.skip_vector_group() {
+                            self.skip_group_body_fast()?;
+                        } else {
+                            if vectors.is_empty() {
+                                vectors.reserve(16);
+                            }
+                            vectors.push(
+                                self.parse_timing_table_body(item_name.into_owned(), vtemplate)?,
+                            );
                         }
-                        vectors
-                            .push(self.parse_timing_table_body(item_name.into_owned(), vtemplate)?);
                     }
                     self.consume_symbol(b';')?;
                 } else {
@@ -7567,6 +7875,7 @@ pub enum ParseLoadError {
     Io(io::Error),
     Parse(ParseError),
     Memory { limit: usize, observed: usize },
+    SkipKinds(String),
 }
 
 impl fmt::Display for ParseError {
@@ -7590,6 +7899,7 @@ impl fmt::Display for ParseLoadError {
                 f,
                 "Liberty parse memory limit exceeded: observed {observed} bytes > limit {limit} bytes"
             ),
+            ParseLoadError::SkipKinds(message) => f.write_str(message),
         }
     }
 }
@@ -7601,7 +7911,7 @@ impl std::error::Error for ParseLoadError {
         match self {
             ParseLoadError::Io(err) => err.source(),
             ParseLoadError::Parse(err) => err.source(),
-            ParseLoadError::Memory { .. } => None,
+            ParseLoadError::Memory { .. } | ParseLoadError::SkipKinds(_) => None,
         }
     }
 }
@@ -9464,6 +9774,28 @@ mod parallel_parse_tests {
         let filter = CellFilter::regex(r"^(?=a)+a$").unwrap();
         assert_eq!(filter.widened_patterns().unwrap().1, r"^a$");
         assert!(filter.matches("a"));
+    }
+
+    #[test]
+    fn skip_kinds_validate_and_match_families_and_exact_groups() {
+        let skip = TableSkip::from_kinds(&[
+            "cell_delay".to_string(),
+            "rise_power".to_string(),
+            "ocv_sigma_cell_rise".to_string(),
+        ])
+        .unwrap();
+        assert!(skip.skip_timing_table("cell_rise"));
+        assert!(skip.skip_timing_table("cell_fall"));
+        assert!(!skip.skip_timing_table("rise_transition"));
+        assert!(skip.skip_power_table("rise_power"));
+        assert!(!skip.skip_power_table("fall_power"));
+        assert!(skip.skip_sigma_table("ocv_sigma_cell_rise", false));
+        assert!(!skip.skip_sigma_table("ocv_std_dev_cell_rise", false));
+        assert!(TableSkip::from_kinds(&["not_a_kind".to_string()]).is_err());
+        assert!(TableSkip::all().skip_timing_table("cell_rise"));
+        let internal = TableSkip::from_kinds(&["internal_power".to_string()]).unwrap();
+        assert!(internal.skip_sigma_table("ocv_sigma_rise_power", true));
+        assert!(!internal.skip_sigma_table("ocv_sigma_cell_rise", false));
     }
 
     #[test]

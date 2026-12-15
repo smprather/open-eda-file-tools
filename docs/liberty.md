@@ -568,6 +568,13 @@ doc = lt.parse_file(
 
 buffers = lt.parse_file("library.lib.gz", cell_regex=r"^(BUF|INV)_X\d+$")
 
+# Keep delay, transition, and LVF sigma tables, skipping CCSN, CCS current
+# waveforms, driver waveforms, internal power, and constraints:
+delay_only = lt.parse_file(
+    "library.lib.gz",
+    skip_kinds=["ccsn", "output_current", "driver_waveform", "internal_power", "constraint"],
+)
+
 # Skip timing, power, and CCSN table bodies when only pins,
 # directions, attributes, or ff/latch groups are needed:
 structural = lt.parse_file("generic80_ss_125c_1p116v_0p84v.lib", skip_tables=True)
@@ -587,6 +594,25 @@ invalid pattern or a combination of `cells` and `cell_regex` raises
 `ValueError` before file I/O. A pattern that matches nothing produces a
 document with no cells and preserves the library metadata.
 
+`skip_kinds` skips selected table kinds at the byte level instead of dropping
+every table. Family aliases are `"cell_delay"` (`cell_rise`/`cell_fall`),
+`"transition"` (`rise_transition`/`fall_transition`), `"constraint"`
+(`rise_constraint`/`fall_constraint`), `"output_current"`
+(`output_current_rise`/`output_current_fall`), `"ccst"`, `"ccsp"`,
+`"retaining"`, `"receiver_capacitance"`, `"internal_power"`, `"ocv_sigma"` (all
+LVF sigma and moment groups), `"ccsn"` (all CCSN stage waves),
+`"driver_waveform"` (`normalized_driver_waveform`), `"electromigration"`, and
+`"dynamic_current"`. Any exact table or vector group name is also accepted,
+such as `"cell_rise"`, `"rise_power"`, `"vector"`, `"ocv_sigma_cell_rise"`,
+`"em_max_toggle_rate"`, `"ccsn_first_stage"`, or
+`"receiver_capacitance2_fall"`. An unknown kind raises `ValueError` before file
+I/O, even when `skip_tables=True`. A single string is accepted as one kind.
+Containers and scalar metadata remain as with `skip_tables`: timing arcs,
+`internal_power` groups, CCSN stage scalars, electromigration groups, and
+`dynamic_current`/`switching_group`/`pg_current` groups stay present, while
+the skipped table and vector lists are empty. `skip_tables=True` remains
+equivalent to skipping every table kind.
+
 For a hard ceiling instead of relying on a pool-size estimate, pass
 `max_memory_bytes`:
 
@@ -601,7 +627,7 @@ call raises `MemoryError` instead of letting the process abort. The ceiling
 includes pre-existing process memory and the input buffer. On non-Linux
 platforms requesting a limit returns an error because RSS monitoring is
 unavailable. `max_memory_bytes` composes with cell filters, `skip_tables`,
-`progress`, and both thread modes.
+`skip_kinds`, `progress`, and both thread modes.
 
 For pool sizing, a local table-heavy full parse with four threads peaked at
 roughly 3.1–3.6× the decompressed input size (500 MiB synthetic plain: 1.6 GiB
@@ -627,12 +653,12 @@ Intermediate updates are limited to one every 50 ms and require at least one
 percentage point of new progress. The first and final calls are immediate.
 The callback runs on the calling Python thread. Raise an exception from it to
 cancel the parse and propagate that exception to the caller. Progress works
-with cell filters, `skip_tables`, and either thread mode.
+with cell filters, `skip_tables`, `skip_kinds`, and either thread mode.
 
 ## Current API
 
 ```python
-lt.parse_file(path, cells=None, *, cell_regex=None, skip_tables=False, progress=None, max_memory_bytes=None) -> LibertyDocument
+lt.parse_file(path, cells=None, *, cell_regex=None, skip_tables=False, skip_kinds=None, progress=None, max_memory_bytes=None) -> LibertyDocument
 lt.compare(a, b, *, cells=None, cell=None, interpolate=False) -> Comparison
 
 lt.UnitMismatch        # a table not compared: the unit dimension differs
@@ -1006,8 +1032,8 @@ pre-parse resident memory and is measured before any allocator trimming.
 memory in the clock roles used by `def_tools`. Pins, buses and bundles carry
 their `memory_read` / `memory_write` ports (`address`, `clocked_on`, `enable`)
 and any `electromigration` groups; electromigration tables resolve their
-templates and axes exactly like timing tables, and `skip_tables=True` keeps the
-groups with empty table lists.
+templates and axes exactly like timing tables, and `skip_tables=True` or
+`skip_kinds=["electromigration"]` keeps the groups with empty table lists.
 
 `cell.statetable()` splits the `table` string on commas into per-row segments
 and parses each segment into `(inputs, present_state, next_state)`, split on

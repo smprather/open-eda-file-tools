@@ -720,7 +720,7 @@ pub(super) fn try_parse_gzip_pipelined(
     tables: TableLoading,
     progress: Option<&ParseProgress>,
 ) -> Result<Option<Document>, ParseLoadError> {
-    let skip_tables = tables == TableLoading::Skip;
+    let table_skip = tables.skip().clone();
     if compressed.len() < PIPELINE_MIN_COMPRESSED_BYTES || crate::threads::budget() <= 1 {
         return Ok(None);
     }
@@ -787,7 +787,11 @@ pub(super) fn try_parse_gzip_pipelined(
 
             // Spawn the consumer coordinator onto the Rayon pool; the calling
             // thread stays 100% dedicated to pure raw-DEFLATE `zlib-rs` inflation!
+            let consumer_tables = tables.clone();
+            let consumer_skip = table_skip.clone();
             scope.spawn(move |inner_scope| {
+                let tables = consumer_tables;
+                let table_skip = consumer_skip;
                 let wait_for_more = |prev_len: usize| -> (usize, bool) {
                     let mut spins = 0u32;
                     loop {
@@ -901,15 +905,16 @@ pub(super) fn try_parse_gzip_pipelined(
                 // SAFETY: `first_cell_pos <= cur_len` was published via `Acquire`.
                 header_slice.extend_from_slice(unsafe { shared_ref.read_prefix(first_cell_pos) });
                 header_slice.extend_from_slice(b"\n}\n");
-                let document = match Parser::from_slice(&header_slice, None, skip_tables)
-                    .and_then(|mut p| p.parse_document())
-                {
-                    Ok(doc) => doc,
-                    Err(_) => {
-                        consumer_aborted_ref.store(true, Ordering::Release);
-                        return;
-                    }
-                };
+                let document =
+                    match Parser::from_slice_with_skip(&header_slice, None, table_skip.clone())
+                        .and_then(|mut p| p.parse_document())
+                    {
+                        Ok(doc) => doc,
+                        Err(_) => {
+                            consumer_aborted_ref.store(true, Ordering::Release);
+                            return;
+                        }
+                    };
                 drop(header_slice);
 
                 let units = document.units;
@@ -1231,6 +1236,7 @@ pub(super) fn try_parse_gzip_pipelined(
                                 }
                                 let batch_id = next_batch_id;
                                 next_batch_id += 1;
+                                let batch_tables = tables.clone();
                                 parse_scope.spawn(move |_| {
                                     if ParseProgress::is_cancelled(progress) {
                                         return;
@@ -1243,7 +1249,7 @@ pub(super) fn try_parse_gzip_pipelined(
                                             parse_deferred_cell(
                                                 data,
                                                 cell,
-                                                tables,
+                                                batch_tables.clone(),
                                                 units,
                                                 templates_ref,
                                                 template_axes_ref,
@@ -1480,7 +1486,7 @@ pub(super) fn try_parse_gzip_pipelined(
         late_slice.extend_from_slice(&late_tail);
         late_slice.extend_from_slice(b"\n}\n");
 
-        let late_doc = match Parser::from_slice(&late_slice, filter, skip_tables)
+        let late_doc = match Parser::from_slice_with_skip(&late_slice, filter, table_skip.clone())
             .and_then(|mut p| p.parse_document())
         {
             Ok(doc) => doc,
@@ -1593,7 +1599,7 @@ pub(super) fn try_parse_gzip_pipelined(
         &style,
     );
 
-    if tables == TableLoading::Compact {
+    if tables.compact() {
         for (_, cell) in &mut document.scaled_cells {
             super::table_storage::pack_cell(cell, progress).map_err(ParseLoadError::Parse)?;
         }
@@ -1794,7 +1800,7 @@ mod tests {
 
         let regex = CellFilter::regex(r"^(C0010|C0250|SCALED_X)$").unwrap();
         let regex_doc =
-            try_parse_gzip_pipelined(&compressed, Some(&regex), TableLoading::Skip, None)
+            try_parse_gzip_pipelined(&compressed, Some(&regex), TableLoading::skip_all(), None)
                 .unwrap()
                 .expect("regex selection should use the gzip pipeline");
         assert_eq!(regex_doc.cell_spans, gz_filt.cell_spans);
@@ -1807,7 +1813,7 @@ mod tests {
         let mut bad_crc = compressed.clone();
         let clen = bad_crc.len();
         bad_crc[clen - 7] ^= 0x55;
-        let err = try_parse_gzip_pipelined(&bad_crc, None, TableLoading::Raw, None).unwrap_err();
+        let err = try_parse_gzip_pipelined(&bad_crc, None, TableLoading::raw(), None).unwrap_err();
         assert!(matches!(err, ParseLoadError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
 
         // Truncated streams must fail with an I/O error end-to-end.
