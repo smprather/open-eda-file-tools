@@ -964,7 +964,7 @@ pub struct TimingTableData {
 
 #[derive(Debug, Clone)]
 enum TableEncoding {
-    Samples(PackedValues),
+    Samples(Arc<PackedValues>),
     Wave(WaveView),
 }
 
@@ -1040,7 +1040,7 @@ impl TimingTableData {
     #[doc(hidden)]
     pub fn table_values(&self) -> FloatValues<'_> {
         match self.encoding.as_deref() {
-            Some(TableEncoding::Samples(values)) => FloatValues::Packed(values),
+            Some(TableEncoding::Samples(values)) => FloatValues::Packed(&**values),
             Some(TableEncoding::Wave(wave)) => wave.values(),
             None => FloatValues::Raw(&self.values),
         }
