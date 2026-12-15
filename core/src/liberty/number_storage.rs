@@ -250,9 +250,7 @@ impl PackedValues {
                 }
                 KIND_SPARSE => {
                     let block_len = (self.len - origin).min(BLOCK);
-                    for i in low..high {
-                        out.push(decode_sparse_value(header, &self.words, i, block_len));
-                    }
+                    decode_sparse_range(header, &self.words, low, high, block_len, &mut out);
                 }
                 _ => {
                     let scale = SCALES[header.scale_idx as usize];
@@ -720,6 +718,63 @@ fn sparse_layout_words(
     (bitmap_words, exact_count, residual_words)
 }
 
+/// Bulk-decodes `low..high` of one sparse block in a single sequential
+/// pass: the bitmap/residual layout is read once, exact and exception
+/// ranks before `low` are precomputed by popcount, and residuals are
+/// then extracted in order.
+fn decode_sparse_range(
+    header: &BlockHeader,
+    words: &[u64],
+    low: usize,
+    high: usize,
+    block_len: usize,
+    out: &mut Vec<f64>,
+) {
+    let offset = header.offset as usize;
+    let bitmap_words = block_len.div_ceil(64);
+    let (_, _, residual_words) = sparse_layout_words(words, header, block_len);
+    let scale = SCALES[header.scale_idx as usize];
+    let width = header.width as usize;
+    // Ranks before `low`: exact count from bitmap popcounts, exceptions
+    // are the complement within the prefix.
+    let low_word = low / 64;
+    let mut rank_exact = 0usize;
+    for w in 0..low_word {
+        rank_exact += words[offset + w].count_ones() as usize;
+    }
+    if low % 64 != 0 {
+        let mask = (1u64 << (low % 64)) - 1;
+        rank_exact += (words[offset + low_word] & mask).count_ones() as usize;
+    }
+    let mut exc_rank = low - rank_exact;
+    let residual_base = offset + bitmap_words;
+    let exceptions_base = residual_base + residual_words;
+    let mut bit_pos = rank_exact * width;
+    for i in low..high {
+        let is_exact = (words[offset + i / 64] >> (i % 64)) & 1 == 1;
+        if is_exact {
+            let integer = if width == 0 {
+                header.base + header.slope * i as i64
+            } else {
+                debug_assert!(width < 64);
+                let word = residual_base + (bit_pos >> 6);
+                let shift = bit_pos & 63;
+                let mut delta = words[word] >> shift;
+                if shift + width > 64 {
+                    delta |= words[word + 1] << (64 - shift);
+                }
+                delta &= (1_u64 << width) - 1;
+                bit_pos += width;
+                header.base + header.slope * i as i64 + delta as i64
+            };
+            out.push(integer as f64 / scale);
+        } else {
+            out.push(f64::from_bits(words[exceptions_base + exc_rank]));
+            exc_rank += 1;
+        }
+    }
+}
+
 /// Decodes one decimal-block value at intra-block `intra`.
 #[inline]
 fn decode_decimal(header: &BlockHeader, words: &[u64], intra: usize) -> f64 {
@@ -961,6 +1016,49 @@ mod tests {
                 Some(values[range.start + mid].to_bits()),
                 "window {range:?} mid"
             );
+        }
+    }
+
+    #[test]
+    fn sparse_bulk_windows_match_random_access() {
+        // Exceptions before, inside, and after every probed window; bulk
+        // range decoding must agree with per-index random access everywhere.
+        let mut values = sparse_fixture();
+        values.extend((0..100).map(|i| (i * 3) as f64 / 1000.0));
+        values[BLOCK + 7] = f64::from_bits(0x7ff8_0000_0000_0999);
+        let packed = PackedValues::try_pack(&values).expect("sparse windows pack");
+        assert_eq!(packed.blocks[0].kind, KIND_SPARSE);
+        for start in [
+            0usize,
+            1,
+            5,
+            63,
+            64,
+            65,
+            127,
+            128,
+            200,
+            254,
+            BLOCK + 7,
+            values.len() - 1,
+        ] {
+            for end in [start + 1, (start + 40).min(values.len()), values.len()] {
+                let window = packed.window(start..end);
+                let bulk = window.to_vec();
+                assert_eq!(bulk.len(), end - start, "range {start}..{end}");
+                for (offset, &value) in bulk.iter().enumerate() {
+                    assert_eq!(
+                        value.to_bits(),
+                        values[start + offset].to_bits(),
+                        "range {start}..{end} offset {offset}"
+                    );
+                    assert_eq!(
+                        window.get(offset).map(|v| v.to_bits()),
+                        Some(value.to_bits()),
+                        "range {start}..{end} get {offset}"
+                    );
+                }
+            }
         }
     }
 
