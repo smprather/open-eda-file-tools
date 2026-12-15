@@ -14,6 +14,8 @@ mod clock_roles;
 #[cfg(test)]
 mod digest_perf;
 mod gzip_pipe;
+#[doc(hidden)]
+pub mod number_storage;
 mod progress;
 pub(crate) mod simd_scan;
 mod table_storage;
