@@ -989,6 +989,18 @@ The parser releases spare numeric table and waveform buffer capacity when it
 finalizes the library. Table coordinates and samples preserve their parsed
 `f64` values.
 
+Immutable table and waveform storage stays bit-exact while sharing more data.
+Table values pack into exact-decimal, raw, or sparse-exception blocks; small
+tables pack whenever packing saves bytes, and blocks of at least 64 values may
+choose a smaller decimal scale with raw exception values when that is smaller.
+Duplicate packed table value payloads are hash-consed within the library.
+CCS wave sets store one concatenated time/value stream pair per set; identical
+stream pairs are hash-consed across the library, while repeated single-wave
+values keep their shared representation. Wave streams use production-first
+sparse rescue without replacing accepted decimal blocks. Table lookups and
+wave reads remain O(1) per value; sparse blocks and shared streams trade a
+small amount of parse/access time for lower memory.
+
 On the 500 MB fixture from issue #36, a regex selected 10 of 24,549 cells.
 Medians of nine fresh processes on a Ryzen 9 5900X, using the default thread
 budget and a warm file cache, were 83 ms before and 76 ms with the digest on

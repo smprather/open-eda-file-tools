@@ -233,7 +233,7 @@ impl FrozenWaves {
         }
         offsets.push([times.len() as u32, values.len() as u32]);
 
-        let packed_times = PackedValues::try_pack(&times);
+        let packed_times = PackedValues::try_pack_strict(&times);
         // A short voltage waveform often uses the same voltage levels for
         // every slew. Keep a single copy, later shared across wave sets.
         let repeated = if value_len <= 64 && set.entries.len() > 1 {
@@ -254,7 +254,10 @@ impl FrozenWaves {
         let packed_values = if repeated {
             None
         } else {
-            PackedValues::try_pack(&values)
+            // Wave streams use strict production-first sparse rescue: sparse
+            // blocks replace only raw fallbacks, never accepted decimal
+            // blocks. Min-choice on large tables is handled by table_storage.
+            PackedValues::try_pack_strict(&values)
         };
         let layout = if let Some(dense) = dense {
             Layout::Dense {

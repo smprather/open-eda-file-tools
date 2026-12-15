@@ -176,12 +176,17 @@ log carry mutable state. Core parsing and the binding's document construction
 run with the GIL released.
 
 Liberty bindings pack eligible numeric samples during cell parsing and share
-bit-identical grids and table metadata when publishing the document. Dense CCS
-groups share slew/load grids and one reference time per slew where applicable.
-Their lazy wave handles keep the immutable streams alive independently of the
-document. Binding code reads table axes and values through the `table_*`
-accessors on `TimingTableData`. The Rust `LibraryIndex::cell` API returns owned
-table and waveform fields.
+bit-identical grids, table metadata, packed table value payloads, and
+concatenated CCS wave stream pairs when publishing the document. Small tables
+are packed whenever `PackedValues` saves bytes (there is no 64-value floor).
+Table blocks use exact-decimal packing with sparse raw-exception rescue on raw
+fallbacks and min-choice on large blocks; wave streams use strict
+production-first sparse rescue. Dense CCS groups share slew/load grids and one
+reference time per slew where applicable, and repeated single-wave values keep
+their shared representation. The lazy wave handles keep the immutable streams
+alive independently of the document. Binding code reads table axes and values
+through the `table_*` accessors on `TimingTableData`. The Rust
+`LibraryIndex::cell` API returns owned table and waveform fields.
 
 ### Python layer (`liberty_tools/__init__.py`)
 
@@ -243,6 +248,7 @@ Logic-symbol rendering lessons learned:
 - **Template keywords are open-ended**: `ocv_table_template`, `iv_table_template`, `propagation_lut_template`, `em_lut_template` and `compact_lut_template` register name/axes in `Document.templates` exactly like `lu_table_template`/`power_lut_template`/`output_current_template`, late declarations included.
 - **GIL released during heavy work**: `parse_file`, `LibraryIndex::open`, `LibraryIndex::cell`, and `LibraryIndex::cell_source` run their pure-Rust parse/extract inside `py.detach(...)` (pyo3 0.28's renamed `allow_threads`) and convert `io::Error`/`ParseError` to `PyErr` **outside** the closure (error enums `ParseLoadError`/`CellLookupError`/`CellSourceError`). This lets many libraries parse concurrently; keep new heavy entry points GIL-free the same way.
 - **High-throughput parallel Liberty parsing (`core/src/liberty/simd_scan.rs`, `core/src/liberty/gzip_pipe.rs`)**: `parse_file` (`core::liberty::parse_file_document`) reads into memory (using Unix parallel `pread` for uncompressed files >= 8 MiB when `threads::budget() > 1`) and parses via the zero-copy slice lexer (`TokenKind::Borrowed(&[u8])`) honoring the shared `threads` CPU limit (`set_threads` / `get_threads`). When `budget() <= 1`, it runs strictly single-threaded with no Rayon calls; when `budget() > 1` and the input is >= 64 KiB, Stage-1 cell-boundary discovery uses runtime-dispatched AVX2 + PCLMULQDQ 64-byte structural brace skipping (and speculative inductively-verified parallel chunk scanning for >= 4 MiB inputs, shared with `LibraryIndex::open`), followed by parallel cell parsing and 4-lane striped parallel chunked source hashing (`fast_source_hash`) inside `threads::install`. For `.lib.gz` inputs, `gzip_pipe.rs` uses exact RFC 1952 `ISIZE`-preallocated in-memory `zlib-rs` inflation, parallel block-level decompression for BGZF (`FEXTRA` `BC`) streams, and an overlapped single-buffer producer-consumer pipeline (`try_parse_gzip_pipelined`) for standard single-member `.lib.gz` >= 128 KiB that overlaps raw DEFLATE inflation with concurrent AVX2 cell scanning, parallel cell parsing, `fast_source_hash`, and GF(2)-combined CRC32 verification. Timing/CCST/CCSN table bodies use a direct `&[u8]` fast path (`try_parse_timing_table_slice`) with bit-exact Clinger ASCII `f64` parsing and flat `CcsVectorSet` storage (`#[doc(hidden)]` compact vector arenas, resolved once per wave container and materialized on demand in Python bindings or eagerly in `LibraryIndex::cell()`), preserving file-order cells, `cell_spans`, `cells=[...]`, `skip_tables=True`, and surgical `to_string()`/`write()`.
+- **Immutable table/wave storage is bit-exact and O(1) per value.** `PackedValues` blocks are raw, exact-decimal, or sparse-exception: sparse blocks keep an exact-value bitmap, base/slope residuals, and raw exception `f64` bits in the words arena under the unchanged 24-byte header. Table values attempt sparse rescue on raw fallback blocks and min-choice on blocks >= 64 values; wave streams use strict rescue only (accepted decimal blocks are never replaced). Packed table payloads are hash-consed by exact bits via `Arc`; concatenated CCS wave stream pairs are interned by sampled fingerprint plus exact bit equality, with `Stream::Repeated` only ever matching another `Repeated` stream. `try_pack` / `try_pack_strict` keep the codec deterministic; no lossy f32 path.
 - **Flat table values are row-major with `index_1` slowest**: `values[i * len(index_2) + j]` for 2-D, `values[i * len(index_2) * len(index_3) + j * len(index_3) + k]` for 3-D. `table_position()` and `flat_index()` must stay consistent with this; `TimingTable::lookup`/`value_at` are the supported way to read a point.
 - **Timing-table interpolation runs in the native layer.** The new lookups
   share the exact lookup's axis roles. Axes must be finite and strictly
