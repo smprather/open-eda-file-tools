@@ -23,6 +23,7 @@ def parse_file(
     *,
     cell_regex: str | None = None,
     progress: Callable[[int, int], object] | None = None,
+    max_memory_bytes: int | None = None,
 ) -> Document: ...
 
 @final

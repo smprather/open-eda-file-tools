@@ -15,6 +15,7 @@ mod dense_ccs;
 #[cfg(test)]
 mod digest_perf;
 mod gzip_pipe;
+mod memory;
 #[doc(hidden)]
 pub mod number_storage;
 mod progress;
@@ -1120,17 +1121,214 @@ const PARALLEL_MIN_CELLS: usize = 2;
 pub enum CellFilter {
     Names(HashSet<String>),
     Regex(Regex),
+    WidenedRegex {
+        regex: Regex,
+        original: String,
+        widened: String,
+    },
+}
+
+fn lookaround_prefix_len(rest: &str) -> Option<usize> {
+    if rest.starts_with("(?=") || rest.starts_with("(?!") {
+        Some(3)
+    } else if rest.starts_with("(?<=") || rest.starts_with("(?<!") {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn skip_char_class(pattern: &str, start: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'^' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+    }
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = pattern[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {
+                let ch = pattern[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn lookaround_group_end(pattern: &str, body_start: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let mut i = body_start;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = pattern[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+            }
+            b'[' => {
+                i = skip_char_class(pattern, i)?;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {
+                let ch = pattern[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Skip a repetition operator attached to a removed look-around group. A
+/// leftover quantifier would bind to the preceding atom and could narrow the
+/// widened regex.
+fn skip_quantifier(pattern: &str, start: usize) -> usize {
+    let bytes = pattern.as_bytes();
+    let Some(&first) = bytes.get(start) else {
+        return start;
+    };
+    if matches!(first, b'*' | b'+' | b'?') {
+        let mut end = start + 1;
+        if bytes.get(end).is_some_and(|b| matches!(b, b'?' | b'+')) {
+            end += 1;
+        }
+        return end;
+    }
+    if first != b'{' {
+        return start;
+    }
+    let mut i = start + 1;
+    let mut digits = 0usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_digit() {
+            digits += 1;
+            i += 1;
+        } else if byte == b',' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 || bytes.get(i) != Some(&b'}') {
+        return start;
+    }
+    let mut end = i + 1;
+    if bytes.get(end).is_some_and(|b| matches!(b, b'?' | b'+')) {
+        end += 1;
+    }
+    end
+}
+
+/// Remove look-around groups from a pattern. Removing an assertion only widens
+/// what the remaining regex matches, so the result is a safe prefilter for the
+/// original Python `re` pattern. Returns `None` when there is nothing to remove
+/// or the pattern's groups are unbalanced.
+fn strip_lookaround(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let start = i;
+                i += 1;
+                if i < bytes.len() {
+                    let ch = pattern[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+                out.push_str(&pattern[start..i]);
+            }
+            b'[' => {
+                let end = skip_char_class(pattern, i)?;
+                out.push_str(&pattern[i..end]);
+                i = end;
+            }
+            b'(' => {
+                if let Some(prefix_len) = lookaround_prefix_len(&pattern[i..]) {
+                    i = lookaround_group_end(pattern, i + prefix_len)?;
+                    i = skip_quantifier(pattern, i);
+                    changed = true;
+                } else {
+                    out.push('(');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = pattern[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 impl CellFilter {
     pub fn regex(pattern: &str) -> Result<Self, regex::Error> {
-        Regex::new(pattern).map(Self::Regex)
+        match Regex::new(pattern) {
+            Ok(regex) => Ok(Self::Regex(regex)),
+            Err(err) if err.to_string().contains("look-around") => {
+                let widened = strip_lookaround(pattern).ok_or(err)?;
+                let regex = Regex::new(&widened)?;
+                Ok(Self::WidenedRegex {
+                    regex,
+                    original: pattern.to_string(),
+                    widened,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `(original, widened)` when unsupported look-around was removed.
+    pub fn widened_patterns(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::WidenedRegex {
+                original, widened, ..
+            } => Some((original, widened)),
+            _ => None,
+        }
     }
 
     fn matches(&self, name: &str) -> bool {
         match self {
             Self::Names(names) => names.contains(name),
-            Self::Regex(regex) => regex.is_match(name),
+            Self::Regex(regex) | Self::WidenedRegex { regex, .. } => regex.is_match(name),
         }
     }
 }
@@ -1172,6 +1370,7 @@ pub fn parse_file_document_filtered(
         TableLoading::new(skip_tables, false),
         progress,
         true,
+        None,
     )
 }
 
@@ -1182,12 +1381,24 @@ pub fn parse_file_document_for_binding(
     skip_tables: bool,
     progress: Option<&ParseProgress>,
 ) -> Result<Document, ParseLoadError> {
+    parse_file_document_for_binding_with_limit(path, filter, skip_tables, progress, None)
+}
+
+#[doc(hidden)]
+pub fn parse_file_document_for_binding_with_limit(
+    path: &str,
+    filter: Option<&CellFilter>,
+    skip_tables: bool,
+    progress: Option<&ParseProgress>,
+    max_memory_bytes: Option<usize>,
+) -> Result<Document, ParseLoadError> {
     parse_file_document_inner(
         path,
         filter,
         TableLoading::new(skip_tables, true),
         progress,
         true,
+        max_memory_bytes,
     )
 }
 
@@ -1209,6 +1420,30 @@ impl TableLoading {
 }
 
 fn parse_file_document_inner(
+    path: &str,
+    filter: Option<&CellFilter>,
+    tables: TableLoading,
+    progress: Option<&ParseProgress>,
+    digest: bool,
+    max_memory_bytes: Option<usize>,
+) -> Result<Document, ParseLoadError> {
+    let Some(limit) = max_memory_bytes else {
+        return parse_file_document_unlimited(path, filter, tables, progress, digest);
+    };
+    let owned_progress;
+    let progress = match progress {
+        Some(progress) => progress,
+        None => {
+            owned_progress = ParseProgress::default();
+            &owned_progress
+        }
+    };
+    memory::parse_with_limit(limit, progress, || {
+        parse_file_document_unlimited(path, filter, tables, Some(progress), digest)
+    })
+}
+
+fn parse_file_document_unlimited(
     path: &str,
     filter: Option<&CellFilter>,
     tables: TableLoading,
@@ -2145,6 +2380,9 @@ fn read_file_classified(
     if let Some(p) = progress {
         p.read_len.store(file_len, Relaxed);
         p.read.store(header_len, Relaxed);
+        if file_len > 0 {
+            p.check_memory_room(file_len.saturating_add(1))?;
+        }
     }
     if crate::input::has_gzip_magic(&header[..header_len]) {
         let mut compressed = Vec::with_capacity(file_len.saturating_add(1).max(header_len));
@@ -7328,6 +7566,7 @@ impl ParseError {
 pub enum ParseLoadError {
     Io(io::Error),
     Parse(ParseError),
+    Memory { limit: usize, observed: usize },
 }
 
 impl fmt::Display for ParseError {
@@ -7347,6 +7586,10 @@ impl fmt::Display for ParseLoadError {
         match self {
             ParseLoadError::Io(err) => write!(f, "{err}"),
             ParseLoadError::Parse(err) => write!(f, "{err}"),
+            ParseLoadError::Memory { limit, observed } => write!(
+                f,
+                "Liberty parse memory limit exceeded: observed {observed} bytes > limit {limit} bytes"
+            ),
         }
     }
 }
@@ -7358,6 +7601,7 @@ impl std::error::Error for ParseLoadError {
         match self {
             ParseLoadError::Io(err) => err.source(),
             ParseLoadError::Parse(err) => err.source(),
+            ParseLoadError::Memory { .. } => None,
         }
     }
 }
@@ -9187,6 +9431,39 @@ mod parallel_parse_tests {
         assert_documents_equal(&seq, &par);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cell_filter_strips_lookaround_and_keeps_classes_escapes_and_nesting() {
+        let filter = CellFilter::regex(r"^(?=X)X[A()](?=(?:B|C))B(?<=Y)Y$").unwrap();
+        let (original, widened) = filter.widened_patterns().unwrap();
+        assert_eq!(original, r"^(?=X)X[A()](?=(?:B|C))B(?<=Y)Y$");
+        assert_eq!(widened, r"^X[A()]BY$");
+        assert!(filter.matches("X(BY"));
+        assert!(filter.matches("X)BY"));
+        assert!(!filter.matches("XZBY"));
+
+        let filter = CellFilter::regex(r"^X\((?=Y)Y\)$").unwrap();
+        assert_eq!(filter.widened_patterns().unwrap().1, r"^X\(Y\)$");
+        assert!(filter.matches("X(Y)"));
+
+        let filter = CellFilter::regex(r"^[(?=)](?!Z)$").unwrap();
+        assert_eq!(filter.widened_patterns().unwrap().1, r"^[(?=)]$");
+        assert!(filter.matches("("));
+        assert!(!filter.matches("A"));
+
+        let filter = CellFilter::regex(r"^A(?!B(?!C)D)E$").unwrap();
+        assert_eq!(filter.widened_patterns().unwrap().1, r"^AE$");
+        assert!(filter.matches("AE"));
+
+        let filter = CellFilter::regex(r"^a(?=b){2}.$").unwrap();
+        assert_eq!(filter.widened_patterns().unwrap().1, r"^a.$");
+        assert!(filter.matches("ab"));
+        assert!(filter.matches("ac"));
+
+        let filter = CellFilter::regex(r"^(?=a)+a$").unwrap();
+        assert_eq!(filter.widened_patterns().unwrap().1, r"^a$");
+        assert!(filter.matches("a"));
     }
 
     #[test]

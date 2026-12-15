@@ -577,9 +577,38 @@ structural = lt.parse_file("generic80_ss_125c_1p116v_0p84v.lib", skip_tables=Tru
 and searches each cell name. Use `^` and `$` to match the entire name. The
 parser tests names as it reads the file and skips unselected cell bodies. This
 avoids a separate name-discovery pass and a second decompression for `.lib.gz`.
-An invalid pattern or a combination of `cells` and `cell_regex` raises
+It is a **prefilter**: it may over-select, never under-select. Look-around
+groups (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) are not supported by Rust
+regex. When a pattern fails only because of look-around, those groups are
+removed to form a wider regex, both the original and widened patterns are named
+in a `UserWarning`, and every cell matching the wider pattern is returned;
+re-filter the selected names when exact Python `re` behavior matters. An
+invalid pattern or a combination of `cells` and `cell_regex` raises
 `ValueError` before file I/O. A pattern that matches nothing produces a
 document with no cells and preserves the library metadata.
+
+For a hard ceiling instead of relying on a pool-size estimate, pass
+`max_memory_bytes`:
+
+```python
+doc = lt.parse_file("library.lib.gz", max_memory_bytes=4 * 1024**3)
+```
+
+The value is a positive ceiling on total process resident memory on Linux
+(`VmRSS`). Large input and decompression allocations are checked before they
+are made and a monitor cancels the parse if RSS rises above the ceiling; the
+call raises `MemoryError` instead of letting the process abort. The ceiling
+includes pre-existing process memory and the input buffer. On non-Linux
+platforms requesting a limit returns an error because RSS monitoring is
+unavailable. `max_memory_bytes` composes with cell filters, `skip_tables`,
+`progress`, and both thread modes.
+
+For pool sizing, a local table-heavy full parse with four threads peaked at
+roughly 3.1–3.6× the decompressed input size (500 MiB synthetic plain: 1.6 GiB
+peak; the same input gzipped: 1.73 GiB peak). These are local measurements, not
+a guarantee: table density and cell count change the ratio. Use them as a
+rough rule of thumb and enforce a real cap with `max_memory_bytes` or parse
+cells on demand with `LibraryIndex`.
 
 Structural parsing preserves CCS `dynamic_current`, `switching_group`, and
 `pg_current` metadata, with empty power-vector lists. Selected-cell parsing
@@ -603,7 +632,7 @@ with cell filters, `skip_tables`, and either thread mode.
 ## Current API
 
 ```python
-lt.parse_file(path, cells=None, *, cell_regex=None, skip_tables=False, progress=None) -> LibertyDocument
+lt.parse_file(path, cells=None, *, cell_regex=None, skip_tables=False, progress=None, max_memory_bytes=None) -> LibertyDocument
 lt.compare(a, b, *, cells=None, cell=None, interpolate=False) -> Comparison
 
 lt.UnitMismatch        # a table not compared: the unit dimension differs

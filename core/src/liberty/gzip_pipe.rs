@@ -364,6 +364,11 @@ fn try_decompress_bgzf(
         return None;
     }
 
+    if let Some(p) = progress
+        && let Err(err) = p.check_memory_room(total_out)
+    {
+        return Some(Err(err));
+    }
     let mut out = vec![0u8; total_out];
     let mut tasks: Vec<(usize, usize, usize, &mut [u8])> = Vec::with_capacity(blocks.len());
     let mut rem = out.as_mut_slice();
@@ -436,6 +441,9 @@ pub(super) fn decompress_gzip_slice(
             .clamp(64 * 1024, 64 * 1024 * 1024)
     };
 
+    if let Some(p) = progress {
+        p.check_memory_room(initial_cap)?;
+    }
     let mut out = Vec::with_capacity(initial_cap);
     let mut stream = GzSliceStream::new(compressed);
     while !stream.is_eof() {
@@ -745,6 +753,10 @@ pub(super) fn try_parse_gzip_pipelined(
         p.source_len.store(expected_isize, Ordering::Relaxed);
     }
 
+    if let Some(p) = progress {
+        p.check_memory_room(expected_isize)
+            .map_err(ParseLoadError::Io)?;
+    }
     let shared = SharedAppendBuf::with_capacity(expected_isize);
     let ready = AtomicUsize::new(0);
     let done = AtomicBool::new(false);
