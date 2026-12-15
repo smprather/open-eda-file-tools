@@ -917,6 +917,10 @@ input it covers the compressed bytes. Cell selection, table skipping, progress
 callbacks, and thread limits leave the digest unchanged. The parser computes
 it from the same file read.
 
+The parser releases spare numeric table and waveform buffer capacity when it
+finalizes the library. Table coordinates and samples preserve their parsed
+`f64` values.
+
 On the 500 MB fixture from issue #36, a regex selected 10 of 24,549 cells.
 Medians of nine fresh processes on a Ryzen 9 5900X, using the default thread
 budget and a warm file cache, were 83 ms before and 76 ms with the digest on

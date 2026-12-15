@@ -748,6 +748,8 @@ impl CcsVectorSet {
         template_axes: &[[Vec<f64>; 3]],
         index: &TemplateIndex<'_>,
     ) {
+        self.pool.shrink_to_fit();
+        self.entries.shrink_to_fit();
         if self.templates.is_empty() {
             return;
         }
@@ -6865,6 +6867,10 @@ fn resolve_table_templates_in_indexed(
                 }
             }
         }
+        table.index_1.shrink_to_fit();
+        table.index_2.shrink_to_fit();
+        table.index_3.shrink_to_fit();
+        table.values.shrink_to_fit();
         if !table.vectors.is_empty() {
             resolve_table_templates_in_indexed(&mut table.vectors, templates, template_axes, index);
         }
