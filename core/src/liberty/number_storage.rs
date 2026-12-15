@@ -526,22 +526,45 @@ fn encode_chunk(
 ) -> Option<(EncodedBlock, bool)> {
     match encode_block(chunk, integers, scratch) {
         Some(decimal) => {
-            if chunk.len() >= 64 && decimal.width != 0 {
-                if let Some(sparse) = encode_sparse_block(chunk, integers, exact, sparse_scratch) {
-                    if sparse.word_count < decimal.word_count {
-                        return Some((sparse, true));
-                    }
-                }
+            // Min-choice: sparse can only win at a strictly smaller scale
+            // than the decimal block's (an equal or larger scale widens or
+            // equals the residuals and still pays the bitmap), and only
+            // when the decimal words alone exceed the bitmap size.
+            let bitmap_words = chunk.len().div_ceil(64);
+            if chunk.len() >= 64
+                && decimal.width != 0
+                && decimal.scale_idx > 0
+                && decimal.word_count > bitmap_words
+                && let Some(sparse) = encode_sparse_block(
+                    chunk,
+                    integers,
+                    exact,
+                    sparse_scratch,
+                    decimal.scale_idx as usize,
+                    decimal.word_count,
+                )
+            {
+                return Some((sparse, true));
             }
             Some((decimal, false))
         }
-        None => encode_sparse_block(chunk, integers, exact, sparse_scratch).map(|s| (s, true)),
+        None => encode_sparse_block(
+            chunk,
+            integers,
+            exact,
+            sparse_scratch,
+            SCALES.len(),
+            usize::MAX,
+        )
+        .map(|s| (s, true)),
     }
 }
 
-/// Encodes one sparse-exception block at the first scale where at least
-/// [`MIN_EXACT_PERMILLE`] of the values are exact and the total words
-/// (bitmap + residuals + exceptions) are smaller than the raw block.
+/// Encodes one sparse-exception block at the first scale below
+/// `scale_limit` where at least [`MIN_EXACT_PERMILLE`] of the values are
+/// exact and the total words (bitmap + residuals + exceptions) are
+/// smaller than both the raw block and `max_words`. Candidates that
+/// cannot beat `max_words` are rejected before any packing work.
 /// `scratch` receives `[bitmap][residuals][exception bit patterns]`.
 /// Returns `None` when no scale qualifies.
 fn encode_sparse_block(
@@ -549,12 +572,14 @@ fn encode_sparse_block(
     integers: &mut [i64; BLOCK],
     exact: &mut [bool; BLOCK],
     scratch: &mut [u64; MAX_WORDS],
+    scale_limit: usize,
+    max_words: usize,
 ) -> Option<EncodedBlock> {
     let count = chunk.len();
     debug_assert!((1..=BLOCK).contains(&count));
     let needed = (count * MIN_EXACT_PERMILLE).div_ceil(1000);
     let bitmap_words = count.div_ceil(64);
-    for (scale_idx, &scale) in SCALES.iter().enumerate() {
+    for (scale_idx, &scale) in SCALES[..scale_limit].iter().enumerate() {
         let mut exact_count = 0usize;
         let mut viable = true;
         for (index, &value) in chunk.iter().enumerate() {
@@ -615,7 +640,10 @@ fn encode_sparse_block(
         let residual_words = words_needed(width, exact_count);
         let exceptions = count - exact_count;
         let word_count = bitmap_words + residual_words + exceptions;
-        if word_count * WORD_BYTES >= count * FLOAT_BYTES || word_count > MAX_WORDS {
+        if word_count * WORD_BYTES >= count * FLOAT_BYTES
+            || word_count > MAX_WORDS
+            || word_count >= max_words
+        {
             continue;
         }
         scratch[..word_count].fill(0);
@@ -979,6 +1007,8 @@ mod tests {
         }
         let packed = PackedValues::try_pack(&values).expect("min-choice packs");
         assert_eq!(packed.blocks[0].kind, KIND_SPARSE);
+        // Found at the smaller scale (100), below production's 10^6.
+        assert_eq!(packed.blocks[0].scale_idx, 2);
         assert!(packed.storage_bytes() < values.len() * FLOAT_BYTES);
         assert_roundtrip(&packed, &values);
     }
@@ -1060,6 +1090,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clean_decimal_blocks_stay_byte_identical() {
+        // Min-choice must never replace a clean decimal block: with the
+        // scale bound, sparse only searches scales below the decimal
+        // block's, where production already proved values inexact.
+        let mut values: Vec<f64> = (0..1000)
+            .map(|i| ((i * 37) % 100_003) as f64 / 10_000.0)
+            .collect();
+        values.extend((0..300).map(|_| 0.1234));
+        let packed = PackedValues::try_pack(&values).expect("clean packs");
+        assert!(packed.blocks.iter().all(|b| b.kind == KIND_DECIMAL));
+        // Byte-identical to encoding every chunk with encode_block alone.
+        let mut integers = [0i64; BLOCK];
+        let mut scratch = [0u64; MAX_WORDS];
+        let mut expected =
+            size_of::<PackedValues>() + packed.blocks.len() * size_of::<BlockHeader>();
+        for chunk in values.chunks(BLOCK) {
+            let block = encode_block(chunk, &mut integers, &mut scratch).expect("clean decimal");
+            expected += block.word_count * WORD_BYTES;
+        }
+        assert_eq!(packed.storage_bytes(), expected);
+        assert_roundtrip(&packed, &values);
+    }
+
+    #[test]
+    fn scale_zero_and_width_zero_blocks_skip_sparse() {
+        // Exact at scale 1: decimal scale_idx == 0, sparse search skipped.
+        let integers: Vec<f64> = (0..BLOCK).map(|i| ((i * 7) % 1000) as f64).collect();
+        let packed = PackedValues::try_pack(&integers).expect("scale-zero packs");
+        assert_eq!(packed.blocks[0].kind, KIND_DECIMAL);
+        assert_eq!(packed.blocks[0].scale_idx, 0);
+        assert_roundtrip(&packed, &integers);
+        // Constant block: width 0, sparse search skipped.
+        let constant = vec![0.1234; BLOCK];
+        let packed = PackedValues::try_pack(&constant).expect("constant packs");
+        assert_eq!(packed.blocks[0].kind, KIND_DECIMAL);
+        assert_eq!(packed.blocks[0].width, 0);
+        assert_roundtrip(&packed, &constant);
     }
 
     #[test]
