@@ -2,6 +2,7 @@
 
 Run with the interpreter used for the native release build:
     .venv/bin/python scripts/liberty_bench.py parse [INPUT] [--iterations 7]
+    .venv/bin/python scripts/liberty_bench.py storage INPUT --threads 4
 """
 
 from __future__ import annotations
@@ -150,6 +151,56 @@ def peak_rss() -> int:
                 return int(line.split()[1])
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss // 1024 if sys.platform == "darwin" else rss
+
+
+def current_rss() -> int | None:
+    if sys.platform == "linux":
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return None
+
+
+def parse_memory(path: Path) -> dict:
+    initial_rss = current_rss()
+    initial_peak = peak_rss()
+    start = time.perf_counter()
+    document = lt.parse_file(path)
+    elapsed = time.perf_counter() - start
+    retained = current_rss()
+    peak = peak_rss()
+    return {
+        "parse_ms": elapsed * 1000,
+        "peak_rss_kib": peak,
+        "peak_rss_increase_kib": peak - initial_peak,
+        "retained_rss_increase_kib": (
+            retained - initial_rss
+            if retained is not None and initial_rss is not None
+            else None
+        ),
+        "cells": len(document.cells()),
+        "threads": lt.get_threads(),
+    }
+
+
+def storage_case(path: Path, iterations: int, threads: int | None) -> dict:
+    options = ("--threads", str(threads)) if threads is not None else ()
+    samples = [worker("_parse_memory", path, *options) for _ in range(iterations)]
+    fields = (
+        "parse_ms", "peak_rss_kib", "peak_rss_increase_kib", "retained_rss_increase_kib"
+    )
+    return {
+        "input": path.name,
+        "input_bytes": path.stat().st_size,
+        "cells": samples[0]["cells"],
+        "threads": samples[0]["threads"],
+        **{
+            f"median_{field}": statistics.median(sample[field] for sample in samples)
+            for field in fields
+            if samples[0][field] is not None
+        },
+        "samples": samples,
+    }
 
 
 def worker(workload: str, path: Path, *args: str) -> dict:
@@ -309,6 +360,7 @@ def main() -> None:
         "workload",
         choices=(
             "parse",
+            "storage",
             "select",
             "attributes",
             "traverse",
@@ -323,6 +375,7 @@ def main() -> None:
             "_frame_memory",
             "_format_memory",
             "_writer_memory",
+            "_parse_memory",
         ),
     )
     parser.add_argument("input", nargs="?", type=Path)
@@ -332,9 +385,19 @@ def main() -> None:
     )
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument(
+        "--threads", type=int, default=None, help="Thread limit for storage measurements"
+    )
+    parser.add_argument(
         "--revision", default=None, help="Override revision for a saved baseline"
     )
     args = parser.parse_args()
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads must be positive")
+    if args.workload == "_parse_memory":
+        if args.threads is not None:
+            lt.set_threads(args.threads)
+        print(json.dumps(parse_memory(args.input)))
+        return
     if args.workload == "_frame_memory":
         print(json.dumps(frame_memory(args.input, args.cell)))
         return
@@ -357,6 +420,7 @@ def main() -> None:
         )
         sizes = {
             "parse": [4000],
+            "storage": [4000],
             "select": [4000],
             "attributes": [4000],
             "traverse": [4000, 8000, 16000],
@@ -371,7 +435,7 @@ def main() -> None:
                 generate(
                     path,
                     size,
-                    tables=args.workload == "frame",
+                    tables=args.workload in ("frame", "storage"),
                     one_pin=args.workload == "format",
                     comment="/*" + "x" * 2048 + "*/"
                     if args.workload == "writer"
@@ -393,6 +457,9 @@ def main() -> None:
             cases.extend(annotation_cases(args.iterations))
             paths = []
         for path in paths:
+            if args.workload == "storage":
+                cases.append(storage_case(path, args.iterations, args.threads))
+                continue
             raw = path.read_bytes()
             compressed = _native._has_gzip_magic(raw[:2])
             data = gzip.decompress(raw) if compressed else raw

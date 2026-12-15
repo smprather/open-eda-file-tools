@@ -76,9 +76,11 @@ early-exit scans stop without decompressing trailing sections.
 Liberty, LEF, SPICE, and PEX document readers expose a `blake3:<hex>` digest
 computed from bytes already read by the parser. Gzip digests cover compressed
 bytes, and a custom Rust stream opener supplies the bytes for its own digest.
-Run performance benchmarks locally. The Liberty release-mode benchmark
-compares same-read hashing with a separate read and hash. Run it with
-`cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture`.
+Run performance benchmarks locally. The Liberty release-mode benchmarks
+cover same-read hashing, table packing, and CCS waveform access. Run them with
+`RAYON_NUM_THREADS=4 cargo test --offline --locked --release -p open-eda-file-tools-core --lib 'liberty::' -- --ignored --nocapture --test-threads=1`.
+Use `scripts/liberty_bench.py storage INPUT --threads 4` with the release Python
+extension to measure full-parse time and memory on local inputs.
 Pull requests and pushes run scoped checks for affected components. Run the
 local benchmark for Liberty parser changes. Use the Tests workflow's manual
 dispatch for full functional release verification.
@@ -172,6 +174,14 @@ the ordered cells. `src/liberty_data.rs` provides shared, immutable data views
 for cell and child handles. Handle-local scalar edits and the document edit
 log carry mutable state. Core parsing and the binding's document construction
 run with the GIL released.
+
+Liberty bindings pack eligible numeric samples during cell parsing and share
+bit-identical grids and table metadata when publishing the document. Dense CCS
+groups share slew/load grids and one reference time per slew where applicable.
+Their lazy wave handles keep the immutable streams alive independently of the
+document. Binding code reads table axes and values through the `table_*`
+accessors on `TimingTableData`. The Rust `LibraryIndex::cell` API returns owned
+table and waveform fields.
 
 ### Python layer (`liberty_tools/__init__.py`)
 

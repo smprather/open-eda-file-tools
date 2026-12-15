@@ -42,6 +42,15 @@ Parsed Python libraries share identical table axes, grids, and metadata
 throughout the document. Axes are matched by their exact floating-point bits,
 and retain their original order.
 
+CCS waveform groups use a shared slew/load grid when their vectors form a
+complete rectangle in source order. When every load in a slew row has the
+same reference time, the group stores it once for that row. Irregular groups
+retain their explicit coordinates. Time and amplitude samples pack separately,
+and short repeated voltage levels can share one array. Larger ordinary tables
+also use lossless numeric packing when it saves space. Packed blocks support
+direct point reads, so [`value_at`](#looking-up-a-value) and interpolation can
+fetch samples individually. The Python list getters decode on demand.
+
 ## Timing Tables
 
 Get one timing table from an arc:
@@ -936,6 +945,29 @@ second read and BLAKE3 hash on the same machine. Run it in release mode.
 ```bash
 cargo test --offline --locked --release -p open-eda-file-tools-core --lib selective_digest_performance -- --ignored --nocapture
 ```
+
+Run the Liberty-only release benchmarks locally when changing table storage.
+They cover numeric packing, random and bulk reads, dense grid recognition,
+and dense and irregular waveform access. The Python storage workload also
+reports full-parse wall time, peak RSS, and retained RSS on Linux. Each sample
+runs in a fresh process. Use the same thread limit and input when comparing
+builds.
+
+```bash
+RAYON_NUM_THREADS=4 cargo test --offline --locked --release -p open-eda-file-tools-core --lib 'liberty::' -- --ignored --nocapture --test-threads=1
+.venv/bin/python scripts/liberty_bench.py storage library.lib.gz --threads 4
+```
+
+On a Ryzen 9 5900X with four parser threads and a warm file cache, medians
+across five fresh processes were as follows. RSS excludes the process's
+pre-parse resident memory and is measured before any allocator trimming.
+
+| Library | Retained RSS | Peak RSS | Full parse |
+| --- | ---: | ---: | ---: |
+| SKY130 HD fast NLDM | 30 → 24 MiB | 41 → 35 MiB | 15.4 → 18.1 ms |
+| SKY130 HD fast CCS noise | 89 → 47 MiB | 155 → 113 MiB | 44.7 → 46.8 ms |
+| ASAP7 AO RVT FF CCS timing, gzip | 188 → 135 MiB | 388 → 336 MiB | 222 → 242 ms |
+| 500 MB replicated IHP NLDM | 1,354 → 1,130 MiB | 1,827 → 1,602 MiB | 638 → 798 ms |
 
 
 ### Tier 3 Groups: Memory, State Tables, Modes, Test Cells, Electromigration
