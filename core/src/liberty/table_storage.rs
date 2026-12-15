@@ -141,19 +141,12 @@ impl Interner {
     }
 }
 
-// Keep small lookup tables as plain slices. Above this size the payload
-// saving justifies the codec header and the additional parse work.
-const MIN_PACKED_TABLE_VALUES: usize = 64;
-
 fn pack_tables(tables: &mut [TimingTableData]) {
     for table in tables {
-        if table.values.len() >= MIN_PACKED_TABLE_VALUES {
-            if let Some(values) = PackedValues::try_pack(&table.values) {
-                if values.storage_bytes() + size_of::<u64>() < table.values.len() * size_of::<f64>()
-                {
-                    table.values = Vec::new();
-                    table.encoding = Some(Box::new(TableEncoding::Samples(values)));
-                }
+        if let Some(values) = PackedValues::try_pack(&table.values) {
+            if values.storage_bytes() + size_of::<u64>() < table.values.len() * size_of::<f64>() {
+                table.values = Vec::new();
+                table.encoding = Some(Box::new(TableEncoding::Samples(values)));
             }
         }
         FrozenWaves::freeze(&mut table.compact_vectors);
@@ -207,5 +200,99 @@ impl super::Document {
             share_cell(cell, &interner);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_with(values: Vec<f64>) -> TimingTableData {
+        TimingTableData {
+            name: String::new(),
+            sigma_type: None,
+            index_1: Vec::new(),
+            index_2: Vec::new(),
+            index_3: Vec::new(),
+            values,
+            template: None,
+            axis_vars: [None, None, None],
+            reference_time: None,
+            vectors: Vec::new(),
+            compact_vectors: CcsVectorSet::default(),
+            local_axes: [false; 3],
+            shared_text: None,
+            shared_grid: None,
+            encoding: None,
+        }
+    }
+
+    fn bits(values: &[f64]) -> Vec<u64> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn assert_roundtrip(table: &TimingTableData, expected: &[f64]) {
+        assert_eq!(bits(&table.table_values().to_vec()), bits(expected));
+    }
+
+    #[test]
+    fn packs_49_value_table() {
+        let expected: Vec<f64> = (0..49).map(|i| i as f64 / 1000.0).collect();
+        let mut tables = vec![table_with(expected.clone())];
+        pack_tables(&mut tables);
+        assert!(
+            matches!(
+                tables[0].encoding.as_deref(),
+                Some(TableEncoding::Samples(_))
+            ),
+            "49-value decimal table must pack"
+        );
+        assert_roundtrip(&tables[0], &expected);
+    }
+
+    #[test]
+    fn tiny_and_incompressible_tables_stay_raw() {
+        let tiny = vec![0.25, 0.5, 0.75];
+        let mut tables = vec![table_with(tiny.clone())];
+        pack_tables(&mut tables);
+        assert!(tables[0].encoding.is_none());
+        assert_roundtrip(&tables[0], &tiny);
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<f64> = (0..49)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                f64::from_bits(state)
+            })
+            .collect();
+        let mut tables = vec![table_with(random.clone())];
+        pack_tables(&mut tables);
+        assert!(tables[0].encoding.is_none());
+        assert_roundtrip(&tables[0], &random);
+    }
+
+    #[test]
+    fn packed_table_roundtrips_specials() {
+        let mut expected: Vec<f64> = (0..400).map(|i| i as f64 / 10_000.0).collect();
+        expected[0] = -0.0;
+        expected[1] = f64::from_bits(0x7ff8_0000_0000_0123);
+        expected[2] = f64::INFINITY;
+        expected[3] = f64::MIN_POSITIVE / 2.0;
+        expected[4] = f64::NEG_INFINITY;
+        let mut tables = vec![table_with(expected.clone())];
+        pack_tables(&mut tables);
+        assert!(
+            matches!(
+                tables[0].encoding.as_deref(),
+                Some(TableEncoding::Samples(_))
+            ),
+            "400-value table with one poisoned block must pack"
+        );
+        assert_roundtrip(&tables[0], &expected);
+        // Cloned tables keep exact bits through the packed encoding.
+        let cloned = tables[0].clone();
+        assert_roundtrip(&cloned, &expected);
     }
 }
