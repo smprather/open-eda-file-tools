@@ -58,6 +58,9 @@ fn stream_fingerprint(times: &Stream, values: &Stream) -> u64 {
         *hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     fn mix_stream(hash: &mut u64, stream: &Stream) {
+        // Repeated streams may only ever match other Repeated streams (see
+        // streams_equal), so the kind class is part of the fingerprint.
+        mix(hash, u64::from(matches!(stream, Stream::Repeated(_))));
         let values = stream.full();
         mix(hash, values.len() as u64);
         if values.is_empty() {
@@ -97,18 +100,12 @@ impl WaveStreams {
         }
     }
 
-    fn matches(&self, times: FloatValues<'_>, values: FloatValues<'_>) -> bool {
-        fn equal(a: FloatValues<'_>, b: FloatValues<'_>) -> bool {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-        }
-        equal(self.times.full(), times) && equal(self.values.full(), values)
+    fn matches(&self, times: &Stream, values: &Stream) -> bool {
+        streams_equal(&self.times, times) && streams_equal(&self.values, values)
     }
 
     fn same_content(&self, other: &Self) -> bool {
-        self.matches(other.times.full(), other.values.full())
+        self.matches(&other.times, &other.values)
     }
 
     #[cfg(test)]
@@ -135,8 +132,8 @@ impl std::hash::Hash for WaveStreamsKey {
 
 pub(super) struct WaveStreamsView<'a> {
     pub(super) fingerprint: u64,
-    pub(super) times: FloatValues<'a>,
-    pub(super) values: FloatValues<'a>,
+    pub(super) times: &'a Stream,
+    pub(super) values: &'a Stream,
 }
 
 impl std::hash::Hash for WaveStreamsView<'_> {
@@ -148,6 +145,45 @@ impl std::hash::Hash for WaveStreamsView<'_> {
 impl hashbrown::Equivalent<WaveStreamsKey> for WaveStreamsView<'_> {
     fn equivalent(&self, key: &WaveStreamsKey) -> bool {
         key.0.fingerprint == self.fingerprint && key.0.matches(self.times, self.values)
+    }
+}
+
+fn bits_equal(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    // SAFETY: f64 and u64 have the same size and alignment, and both slices
+    // hold initialized values, so the bit view compares exact IEEE bits.
+    let a: &[u64] = unsafe { std::slice::from_raw_parts(a.as_ptr().cast(), a.len()) };
+    let b: &[u64] = unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len()) };
+    a == b
+}
+
+/// Exact decoded-content equality, with one safety rule: `Repeated` stores
+/// a single wave and its `window` ignores ranges, so it may only match
+/// another `Repeated` stream. `Raw` and `Packed` may match each other.
+fn streams_equal(a: &Stream, b: &Stream) -> bool {
+    match (a, b) {
+        (Stream::Repeated(x), Stream::Repeated(y)) => bits_equal(x, y),
+        (Stream::Repeated(_), _) | (_, Stream::Repeated(_)) => false,
+        (Stream::Raw(x), Stream::Raw(y)) => bits_equal(x, y),
+        (Stream::Packed(x), Stream::Packed(y)) => {
+            // Cheap structural reject before paying for the decode compare;
+            // PackedValues exposes no structural equality.
+            x.len() == y.len()
+                && x.storage_bytes() == y.storage_bytes()
+                && FloatValues::Packed(x)
+                    .iter()
+                    .zip(FloatValues::Packed(y).iter())
+                    .all(|(u, v)| u.to_bits() == v.to_bits())
+        }
+        _ => {
+            let (a, b) = (a.full(), b.full());
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        }
     }
 }
 
@@ -808,5 +844,144 @@ mod tests {
         let after = count(&mut doc);
         let (_, _, saved) = after.report("after share_table_storage");
         println!("parse_ms={parse_ms:.1} modeled_saved_bytes={saved}");
+    }
+    fn manual_wave_set(
+        times: Stream,
+        values: Stream,
+        offsets: &[[u32; 2]],
+        waves: usize,
+    ) -> CcsVectorSet {
+        manual_wave_set_width(times, values, offsets, waves, 5)
+    }
+
+    fn manual_wave_set_width(
+        times: Stream,
+        values: Stream,
+        offsets: &[[u32; 2]],
+        waves: usize,
+        width: u32,
+    ) -> CcsVectorSet {
+        let mut set = CcsVectorSet::default();
+        let entries: Vec<CcsVectorEntry> = (0..waves)
+            .map(|_| CcsVectorEntry {
+                reference_time: 0.0,
+                data_start: 0,
+                values_len: width,
+                index_1_len: 0,
+                index_2_len: 0,
+                index_3_len: 0,
+                flags_and_template: 0x4,
+            })
+            .collect();
+        set.frozen = Some(Arc::new(FrozenWaves {
+            layout: Layout::Explicit {
+                axes: Box::new([]),
+                entries: entries.into_boxed_slice(),
+            },
+            offsets: offsets.to_vec().into_boxed_slice(),
+            streams: Arc::new(WaveStreams::new(times, values)),
+            templates: Vec::new(),
+        }));
+        set
+    }
+
+    #[test]
+    fn repeated_never_merges_with_single_wave() {
+        // 49 values so the Packed variant clears try_pack's internal floor.
+        let stored: Vec<f64> = (0..49).map(|i| i as f64 / 1000.0).collect();
+        let empty_times = || Stream::Raw(Box::new([]));
+        let mut single = manual_wave_set_width(
+            empty_times(),
+            Stream::Raw(stored.clone().into()),
+            &[[0, 0], [0, 49]],
+            1,
+            49,
+        );
+        let packed = PackedValues::try_pack(&stored);
+        assert!(matches!(packed, Some(_)), "fixture values must pack");
+        let mut packed_single = manual_wave_set_width(
+            empty_times(),
+            Stream::new(stored.clone(), packed),
+            &[[0, 0], [0, 49]],
+            1,
+            49,
+        );
+        let mut repeated = manual_wave_set_width(
+            empty_times(),
+            Stream::Repeated(Arc::from(&stored[..])),
+            &[[0, 0], [0, 49], [0, 98]],
+            2,
+            49,
+        );
+        let mut interner = Interner::default();
+        // Intern the single-wave sets first: the hazardous order, where the
+        // repeated set would adopt a 5-value Raw/Packed stream and then
+        // window(5..10) on wave 1.
+        share_set(&mut single, &mut interner);
+        share_set(&mut packed_single, &mut interner);
+        share_set(&mut repeated, &mut interner);
+        assert!(
+            !Arc::ptr_eq(streams_of(&repeated), streams_of(&single)),
+            "repeated must not adopt single-wave raw streams"
+        );
+        assert!(!Arc::ptr_eq(
+            streams_of(&repeated),
+            streams_of(&packed_single)
+        ));
+        assert!(
+            Arc::ptr_eq(streams_of(&single), streams_of(&packed_single)),
+            "raw and packed single-wave sets still share"
+        );
+        let want: Vec<u64> = stored.iter().map(|v| v.to_bits()).collect();
+        for i in 0..2 {
+            let got: Vec<u64> = repeated
+                .view_one(i)
+                .table_values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(got, want, "repeated wave {i}");
+        }
+        let got: Vec<u64> = single
+            .view_one(0)
+            .table_values()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(got, want, "single wave");
+    }
+
+    #[test]
+    fn repeated_sets_with_equal_content_still_share() {
+        let stored = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let empty_times = || Stream::Raw(Box::new([]));
+        let mut a = manual_wave_set(
+            empty_times(),
+            Stream::Repeated(Arc::from(stored)),
+            &[[0, 0], [0, 5], [0, 10]],
+            2,
+        );
+        let mut b = manual_wave_set(
+            empty_times(),
+            Stream::Repeated(Arc::from(stored)),
+            &[[0, 0], [0, 5], [0, 10], [0, 15]],
+            3,
+        );
+        let mut interner = Interner::default();
+        share_set(&mut a, &mut interner);
+        share_set(&mut b, &mut interner);
+        assert!(Arc::ptr_eq(streams_of(&a), streams_of(&b)));
+        let want: Vec<u64> = stored.iter().map(|v| v.to_bits()).collect();
+        for (set, waves) in [(&a, 2), (&b, 3)] {
+            for i in 0..waves {
+                let got: Vec<u64> = set
+                    .view_one(i)
+                    .table_values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(got, want);
+            }
+        }
     }
 }

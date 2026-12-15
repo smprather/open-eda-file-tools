@@ -160,8 +160,8 @@ impl Interner {
     pub(super) fn share_wave_streams(&mut self, streams: &mut Arc<WaveStreams>) {
         let view = WaveStreamsView {
             fingerprint: streams.fingerprint,
-            times: streams.times.full(),
-            values: streams.values.full(),
+            times: &streams.times,
+            values: &streams.values,
         };
         if let Some(existing) = self.wave_streams.get(&view) {
             *streams = Arc::clone(&existing.0);
