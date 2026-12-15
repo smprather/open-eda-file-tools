@@ -2432,6 +2432,7 @@ def parse_file(
     cell_regex: str | None = None,
     skip_tables: bool = False,
     progress: Callable[[int, int], object] | None = None,
+    max_memory_bytes: int | None = None,
 ) -> LibertyDocument:
     """Parse a Liberty file into a :class:`LibertyDocument`.
 
@@ -2443,10 +2444,12 @@ def parse_file(
         path: ``.lib`` or ``.lib.gz`` path.
         cells: Optional cell-name whitelist. Unselected cell bodies are skipped
             at parse time without materializing their contents.
-        cell_regex: Optional Rust regex searched within each cell name during
-            parsing. Use ``^`` and ``$`` to anchor a match. Scaled cells are
-            matched by base name. Invalid patterns and combinations with
-            ``cells`` raise ``ValueError`` before any file I/O.
+        cell_regex: Optional regex searched within each cell name during
+            parsing. Use ``^`` and ``$`` to anchor a match. Rust regex syntax is
+            used; look-around assertions are removed to form a wider prefilter
+            and emit a ``UserWarning``. Scaled cells are matched by base name.
+            Invalid patterns and combinations with ``cells`` raise
+            ``ValueError`` before any file I/O.
         skip_tables: When ``True``, parses structure (cells, pins, timing arcs,
             scalar attributes, ``ff``/``latch`` groups) and skips all
             floating-point table bodies (``cell_rise``, ``cell_fall``,
@@ -2458,6 +2461,14 @@ def parse_file(
             at least 50 ms and one percentage point apart. The callback runs
             on the calling thread with the GIL held. Its return value is ignored.
             An exception cancels parsing and propagates to the caller.
+        max_memory_bytes: Optional positive ceiling on total process resident
+            memory (Linux ``VmRSS``) while parsing. The parser checks large
+            allocations before making them and monitors RSS during the parse;
+            exceeding the ceiling cancels the parse and raises ``MemoryError``.
+            Zero or negative values raise ``ValueError``. Only Linux is
+            supported; other platforms raise ``ValueError`` when a limit is
+            requested. The ceiling includes pre-existing process memory and the
+            input buffer, not just the returned document.
 
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
@@ -2472,6 +2483,7 @@ def parse_file(
             cell_regex=cell_regex,
             skip_tables=skip_tables,
             progress=progress,
+            max_memory_bytes=max_memory_bytes,
         )
     )
 

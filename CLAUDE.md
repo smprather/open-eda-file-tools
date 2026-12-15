@@ -258,6 +258,19 @@ Logic-symbol rendering lessons learned:
 - **The compare module is `liberty_tools/comparison.py`**: the package re-exports it, so `lt.compare` is the *function* and `liberty_tools.comparison.Comparison` is the class. Keep the re-export (and the `.pyi` re-export) in place — the package attribute must stay the function.
 - **Compare reports what it cannot compare, it never guesses**: a table whose unit dimension (time, capacitive load, voltage) differs between the two libraries is reported in `Comparison.unit_mismatches` as a `UnitMismatch`; a table whose axis roles are known on both sides but do not correspond is reported in `Comparison.axis_role_mismatches` as an `AxisRoleMismatch` (matching positionally would compare different quantities); a table whose `values` length does not match its grid is reported in `Comparison.malformed_tables` as a `MalformedTable`. None of them is diffed or interpolated. `Comparison.has_differences` is true for any of those, and `summary()` counts every kind of difference.
 - **`value_at` raises `IndexError` for a negative position**: a negative `row`/`col`/`depth` is out of range like any other position, so it is reported as an `IndexError` and not as a conversion overflow. `lookup()` matches *axis values* (not grid positions) and returns `None` for a coordinate that is not an axis value; `value_at()` is the by-grid-index accessor.
+- **`cell_regex` is a prefilter; look-around widens instead of failing.**
+  Rust `regex` lacks look-around, so a pattern whose only error is look-around
+  has `(?=...)`, `(?!...)`, `(?<=...)`, and `(?<!...)` groups stripped to a
+  wider regex. Removing assertions never under-selects; Python emits a
+  `UserWarning` naming both patterns. Invalid remaining patterns still raise
+  `ValueError` before file I/O.
+- **`max_memory_bytes` is a Linux process-RSS ceiling.** When set, the parser
+  preflights large input/decompression allocations and runs a small monitor
+  thread that cancels the parse when `VmRSS` exceeds the positive limit,
+  returning `ParseLoadError::Memory` (`MemoryError` in Python) instead of
+  letting the process OOM-abort. Without the limit no monitor thread starts.
+  `progress` cancellation is unchanged; a memory cancellation is distinguished
+  by the flag on `ParseProgress`.
 - **`skip_tables=True` is the structural parse.** It keeps cells, pins, arcs
   and scalars identical but skips floating-point table bodies at the byte
   level; the lexer's skipper honors strings and comments and still updates

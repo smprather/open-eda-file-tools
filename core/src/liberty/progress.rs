@@ -16,6 +16,8 @@ pub struct ParseProgress {
     pub(super) parsed: AtomicUsize,
     pub(super) source_len: AtomicUsize,
     cancelled: AtomicBool,
+    memory_limit_bytes: AtomicUsize,
+    memory_exceeded_bytes: AtomicUsize,
 }
 
 impl ParseProgress {
@@ -48,8 +50,68 @@ impl ParseProgress {
         self.cancelled.store(true, Relaxed);
     }
 
+    pub(super) fn set_memory_limit(&self, limit: usize) {
+        self.memory_limit_bytes.store(limit, Relaxed);
+    }
+
+    pub(super) fn memory_limit(&self) -> Option<usize> {
+        let limit = self.memory_limit_bytes.load(Relaxed);
+        (limit != 0).then_some(limit)
+    }
+
+    pub(super) fn mark_memory_exceeded(&self, observed: usize) {
+        self.memory_exceeded_bytes
+            .fetch_max(observed.max(1), Relaxed);
+    }
+
+    pub(super) fn memory_exceeded_bytes(&self) -> Option<usize> {
+        let observed = self.memory_exceeded_bytes.load(Relaxed);
+        (observed != 0).then_some(observed)
+    }
+
+    pub(super) fn clear_memory_state(&self) {
+        self.memory_limit_bytes.store(0, Relaxed);
+        self.memory_exceeded_bytes.store(0, Relaxed);
+    }
+
+    /// Check a known large allocation against the parse's RSS ceiling before
+    /// asking the allocator for it.
+    pub(super) fn check_memory_room(&self, additional: usize) -> io::Result<()> {
+        let Some(limit) = self.memory_limit() else {
+            return Ok(());
+        };
+        let Some(current) = super::memory::current_rss_bytes() else {
+            #[cfg(target_os = "linux")]
+            {
+                self.mark_memory_exceeded(limit.saturating_add(1));
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "cannot read /proc/self/status to enforce the Liberty memory limit",
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Ok(());
+            }
+        };
+        let projected = current.saturating_add(additional);
+        if projected > limit {
+            self.mark_memory_exceeded(projected);
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "Liberty parse memory limit exceeded: projected {projected} bytes \
+                     above limit {limit} bytes"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn is_cancelled(progress: Option<&Self>) -> bool {
-        progress.is_some_and(|p| p.cancelled.load(Relaxed))
+        progress.is_some_and(|p| {
+            p.cancelled.load(Relaxed) || p.memory_exceeded_bytes.load(Relaxed) != 0
+        })
     }
 
     pub(super) fn check_io(progress: Option<&Self>) -> io::Result<()> {

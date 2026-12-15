@@ -84,6 +84,7 @@ fn selective_digest_performance() {
                 TableLoading::Raw,
                 None,
                 digest,
+                None,
             )
             .unwrap();
             // Match the complete result of a same-read parse using the old

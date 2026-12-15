@@ -11,7 +11,9 @@ mod table_interpolation;
 pub mod threads;
 use liberty_data::Shared;
 use liberty_rows::{TableIpc, TableRows};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyKeyError, PyMemoryError, PyRuntimeError, PyUserWarning, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use std::collections::{HashMap, HashSet};
@@ -3237,7 +3239,7 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, progress=None))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, progress=None, max_memory_bytes=None))]
 fn parse_file(
     py: Python<'_>,
     path: &str,
@@ -3245,29 +3247,64 @@ fn parse_file(
     skip_tables: bool,
     cell_regex: Option<&str>,
     progress: Option<Py<PyAny>>,
+    max_memory_bytes: Option<i64>,
 ) -> PyResult<Document> {
+    let max_memory_bytes = match max_memory_bytes {
+        Some(value) if value <= 0 => {
+            return Err(PyValueError::new_err(
+                "max_memory_bytes must be a positive integer",
+            ));
+        }
+        Some(value) => Some(usize::try_from(value).map_err(|_| {
+            PyValueError::new_err("max_memory_bytes is too large for this platform")
+        })?),
+        None => None,
+    };
+    if cells.is_some() && cell_regex.is_some() {
+        return Err(PyValueError::new_err(
+            "cells and cell_regex are mutually exclusive",
+        ));
+    }
     let regex = cell_regex
-        .map(|pattern| {
-            py.detach(|| CellFilter::regex(pattern)).map_err(|err| {
+        .map(|pattern| -> PyResult<CellFilter> {
+            let filter = py.detach(|| CellFilter::regex(pattern)).map_err(|err| {
                 PyValueError::new_err(format!("invalid cell_regex {pattern:?}: {err}"))
-            })
+            })?;
+            if let Some((original, widened)) = filter.widened_patterns() {
+                py.import("warnings")?.call_method(
+                    "warn",
+                    (
+                        format!(
+                            "cell_regex {original:?} uses unsupported look-around; \
+                             widened to {widened:?} (cell_regex is a prefilter and may \
+                             select extra cells)"
+                        ),
+                        py.get_type::<PyUserWarning>(),
+                        2,
+                    ),
+                    None,
+                )?;
+            }
+            Ok(filter)
         })
         .transpose()?;
     let filter = match (cells, regex) {
-        (Some(_), Some(_)) => {
-            return Err(PyValueError::new_err(
-                "cells and cell_regex are mutually exclusive",
-            ));
-        }
         (Some(names), None) => Some(CellFilter::Names(names.into_iter().collect())),
         (None, regex) => regex,
+        (Some(_), Some(_)) => unreachable!("mutual exclusion checked above"),
     };
     let path = path.to_string();
     let Some(callback) = progress else {
         return py
             .detach(move || {
-                liberty::parse_file_document_for_binding(&path, filter.as_ref(), skip_tables, None)
-                    .map(Document::from)
+                liberty::parse_file_document_for_binding_with_limit(
+                    &path,
+                    filter.as_ref(),
+                    skip_tables,
+                    None,
+                    max_memory_bytes,
+                )
+                .map(Document::from)
             })
             .map_err(parse_load_error_to_py);
     };
@@ -3281,11 +3318,12 @@ fn parse_file(
             let (finished, result) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
-                let parsed = liberty::parse_file_document_for_binding(
+                let parsed = liberty::parse_file_document_for_binding_with_limit(
                     &path,
                     filter.as_ref(),
                     skip_tables,
                     Some(progress),
+                    max_memory_bytes,
                 );
                 let _ = finished.send(parsed);
             });
@@ -4231,7 +4269,10 @@ fn parse_error_to_py(err: ParseError) -> PyErr {
 }
 
 fn parse_load_error_to_py(err: ParseLoadError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    match err {
+        ParseLoadError::Memory { .. } => PyMemoryError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
 }
 
 fn cell_lookup_error_to_py(err: CellLookupError) -> PyErr {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import gzip
+import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -300,6 +301,111 @@ def test_invalid_cell_regex_is_rejected_before_opening_file(tmp_path: Path) -> N
 def test_cells_and_cell_regex_are_mutually_exclusive(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=r"cells.*cell_regex"):
         lt.parse_file(tmp_path / "missing.lib", cells=[], cell_regex="BUF")
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        (r"^BUFX(?!1)(\d+)$", ["BUFX1", "BUFX2"]),
+        (r"^BUF(?=X)X(\d+)$", ["BUFX1", "BUFX2"]),
+        (r"(?<=BUF)X(\d+)$", ["BUFX1", "BUFX2"]),
+        (r"(?<!OTHER)^BUFX(\d+)$", ["BUFX1", "BUFX2"]),
+    ],
+)
+def test_lookaround_cell_regex_widens_with_warning(
+    tmp_path: Path, pattern: str, expected: list[str]
+) -> None:
+    path = tmp_path / "lookaround.lib"
+    path.write_text(
+        "library (lookaround) {\n"
+        "  cell (BUFX1) {}\n"
+        "  cell (BUFX2) {}\n"
+        "  cell (OTHER) {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match=r"look-around.*widened"):
+        doc = lt.parse_file(path, cell_regex=pattern)
+    assert doc.cells() == expected
+
+
+def test_lookaround_only_cell_regex_widens_to_match_all(tmp_path: Path) -> None:
+    path = tmp_path / "lookaround_only.lib"
+    path.write_text(
+        "library (l) { cell (A) {} cell (B) {} }\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match=r"look-around.*widened"):
+        doc = lt.parse_file(path, cell_regex=r"(?=A)")
+    assert doc.cells() == ["A", "B"]
+
+
+def test_portable_cell_regex_does_not_warn(tmp_path: Path) -> None:
+    path = tmp_path / "portable.lib"
+    path.write_text(
+        "library (portable) { cell (BUFX1) {} cell (OTHER) {} }\n",
+        encoding="utf-8",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        doc = lt.parse_file(path, cell_regex=r"^BUFX(\d+)$")
+    assert doc.cells() == ["BUFX1"]
+
+
+def test_invalid_lookaround_cell_regex_is_rejected_before_opening_file(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"invalid cell_regex"):
+        lt.parse_file(tmp_path / "missing.lib", cell_regex=r"(?=x)(")
+
+
+def test_cells_and_lookaround_regex_reject_without_warning(tmp_path: Path) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match=r"cells.*cell_regex"):
+            lt.parse_file(tmp_path / "missing.lib", cells=[], cell_regex=r"(?=x)")
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_max_memory_bytes_allows_parse_when_budget_is_sufficient(
+    tmp_path: Path, compressed: bool
+) -> None:
+    path = tmp_path / ("limit.lib.gz" if compressed else "limit.lib")
+    data = _generate_library(200).encode("utf-8")
+    if compressed:
+        data = gzip.compress(data, compresslevel=1)
+    path.write_bytes(data)
+    updates: list[tuple[int, int]] = []
+    doc = lt.parse_file(
+        path,
+        max_memory_bytes=8 * 1024**3,
+        progress=lambda done, total: updates.append((done, total)),
+    )
+    assert "CELL_0199" in doc.cells()
+    assert doc.cell("CELL_0199").area is not None
+    assert updates[0][0] == 0
+    assert updates[-1][0] == updates[-1][1] > 0
+
+
+@pytest.mark.parametrize("use_progress", [False, True])
+def test_max_memory_bytes_raises_memory_error(
+    regex_library: Path, use_progress: bool
+) -> None:
+    progress = (lambda _done, _total: None) if use_progress else None
+    with pytest.raises(MemoryError, match=r"memory limit"):
+        lt.parse_file(regex_library, max_memory_bytes=1, progress=progress)
+
+
+def test_max_memory_bytes_rejects_large_input_before_allocating(tmp_path: Path) -> None:
+    path = tmp_path / "huge.lib"
+    with path.open("wb") as handle:
+        handle.truncate(2 * 1024**3)
+    with pytest.raises(MemoryError, match=r"memory limit"):
+        lt.parse_file(path, max_memory_bytes=512 * 1024**2)
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_max_memory_bytes_must_be_positive(tmp_path: Path, value: int) -> None:
+    with pytest.raises(ValueError, match=r"max_memory_bytes"):
+        lt.parse_file(tmp_path / "missing.lib", max_memory_bytes=value)
 
 
 @pytest.mark.parametrize("compressed", [False, True])

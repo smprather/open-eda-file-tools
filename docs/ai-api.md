@@ -127,11 +127,16 @@ import liberty_tools as lt
 # Parse a .lib or .lib.gz file (parallelizes cell parsing above the size
 # threshold on the shared native thread pool, honoring set_threads/get_threads).
 # - cells=[...]: skip unselected cell bodies at parse time.
-# - cell_regex: Rust regex search on cell names in the same pass. Use ^ and $ to
-#   anchor. Invalid patterns and combinations with cells raise ValueError.
+# - cell_regex: Rust regex search on cell names in the same pass (prefilter:
+#   over-selects, never under-selects). Use ^ and $ to anchor. Look-around
+#   assertions are stripped to a wider pattern with a UserWarning; invalid
+#   remaining patterns and combinations with cells raise ValueError.
 # - skip_tables=True: byte-skip floating-point table bodies, including CCS power and
 #   LVF sigma tables, when only pins, directions, attributes, ff/latch, or
 #   timing-arc scalars are needed.
+# - max_memory_bytes: optional Linux process-RSS ceiling (positive int); large
+#   allocations are preflighted and RSS is monitored, raising MemoryError instead
+#   of letting the process OOM-abort.
 lt.parse_file(
     path: str | Path,
     cells: Sequence[str] | None = None,
@@ -139,6 +144,7 @@ lt.parse_file(
     cell_regex: str | None = None,
     skip_tables: bool = False,
     progress: Callable[[int, int], object] | None = None,
+    max_memory_bytes: int | None = None,
 ) -> lt.LibertyDocument
 lt.set_threads(threads: int | None = None) -> None  # process-wide native CPU limit (None/0 = all CPUs)
 lt.get_threads() -> int
