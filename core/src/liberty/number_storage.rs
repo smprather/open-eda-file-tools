@@ -15,8 +15,10 @@
 //! [`PackedValues::try_pack`] returns `None` when the packed form is not
 //! smaller than the raw `f64` slice; callers then keep a plain slice behind
 //! [`FloatValues::Raw`]. Encoding is dependency-free and does bounded work:
-//! at most 16 scales per block, an 8-point sample pre-check per scale, and
-//! one slope candidate.
+//! at most 16 scales per block and one slope candidate. Large blocks use
+//! an 8-point sample to discard unsuitable scales.
+
+use std::ops::Range;
 
 /// Maximum number of values per independently encoded block.
 const BLOCK: usize = 256;
@@ -69,9 +71,9 @@ struct BlockHeader {
 #[derive(Debug, Clone)]
 pub struct PackedValues {
     len: usize,
-    blocks: Vec<BlockHeader>,
-    words: Vec<u64>,
-    raw: Vec<f64>,
+    blocks: Box<[BlockHeader]>,
+    words: Box<[u64]>,
+    raw: Box<[f64]>,
 }
 
 /// A borrowed view over a raw slice or a [`PackedValues`].
@@ -81,6 +83,15 @@ pub enum FloatValues<'a> {
     Raw(&'a [f64]),
     /// Values borrowed from their packed form.
     Packed(&'a PackedValues),
+    /// A single waveform within a packed stream.
+    Window(PackedWindow<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PackedWindow<'a> {
+    values: &'a PackedValues,
+    start: usize,
+    len: usize,
 }
 
 /// Sequential iterator over [`FloatValues`]; see [`FloatValues::iter`].
@@ -96,29 +107,35 @@ impl PackedValues {
     /// the caller keeps the raw slice in that case.
     pub fn try_pack(values: &[f64]) -> Option<Self> {
         let len = values.len();
-        if len < 4 {
+        if len * FLOAT_BYTES <= size_of::<Self>() + size_of::<BlockHeader>() {
             return None;
+        }
+        let mut integers = [0i64; BLOCK];
+        let mut scratch = [0u64; MAX_WORDS];
+        if len <= BLOCK {
+            let block = encode_block(values, &mut integers, &mut scratch)?;
+            if size_of::<Self>() + size_of::<BlockHeader>() + block.word_count * WORD_BYTES
+                >= len * FLOAT_BYTES
+            {
+                return None;
+            }
+            return Some(Self {
+                len,
+                blocks: Box::new([block.header(0)]),
+                words: Box::from(&scratch[..block.word_count]),
+                raw: Box::default(),
+            });
         }
         let mut blocks: Vec<BlockHeader> = Vec::with_capacity(len.div_ceil(BLOCK));
         let mut words: Vec<u64> = Vec::new();
         let mut raw: Vec<f64> = Vec::new();
-        let mut integers = [0i64; BLOCK];
-        let mut scratch = [0u64; MAX_WORDS];
         for chunk in values.chunks(BLOCK) {
             let encoded = encode_block(chunk, &mut integers, &mut scratch);
             match encoded {
                 Some(block) => {
                     let offset = u32::try_from(words.len()).ok()?;
                     words.extend_from_slice(&scratch[..block.word_count]);
-                    blocks.push(BlockHeader {
-                        base: block.base,
-                        slope: block.slope,
-                        offset,
-                        width: block.width,
-                        scale_idx: block.scale_idx,
-                        kind: KIND_DECIMAL,
-                        _pad: 0,
-                    });
+                    blocks.push(block.header(offset));
                 }
                 None => {
                     let offset = u32::try_from(raw.len()).ok()?;
@@ -135,14 +152,11 @@ impl PackedValues {
                 }
             }
         }
-        blocks.shrink_to_fit();
-        words.shrink_to_fit();
-        raw.shrink_to_fit();
         let packed = Self {
             len,
-            blocks,
-            words,
-            raw,
+            blocks: blocks.into_boxed_slice(),
+            words: words.into_boxed_slice(),
+            raw: raw.into_boxed_slice(),
         };
         (packed.storage_bytes() < len * FLOAT_BYTES).then_some(packed)
     }
@@ -188,19 +202,39 @@ impl PackedValues {
     /// Materializes every value with exact bits, in order. Block-decoded
     /// in bulk; prefer [`PackedValues::get`] for random access.
     pub fn to_vec(&self) -> Vec<f64> {
-        let mut out: Vec<f64> = Vec::with_capacity(self.len);
-        for (block_index, header) in self.blocks.iter().enumerate() {
-            let count = (self.len - block_index * BLOCK).min(BLOCK);
+        self.decode_range(0, self.len)
+    }
+
+    pub(super) fn window(&self, range: Range<usize>) -> FloatValues<'_> {
+        debug_assert!(range.start <= range.end && range.end <= self.len);
+        FloatValues::Window(PackedWindow {
+            values: self,
+            start: range.start,
+            len: range.len(),
+        })
+    }
+
+    fn decode_range(&self, start: usize, len: usize) -> Vec<f64> {
+        let mut out: Vec<f64> = Vec::with_capacity(len);
+        if len == 0 {
+            return out;
+        }
+        let end = start + len;
+        for block_index in start / BLOCK..end.div_ceil(BLOCK) {
+            let header = &self.blocks[block_index];
+            let origin = block_index * BLOCK;
+            let low = start.saturating_sub(origin);
+            let high = (end - origin).min(BLOCK);
             match header.kind {
                 KIND_RAW => {
-                    let start = header.offset as usize;
-                    out.extend_from_slice(&self.raw[start..start + count]);
+                    let offset = header.offset as usize;
+                    out.extend_from_slice(&self.raw[offset + low..offset + high]);
                 }
                 _ => {
                     let scale = SCALES[header.scale_idx as usize];
                     let width = header.width as usize;
                     if width == 0 {
-                        for i in 0..count {
+                        for i in low..high {
                             let integer = header.base + header.slope * i as i64;
                             out.push(integer as f64 / scale);
                         }
@@ -209,8 +243,8 @@ impl PackedValues {
                     debug_assert!(width < 64);
                     let mask = (1_u64 << width) - 1;
                     let base_word = header.offset as usize;
-                    let mut bit_pos = 0usize;
-                    for i in 0..count {
+                    let mut bit_pos = low * width;
+                    for i in low..high {
                         let word = base_word + (bit_pos >> 6);
                         let shift = bit_pos & 63;
                         let mut delta = self.words[word] >> shift;
@@ -236,6 +270,7 @@ impl<'a> FloatValues<'a> {
         match self {
             Self::Raw(values) => values.len(),
             Self::Packed(values) => values.len(),
+            Self::Window(window) => window.len,
         }
     }
 
@@ -252,6 +287,13 @@ impl<'a> FloatValues<'a> {
         match self {
             Self::Raw(values) => values.get(index).copied(),
             Self::Packed(values) => values.get(index),
+            Self::Window(window) => {
+                if index < window.len {
+                    window.values.get(window.start + index)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -268,6 +310,7 @@ impl<'a> FloatValues<'a> {
         match self {
             Self::Raw(values) => values.to_vec(),
             Self::Packed(values) => values.to_vec(),
+            Self::Window(window) => window.values.decode_range(window.start, window.len),
         }
     }
 }
@@ -306,6 +349,20 @@ struct EncodedBlock {
     word_count: usize,
 }
 
+impl EncodedBlock {
+    fn header(&self, offset: u32) -> BlockHeader {
+        BlockHeader {
+            base: self.base,
+            slope: self.slope,
+            offset,
+            width: self.width,
+            scale_idx: self.scale_idx,
+            kind: KIND_DECIMAL,
+            _pad: 0,
+        }
+    }
+}
+
 /// The unique integer `n` with `n as f64 / scale` bit-equal to `value`, or
 /// `None`. The bit comparison is the correctness guard: it rejects negative
 /// zero (`0 / scale` is positive zero), non-finite and subnormal values,
@@ -336,9 +393,9 @@ fn words_needed(width: u32, count: usize) -> usize {
 /// scale represents every value exactly, or when the packed words would
 /// not be smaller than the raw block bytes (larger scales only widen the
 /// integers, so the first exact scale decides). On `Some`, `scratch` holds
-/// the first `word_count` packed words. Work is bounded: an 8-point sample
-/// pre-check per scale, one full pass for an exact scale, one slope
-/// candidate.
+/// the first `word_count` packed words. Large blocks sample eight positions
+/// per scale to limit encoding work. A successful scale takes one full
+/// conversion pass and evaluates one slope candidate.
 fn encode_block(
     chunk: &[f64],
     integers: &mut [i64; BLOCK],
@@ -348,10 +405,11 @@ fn encode_block(
     debug_assert!((1..=BLOCK).contains(&count));
     for (scale_idx, &scale) in SCALES.iter().enumerate() {
         let step = count.div_ceil(8).max(1);
-        if chunk
-            .iter()
-            .step_by(step)
-            .any(|&value| exact_integer(value, scale).is_none())
+        if count >= 128
+            && chunk
+                .iter()
+                .step_by(step)
+                .any(|&value| exact_integer(value, scale).is_none())
         {
             continue;
         }
@@ -596,6 +654,11 @@ mod tests {
         let packed_bytes = packed.storage_bytes();
         assert!(packed_bytes < raw_bytes * 3 / 4);
         assert_roundtrip(&packed, &values);
+        for range in [0..0, 0..1, BLOCK - 3..BLOCK + 4, BLOCK..BLOCK * 2] {
+            let window = packed.window(range.clone());
+            assert_eq!(bits(&window.to_vec()), bits(&values[range]));
+            assert_eq!(window.get(window.len()), None);
+        }
 
         let start = Instant::now();
         let materialized = packed.to_vec();

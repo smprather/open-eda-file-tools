@@ -1422,6 +1422,7 @@ pub(crate) fn try_parse_timing_table_slice(
                     local_axes,
                     shared_text: None,
                     shared_grid: None,
+                    encoding: None,
                 },
                 pos + 1,
             ));
@@ -2066,9 +2067,15 @@ library (ccs_parity) {
                 .unwrap()
                 .parse_document()
                 .unwrap();
-        let slice_doc =
-            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None, true)
-                .unwrap();
+        let slice_doc = super::super::parse_slice_document(
+            lib.as_bytes(),
+            None,
+            super::super::TableLoading::Raw,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
 
         let s_arc = &stream_doc.cells[0].pins[0].timing_arcs[0];
         let f_arc = &slice_doc.cells[0].pins[0].timing_arcs[0];
@@ -2145,9 +2152,24 @@ library (ccs_parity) {
         assert!(lib.len() > PARALLEL_SCAN_MIN_BYTES);
 
         let bytes = lib.as_bytes();
-        let seq =
-            super::super::parse_slice_document(bytes, None, false, false, None, true).unwrap();
-        let par = super::super::parse_slice_document(bytes, None, false, true, None, true).unwrap();
+        let seq = super::super::parse_slice_document(
+            bytes,
+            None,
+            super::super::TableLoading::Raw,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let par = super::super::parse_slice_document(
+            bytes,
+            None,
+            super::super::TableLoading::Raw,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(par.cells.len(), 350);
         assert_eq!(seq.cells.len(), 350);
@@ -2178,9 +2200,15 @@ library (ccs_parity) {
 
         // Empty-match filter must not loop or fail.
         let empty_filter = CellFilter::Names(["DOES_NOT_EXIST".to_string()].into_iter().collect());
-        let filtered =
-            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None, true)
-                .unwrap();
+        let filtered = super::super::parse_slice_document(
+            bytes,
+            Some(&empty_filter),
+            super::super::TableLoading::Raw,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
         assert!(filtered.cells.is_empty());
 
         // Error parity across seq and par:
@@ -2192,7 +2220,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_syntax.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             false,
             None,
             true,
@@ -2201,7 +2229,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_syntax.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             true,
             None,
             true,
@@ -2216,7 +2244,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_comment.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             false,
             None,
             true,
@@ -2225,7 +2253,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_comment.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             true,
             None,
             true,
@@ -2240,7 +2268,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_brace.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             false,
             None,
             true,
@@ -2249,7 +2277,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_brace.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             true,
             None,
             true,

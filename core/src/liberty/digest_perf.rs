@@ -81,7 +81,7 @@ fn selective_digest_performance() {
             let document = parse_file_document_inner(
                 path.to_str().unwrap(),
                 Some(&filter),
-                false,
+                TableLoading::Raw,
                 None,
                 digest,
             )

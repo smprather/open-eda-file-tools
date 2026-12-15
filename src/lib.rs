@@ -2863,7 +2863,7 @@ impl CcsnStage {
             (0..self.data.compact_output_voltage_rise.len())
                 .map(|i| {
                     TimingTable::from(Shared::new(
-                        self.data.compact_output_voltage_rise.materialize_one(i),
+                        self.data.compact_output_voltage_rise.view_one(i),
                     ))
                 })
                 .collect()
@@ -2880,7 +2880,7 @@ impl CcsnStage {
             (0..self.data.compact_output_voltage_fall.len())
                 .map(|i| {
                     TimingTable::from(Shared::new(
-                        self.data.compact_output_voltage_fall.materialize_one(i),
+                        self.data.compact_output_voltage_fall.view_one(i),
                     ))
                 })
                 .collect()
@@ -2970,22 +2970,22 @@ impl TimingTable {
 
     #[getter]
     fn index_1(&self) -> Vec<f64> {
-        self.axes()[0].to_vec()
+        self.data.table_axis(0).to_vec()
     }
 
     #[getter]
     fn index_2(&self) -> Vec<f64> {
-        self.axes()[1].to_vec()
+        self.data.table_axis(1).to_vec()
     }
 
     #[getter]
     fn index_3(&self) -> Vec<f64> {
-        self.axes()[2].to_vec()
+        self.data.table_axis(2).to_vec()
     }
 
     #[getter]
     fn values(&self) -> Vec<f64> {
-        self.data.values.clone()
+        self.data.table_values().to_vec()
     }
 
     #[getter]
@@ -3002,9 +3002,7 @@ impl TimingTable {
     fn vectors(&self) -> Vec<TimingTable> {
         if !self.data.compact_vectors.is_empty() {
             (0..self.data.compact_vectors.len())
-                .map(|i| {
-                    TimingTable::from(Shared::new(self.data.compact_vectors.materialize_one(i)))
-                })
+                .map(|i| TimingTable::from(Shared::new(self.data.compact_vectors.view_one(i))))
                 .collect()
         } else {
             self.data
@@ -3016,9 +3014,10 @@ impl TimingTable {
 
     /// Number of axes the table has (1, 2 or 3).
     fn axis_count(&self) -> usize {
-        self.axes()
-            .iter()
-            .take_while(|axis| !axis.is_empty())
+        self.data
+            .table_axis_lengths()
+            .into_iter()
+            .take_while(|&len| len != 0)
             .count()
     }
 
@@ -3100,7 +3099,7 @@ impl TimingTable {
             0
         };
         let flat = flat_index(index_1, index_2, index_3, axis_2.len(), axis_3.len());
-        Ok(self.values.get(flat).copied())
+        Ok(self.table_values().get(flat))
     }
 
     /// Interpolate or extrapolate at coordinates in the table's own units.
@@ -3130,7 +3129,7 @@ impl TimingTable {
         let coords = self.resolve_coordinates([index_1, index_2, index_3], roles)?;
         let axes = self.axis_count();
         self.validate_coordinates(&coords, axes)?;
-        let grid = InterpolationGrid::new(self.axes(), &self.values, extrapolate)
+        let grid = InterpolationGrid::new(self.axes(), self.table_values(), extrapolate)
             .map_err(PyValueError::new_err)?;
         let point = coords.map(Option::unwrap_or_default);
         grid.interpolate(&point[..axes])
@@ -3146,7 +3145,7 @@ impl TimingTable {
         extrapolate: &str,
     ) -> PyResult<(Vec<f64>, Vec<bool>)> {
         py.detach(|| {
-            let grid = InterpolationGrid::new(self.axes(), &self.values, extrapolate)?;
+            let grid = InterpolationGrid::new(self.axes(), self.table_values(), extrapolate)?;
             points
                 .iter()
                 .enumerate()
@@ -3163,64 +3162,64 @@ impl TimingTable {
     /// `index_2`, `depth` indexes `index_3`.
     #[pyo3(signature = (row, col, depth=None))]
     fn value_at(&self, row: i64, col: i64, depth: Option<i64>) -> PyResult<f64> {
-        let [axis_1, axis_2, axis_3] = self.axes();
+        let [rows, columns, levels] = self.table_axis_lengths();
         // A negative position is out of range like any other one, so it is
         // reported as an IndexError and not as a conversion overflow.
         if row < 0 {
             return Err(PyIndexError::new_err(format!(
                 "row {row} is out of range (the table has {} rows)",
-                axis_1.len()
+                rows
             )));
         }
         if col < 0 {
             return Err(PyIndexError::new_err(format!(
                 "col {col} is out of range (the table has {} columns)",
-                axis_2.len()
+                columns
             )));
         }
         let depth = depth.unwrap_or(0);
         if depth < 0 {
             return Err(PyIndexError::new_err(format!(
                 "depth {depth} is out of range (the table has {} levels)",
-                axis_3.len()
+                levels
             )));
         }
         let (row, col, depth) = (row as usize, col as usize, depth as usize);
-        if !axis_1.is_empty() && row >= axis_1.len() {
+        if rows != 0 && row >= rows {
             return Err(PyIndexError::new_err(format!(
                 "row {row} is out of range (the table has {} rows)",
-                axis_1.len()
+                rows
             )));
         }
-        if axis_2.is_empty() {
+        if columns == 0 {
             if col != 0 {
                 return Err(PyIndexError::new_err(
                     "the table has one axis; col must be 0",
                 ));
             }
-        } else if col >= axis_2.len() {
+        } else if col >= columns {
             return Err(PyIndexError::new_err(format!(
                 "col {col} is out of range (the table has {} columns)",
-                axis_2.len()
+                columns
             )));
         }
-        if axis_3.is_empty() {
+        if levels == 0 {
             if depth != 0 {
                 return Err(PyIndexError::new_err(
                     "the table has no third axis; depth must be 0",
                 ));
             }
-        } else if depth >= axis_3.len() {
+        } else if depth >= levels {
             return Err(PyIndexError::new_err(format!(
                 "depth {depth} is out of range (the table has {} levels)",
-                axis_3.len()
+                levels
             )));
         }
-        let flat = flat_index(row, col, depth, axis_2.len(), axis_3.len());
-        self.values.get(flat).copied().ok_or_else(|| {
+        let flat = flat_index(row, col, depth, columns, levels);
+        self.table_values().get(flat).ok_or_else(|| {
             PyIndexError::new_err(format!(
                 "position ({row}, {col}, {depth}) is outside the table's {} values",
-                self.values.len()
+                self.table_values().len()
             ))
         })
     }
@@ -3686,7 +3685,7 @@ impl LibraryIndex {
 
     fn cell(&self, py: Python<'_>, name: &str) -> PyResult<Cell> {
         let name = name.to_string();
-        py.detach(move || self.inner.cell(&name))
+        py.detach(move || self.inner.cell_for_binding(&name))
             .map(Shared::new)
             .map(Cell::from)
             .map_err(cell_lookup_error_to_py)

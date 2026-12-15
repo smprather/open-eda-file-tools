@@ -50,6 +50,7 @@ impl DenseCcs {
         }
         if entries.len() == 49 {
             Self::recognize_7x7(pool, entries, flags)
+                .or_else(|| Self::recognize_rect(pool, entries, flags))
         } else {
             Self::recognize_rect(pool, entries, flags)
         }

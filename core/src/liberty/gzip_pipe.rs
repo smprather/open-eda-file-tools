@@ -37,9 +37,9 @@ use super::simd_scan::{
 };
 use super::{
     CellData, CellFilter, DeferredCell, Document, FNV_OFFSET, FNV_PRIME, ParseError,
-    ParseLoadError, ParseProgress, Parser, ProgressCursor, TemplateIndex, UnitContext, apply_units,
-    is_symbol, parse_deferred_cell, resolve_bus_types, resolve_bus_types_in,
-    resolve_table_templates_indexed, skip_ws_and_comments_slice,
+    ParseLoadError, ParseProgress, Parser, ProgressCursor, TableLoading, TemplateIndex,
+    UnitContext, apply_units, is_symbol, parse_deferred_cell, resolve_bus_types,
+    resolve_bus_types_in, resolve_table_templates_indexed, skip_ws_and_comments_slice,
 };
 
 /// Minimum compressed `.lib.gz` size before engaging the overlapped pipeline.
@@ -709,9 +709,10 @@ fn find_semicolon_slice(buf: &[u8], mut pos: usize, limit: usize) -> Option<usiz
 pub(super) fn try_parse_gzip_pipelined(
     compressed: &[u8],
     filter: Option<&CellFilter>,
-    skip_tables: bool,
+    tables: TableLoading,
     progress: Option<&ParseProgress>,
 ) -> Result<Option<Document>, ParseLoadError> {
+    let skip_tables = tables == TableLoading::Skip;
     if compressed.len() < PIPELINE_MIN_COMPRESSED_BYTES || crate::threads::budget() <= 1 {
         return Ok(None);
     }
@@ -1230,7 +1231,7 @@ pub(super) fn try_parse_gzip_pipelined(
                                             parse_deferred_cell(
                                                 data,
                                                 cell,
-                                                skip_tables,
+                                                tables,
                                                 units,
                                                 templates_ref,
                                                 template_axes_ref,
@@ -1580,6 +1581,11 @@ pub(super) fn try_parse_gzip_pipelined(
         &style,
     );
 
+    if tables == TableLoading::Compact {
+        for (_, cell) in &mut document.scaled_cells {
+            super::table_storage::pack_cell(cell, progress).map_err(ParseLoadError::Parse)?;
+        }
+    }
     Ok(Some(document))
 }
 
@@ -1775,9 +1781,10 @@ mod tests {
         assert!(gz_filt.cells[0].pins[0].timing_arcs[0].tables.is_empty());
 
         let regex = CellFilter::regex(r"^(C0010|C0250|SCALED_X)$").unwrap();
-        let regex_doc = try_parse_gzip_pipelined(&compressed, Some(&regex), true, None)
-            .unwrap()
-            .expect("regex selection should use the gzip pipeline");
+        let regex_doc =
+            try_parse_gzip_pipelined(&compressed, Some(&regex), TableLoading::Skip, None)
+                .unwrap()
+                .expect("regex selection should use the gzip pipeline");
         assert_eq!(regex_doc.cell_spans, gz_filt.cell_spans);
         assert_eq!(regex_doc.cells.len(), 2);
         assert!(regex_doc.cells[0].pins[0].timing_arcs[0].tables.is_empty());
@@ -1788,7 +1795,7 @@ mod tests {
         let mut bad_crc = compressed.clone();
         let clen = bad_crc.len();
         bad_crc[clen - 7] ^= 0x55;
-        let err = try_parse_gzip_pipelined(&bad_crc, None, false, None).unwrap_err();
+        let err = try_parse_gzip_pipelined(&bad_crc, None, TableLoading::Raw, None).unwrap_err();
         assert!(matches!(err, ParseLoadError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
 
         // Truncated streams must fail with an I/O error end-to-end.

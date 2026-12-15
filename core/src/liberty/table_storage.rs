@@ -1,5 +1,6 @@
 //! Share immutable grids and metadata within one parsed library.
 
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -7,7 +8,10 @@ use hashbrown::{Equivalent, HashSet};
 
 use crate::def::{FastHashMap, FxBuildHasher};
 
-use super::{TimingTableData, visit_cell_tables};
+use super::{
+    CcsVectorSet, CellData, FrozenWaves, PackedValues, ParseError, ParseProgress, TableEncoding,
+    TimingTableData, visit_cell_tables,
+};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct TableText {
@@ -78,6 +82,35 @@ impl Interner {
         axis
     }
 
+    fn grid(&mut self, axes: Grid) -> Arc<Grid> {
+        // The axis set holds each allocation alive for the entire interning
+        // pass, so allocation identity is a stable grid key.
+        let key = axes.each_ref().map(|axis| axis.as_ptr());
+        Arc::clone(self.grids.entry(key).or_insert_with(|| Arc::new(axes)))
+    }
+
+    pub(super) fn share_grid(&mut self, axes: Grid) -> Arc<Grid> {
+        let axes = axes.map(|axis| self.share_numbers(axis));
+        self.grid(axes)
+    }
+
+    pub(super) fn share_numbers(&mut self, numbers: Arc<[f64]>) -> Arc<[f64]> {
+        if numbers.is_empty() {
+            Arc::clone(&self.empty)
+        } else if let Some(existing) = self.axes.get(&AxisView(&numbers)) {
+            Arc::clone(&existing.0)
+        } else {
+            self.axes.insert(AxisKey(Arc::clone(&numbers)));
+            numbers
+        }
+    }
+
+    fn waves(&mut self, waves: &mut CcsVectorSet) {
+        if let Some(waves) = waves.frozen.as_mut().and_then(Arc::get_mut) {
+            waves.share(self);
+        }
+    }
+
     pub(super) fn tables(&mut self, tables: &mut [TimingTableData]) {
         for table in tables {
             if table.shared_text.is_some() {
@@ -100,39 +133,78 @@ impl Interner {
             if !(table.index_1.is_empty() && table.index_2.is_empty() && table.index_3.is_empty()) {
                 let axes = [&mut table.index_1, &mut table.index_2, &mut table.index_3]
                     .map(|axis| self.axis(axis));
-                // The axis set holds each allocation alive for the entire
-                // interning pass, so identity is a stable grid key.
-                let key = axes.each_ref().map(|axis| axis.as_ptr());
-                table.shared_grid = Some(Arc::clone(
-                    self.grids.entry(key).or_insert_with(|| Arc::new(axes)),
-                ));
+                table.shared_grid = Some(self.grid(axes));
             }
+            self.waves(&mut table.compact_vectors);
             self.tables(&mut table.vectors);
         }
     }
 }
 
+// Keep small lookup tables as plain slices. Above this size the payload
+// saving justifies the codec header and the additional parse work.
+const MIN_PACKED_TABLE_VALUES: usize = 64;
+
+fn pack_tables(tables: &mut [TimingTableData]) {
+    for table in tables {
+        if table.values.len() >= MIN_PACKED_TABLE_VALUES {
+            if let Some(values) = PackedValues::try_pack(&table.values) {
+                if values.storage_bytes() + size_of::<u64>() < table.values.len() * size_of::<f64>()
+                {
+                    table.values = Vec::new();
+                    table.encoding = Some(Box::new(TableEncoding::Samples(values)));
+                }
+            }
+        }
+        FrozenWaves::freeze(&mut table.compact_vectors);
+        pack_tables(&mut table.vectors);
+    }
+}
+
+pub(super) fn pack_cell(
+    cell: &mut CellData,
+    progress: Option<&ParseProgress>,
+) -> Result<(), ParseError> {
+    ParseProgress::check_parse(progress)?;
+    visit_cell_tables(
+        std::slice::from_mut(cell),
+        &mut pack_tables,
+        &mut FrozenWaves::freeze,
+    );
+    Ok(())
+}
+
+fn share_cell(cell: &mut CellData, interner: &RefCell<Interner>) {
+    visit_cell_tables(
+        std::slice::from_mut(cell),
+        &mut |tables| interner.borrow_mut().tables(tables),
+        &mut |waves| interner.borrow_mut().waves(waves),
+    );
+}
+
+pub(super) fn compact_cell(cell: &mut CellData) {
+    // With no progress callback, this pass cannot be canceled.
+    pack_cell(cell, None).unwrap();
+    share_cell(cell, &RefCell::new(Interner::default()));
+}
+
 impl super::Document {
-    /// Compact table metadata for binding-owned documents. The public Rust
-    /// cell reader continues to return its owned table fields.
-    #[doc(hidden)]
-    pub fn share_table_storage(
+    /// Intern grids and metadata after worker results and late header groups
+    /// have been assembled. The driver tables are small and pack here too.
+    pub(super) fn share_table_storage(
         &mut self,
-        progress: Option<&super::ParseProgress>,
-    ) -> Result<(), super::ParseError> {
-        let mut interner = Interner::default();
-        interner.tables(&mut self.driver_waveforms);
+        progress: Option<&ParseProgress>,
+    ) -> Result<(), ParseError> {
+        pack_tables(&mut self.driver_waveforms);
+        let interner = RefCell::new(Interner::default());
+        interner.borrow_mut().tables(&mut self.driver_waveforms);
         for cell in self
             .cells
             .iter_mut()
             .chain(self.scaled_cells.iter_mut().map(|(_, cell)| cell))
         {
-            super::ParseProgress::check_parse(progress)?;
-            visit_cell_tables(
-                std::slice::from_mut(cell),
-                &mut |tables| interner.tables(tables),
-                &mut |_| {},
-            );
+            ParseProgress::check_parse(progress)?;
+            share_cell(cell, &interner);
         }
         Ok(())
     }

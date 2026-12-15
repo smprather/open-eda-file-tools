@@ -47,10 +47,10 @@ impl<'a> TableRows<'a> {
     fn points(&self) -> impl Iterator<Item = ([Option<f64>; 3], [usize; 3], f64)> {
         let [axis_1, axis_2, axis_3] = self.table.table_axes();
         self.table
-            .values
+            .table_values()
             .iter()
             .enumerate()
-            .map(move |(flat, &value)| {
+            .map(move |(flat, value)| {
                 let (row, col, depth) = table_position_for_axes([axis_1, axis_2, axis_3], flat);
                 let axes = [
                     axis_1.get(row).copied(),
