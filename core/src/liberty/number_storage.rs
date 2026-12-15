@@ -119,8 +119,24 @@ impl PackedValues {
     /// Packs `values` when the packed form is strictly smaller than the
     /// raw slice (`values.len() * 8` bytes). Returns `None` for inputs too
     /// small to amortize the metadata and whenever packing saves nothing;
-    /// the caller keeps the raw slice in that case.
+    /// the caller keeps the raw slice in that case. Sparse blocks rescue
+    /// raw-fallback chunks and may replace an accepted decimal block
+    /// when strictly smaller (min-choice); see [`PackedValues::try_pack_strict`]
+    /// for the production-first variant without min-choice.
     pub fn try_pack(values: &[f64]) -> Option<Self> {
+        Self::try_pack_inner(values, true)
+    }
+
+    /// Strict production-first packing: identical to [`PackedValues::try_pack`]
+    /// except sparse blocks are attempted only where the production decimal
+    /// encoder falls back to a raw block. Accepted decimal blocks are
+    /// never replaced, so clean inputs stay byte-identical to the
+    /// pre-sparse encoding and encode does no sparse search on them.
+    pub(super) fn try_pack_strict(values: &[f64]) -> Option<Self> {
+        Self::try_pack_inner(values, false)
+    }
+
+    fn try_pack_inner(values: &[f64], allow_min_choice: bool) -> Option<Self> {
         let len = values.len();
         if len * FLOAT_BYTES <= size_of::<Self>() + size_of::<BlockHeader>() {
             return None;
@@ -139,6 +155,7 @@ impl PackedValues {
                 &mut exact,
                 &mut scratch,
                 &mut sparse_scratch,
+                allow_min_choice,
             ) {
                 Some((block, from_sparse)) => {
                     let offset = u32::try_from(words.len()).ok()?;
@@ -513,7 +530,8 @@ const MIN_EXACT_PERMILLE: usize = 900;
 
 /// Chooses the encoding for one chunk under the sparse policy: production
 /// decimal first; when it falls back to a raw block, always attempt a
-/// sparse block; on an accepted decimal block of at least 64 values with
+/// sparse block; with `allow_min_choice`, on an accepted decimal block of
+/// at least 64 values with
 /// nonzero width, also attempt sparse and keep it only when its total
 /// words are strictly fewer. Returns the encoded block plus which scratch
 /// arena holds its words, or `None` for a raw block.
@@ -523,6 +541,7 @@ fn encode_chunk(
     exact: &mut [bool; BLOCK],
     scratch: &mut [u64; MAX_WORDS],
     sparse_scratch: &mut [u64; MAX_WORDS],
+    allow_min_choice: bool,
 ) -> Option<(EncodedBlock, bool)> {
     match encode_block(chunk, integers, scratch) {
         Some(decimal) => {
@@ -531,7 +550,8 @@ fn encode_chunk(
             // equals the residuals and still pays the bitmap), and only
             // when the decimal words alone exceed the bitmap size.
             let bitmap_words = chunk.len().div_ceil(64);
-            if chunk.len() >= 64
+            if allow_min_choice
+                && chunk.len() >= 64
                 && decimal.width != 0
                 && decimal.scale_idx > 0
                 && decimal.word_count > bitmap_words
@@ -1133,11 +1153,258 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_never_replaces_accepted_decimal_blocks() {
+        // Mixed-scale block where min-choice picks sparse (see
+        // sparse_min_choice_beats_wide_decimal): strict must keep the
+        // wide decimal block production chose.
+        let mut values: Vec<f64> = (0..BLOCK)
+            .map(|i| ((i * 37) % 500) as f64 / 100.0)
+            .collect();
+        for &index in [10usize, 50, 100, 150, 200].iter() {
+            values[index] = 0.123456 + index as f64;
+        }
+        let min_choice = PackedValues::try_pack(&values).expect("min-choice packs");
+        assert_eq!(min_choice.blocks[0].kind, KIND_SPARSE);
+        let strict = PackedValues::try_pack_strict(&values).expect("strict packs");
+        assert_eq!(strict.blocks[0].kind, KIND_DECIMAL);
+        assert!(strict.storage_bytes() > min_choice.storage_bytes());
+        assert_roundtrip(&strict, &values);
+    }
+
+    #[test]
+    fn strict_mode_keeps_clean_blocks_byte_identical() {
+        let mut values: Vec<f64> = (0..1000)
+            .map(|i| ((i * 37) % 100_003) as f64 / 10_000.0)
+            .collect();
+        values.extend((0..300).map(|_| 0.1234));
+        let min_choice = PackedValues::try_pack(&values).expect("min-choice packs");
+        let strict = PackedValues::try_pack_strict(&values).expect("strict packs");
+        assert!(strict.blocks.iter().all(|b| b.kind == KIND_DECIMAL));
+        assert_eq!(strict.storage_bytes(), min_choice.storage_bytes());
+        assert_eq!(bits(&strict.to_vec()), bits(&values));
+    }
+
+    #[test]
+    fn strict_mode_still_rescues_poisoned_raw_blocks() {
+        let values = sparse_fixture();
+        let strict = PackedValues::try_pack_strict(&values).expect("strict rescue packs");
+        assert_eq!(strict.blocks[0].kind, KIND_SPARSE);
+        assert!(strict.storage_bytes() < values.len() * FLOAT_BYTES);
+        assert_roundtrip(&strict, &values);
+        // Incompressible input stays unpacked in both modes.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<f64> = (0..1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                f64::from_bits(state)
+            })
+            .collect();
+        assert!(PackedValues::try_pack_strict(&random).is_none());
+        assert!(PackedValues::try_pack(&random).is_none());
+    }
+
+    #[test]
     fn small_clean_table_keeps_decimal_kind() {
         let values: Vec<f64> = (0..49).map(|i| i as f64 / 1000.0).collect();
         let packed = PackedValues::try_pack(&values).expect("small clean packs");
         assert_eq!(packed.blocks[0].kind, KIND_DECIMAL);
         assert_roundtrip(&packed, &values);
+    }
+
+    #[test]
+    #[ignore = "fixture probe: run with --release --ignored --nocapture"]
+    fn perf_strict_vs_minchoice_fixtures() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use crate::liberty::{CcsVectorSet, PinData, TimingTableData, parse_file_document};
+
+        fn dump_set(set: &CcsVectorSet, times: &mut Vec<f64>, values: &mut Vec<f64>) -> bool {
+            if set.entries.is_empty() {
+                return false;
+            }
+            for entry in &set.entries {
+                let time_start = entry.data_start as usize
+                    + entry.index_1_len as usize
+                    + entry.index_2_len as usize;
+                let value_start = time_start + entry.index_3_len as usize;
+                let (Some(t), Some(v)) = (
+                    set.pool.get(time_start..value_start),
+                    set.pool
+                        .get(value_start..value_start + entry.values_len as usize),
+                ) else {
+                    return false;
+                };
+                times.extend_from_slice(t);
+                values.extend_from_slice(v);
+            }
+            true
+        }
+        fn walk_table(
+            table: &TimingTableData,
+            tables: &mut Vec<Vec<f64>>,
+            stream_times: &mut Vec<Vec<f64>>,
+            stream_values: &mut Vec<Vec<f64>>,
+        ) {
+            if !table.values.is_empty() {
+                tables.push(table.values.clone());
+            }
+            let (mut t, mut v) = (Vec::new(), Vec::new());
+            if dump_set(&table.compact_vectors, &mut t, &mut v) {
+                stream_times.push(t);
+                stream_values.push(v);
+            }
+        }
+        fn walk_pin(
+            pin: &PinData,
+            tables: &mut Vec<Vec<f64>>,
+            stream_times: &mut Vec<Vec<f64>>,
+            stream_values: &mut Vec<Vec<f64>>,
+        ) {
+            for arc in &pin.timing_arcs {
+                for table in arc.tables.iter().chain(&arc.sigma_tables) {
+                    walk_table(table, tables, stream_times, stream_values);
+                }
+                for stage in &arc.ccsn_stages {
+                    if let Some(dc) = &stage.dc_current {
+                        walk_table(dc, tables, stream_times, stream_values);
+                    }
+                    for set in [
+                        &stage.compact_output_voltage_rise,
+                        &stage.compact_output_voltage_fall,
+                    ] {
+                        let (mut t, mut v) = (Vec::new(), Vec::new());
+                        if dump_set(set, &mut t, &mut v) {
+                            stream_times.push(t);
+                            stream_values.push(v);
+                        }
+                    }
+                }
+            }
+            for power in &pin.internal_powers {
+                for table in power.tables.iter().chain(&power.sigma_tables) {
+                    walk_table(table, tables, stream_times, stream_values);
+                }
+            }
+            for table in &pin.receiver_capacitances {
+                walk_table(table, tables, stream_times, stream_values);
+            }
+            for stage in &pin.ccsn_stages {
+                if let Some(dc) = &stage.dc_current {
+                    walk_table(dc, tables, stream_times, stream_values);
+                }
+                for set in [
+                    &stage.compact_output_voltage_rise,
+                    &stage.compact_output_voltage_fall,
+                ] {
+                    let (mut t, mut v) = (Vec::new(), Vec::new());
+                    if dump_set(set, &mut t, &mut v) {
+                        stream_times.push(t);
+                        stream_values.push(v);
+                    }
+                }
+            }
+            for em in &pin.electromigrations {
+                for table in &em.tables {
+                    walk_table(table, tables, stream_times, stream_values);
+                }
+            }
+        }
+        fn compare(label: &str, lists: &[Vec<f64>]) {
+            if lists.is_empty() {
+                return;
+            }
+            let total: usize = lists.iter().map(Vec::len).sum();
+            let run = |strict: bool| {
+                let start = Instant::now();
+                let encoded: Vec<Option<PackedValues>> = lists
+                    .iter()
+                    .map(|values| {
+                        if strict {
+                            PackedValues::try_pack_strict(values)
+                        } else {
+                            PackedValues::try_pack(values)
+                        }
+                    })
+                    .collect();
+                let encode_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let bytes: usize = encoded
+                    .iter()
+                    .zip(lists)
+                    .map(|(enc, values)| {
+                        enc.as_ref()
+                            .map_or(values.len() * 8, PackedValues::storage_bytes)
+                    })
+                    .sum();
+                let verified = encoded.iter().zip(lists).all(|(enc, values)| {
+                    let decoded = enc
+                        .as_ref()
+                        .map_or_else(|| values.clone(), PackedValues::to_vec);
+                    decoded.len() == values.len()
+                        && decoded
+                            .iter()
+                            .zip(values)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                });
+                black_box(&encoded);
+                (bytes, encode_ms, verified)
+            };
+            let (strict_bytes, strict_ms, strict_ok) = run(true);
+            let (min_bytes, min_ms, min_ok) = run(false);
+            assert!(strict_ok && min_ok, "{label} roundtrip");
+            println!(
+                "{label}: values={} strict_bytes={} strict_encode={:.1}ms                  minchoice_bytes={} minchoice_encode={:.1}ms saving={}",
+                total,
+                strict_bytes,
+                strict_ms,
+                min_bytes,
+                min_ms,
+                strict_bytes.saturating_sub(min_bytes),
+            );
+        }
+        let fixtures = [
+            (
+                "asap7",
+                "/tmp/open-eda-liberty-memory/asap7/asap7sc7p5t_AO_RVT_FF_ccs_211120.lib.gz",
+            ),
+            (
+                "sky130_ccsn",
+                "/home/mylesp/.ciel/ciel/sky130/versions/8afc8346a57fe1ab7934ba5a6056ea8b43078e71/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__ff_n40C_1v95_ccsnoise.lib",
+            ),
+        ];
+        crate::threads::set_threads(Some(4)).expect("threads");
+        for (label, path) in fixtures {
+            if !std::path::Path::new(path).exists() {
+                println!("{label}: fixture missing, skipped");
+                continue;
+            }
+            let doc = parse_file_document(path, None, false).expect("parse fixture");
+            let (mut tables, mut stream_times, mut stream_values) =
+                (Vec::new(), Vec::new(), Vec::new());
+            for table in &doc.driver_waveforms {
+                walk_table(table, &mut tables, &mut stream_times, &mut stream_values);
+            }
+            for cell in doc
+                .cells
+                .iter()
+                .chain(doc.scaled_cells.iter().map(|(_, c)| c))
+            {
+                for pin in cell
+                    .pins
+                    .iter()
+                    .chain(cell.buses.iter().flat_map(|b| &b.pins))
+                    .chain(cell.bundles.iter().flat_map(|b| &b.pins))
+                {
+                    walk_pin(pin, &mut tables, &mut stream_times, &mut stream_values);
+                }
+            }
+            println!("== {label} ==");
+            compare("table_values", &tables);
+            compare("stream_times", &stream_times);
+            compare("stream_values", &stream_values);
+        }
     }
 
     #[test]
