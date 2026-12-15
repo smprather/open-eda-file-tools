@@ -1059,8 +1059,12 @@ fn parse_float_parens_fast(full: &[u8], mut pos: usize, limit: usize) -> Option<
                     reserved_multi = true;
                     let search_end = (pos + 32 * 1024).min(limit);
                     if let Some(close_off) = memchr::memchr(b')', &full[pos..search_end]) {
-                        let est = (close_off / 6).max(8);
-                        out.reserve(est);
+                        // Liberty's rectangular tables normally keep the same
+                        // width across rows. Growth still handles ragged lists.
+                        let rows =
+                            memchr::memchr_iter(b'"', &full[pos..pos + close_off]).count() / 2;
+                        let estimate = rows.saturating_mul(out.len()).min(close_off);
+                        out.reserve_exact(estimate);
                     }
                 }
             }
@@ -1416,6 +1420,9 @@ pub(crate) fn try_parse_timing_table_slice(
                     vectors: Vec::new(),
                     compact_vectors,
                     local_axes,
+                    shared_text: None,
+                    shared_grid: None,
+                    encoding: None,
                 },
                 pos + 1,
             ));
@@ -1507,10 +1514,10 @@ pub(crate) fn try_parse_timing_table_slice(
                     let is_ccst = name.starts_with("output_current_");
                     compact_vectors
                         .entries
-                        .reserve(if is_ccst { 64 } else { 16 });
+                        .reserve(if is_ccst { 64 } else { 4 });
                     compact_vectors
                         .pool
-                        .reserve(if is_ccst { 1536 } else { 512 });
+                        .reserve(if is_ccst { 1536 } else { 64 });
                 }
                 let Some(after_vec) = parse_vector_into_compact_set(
                     full,
@@ -2060,9 +2067,15 @@ library (ccs_parity) {
                 .unwrap()
                 .parse_document()
                 .unwrap();
-        let slice_doc =
-            super::super::parse_slice_document(lib.as_bytes(), None, false, false, None, true)
-                .unwrap();
+        let slice_doc = super::super::parse_slice_document(
+            lib.as_bytes(),
+            None,
+            super::super::TableLoading::Raw,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
 
         let s_arc = &stream_doc.cells[0].pins[0].timing_arcs[0];
         let f_arc = &slice_doc.cells[0].pins[0].timing_arcs[0];
@@ -2139,9 +2152,24 @@ library (ccs_parity) {
         assert!(lib.len() > PARALLEL_SCAN_MIN_BYTES);
 
         let bytes = lib.as_bytes();
-        let seq =
-            super::super::parse_slice_document(bytes, None, false, false, None, true).unwrap();
-        let par = super::super::parse_slice_document(bytes, None, false, true, None, true).unwrap();
+        let seq = super::super::parse_slice_document(
+            bytes,
+            None,
+            super::super::TableLoading::Raw,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let par = super::super::parse_slice_document(
+            bytes,
+            None,
+            super::super::TableLoading::Raw,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(par.cells.len(), 350);
         assert_eq!(seq.cells.len(), 350);
@@ -2172,9 +2200,15 @@ library (ccs_parity) {
 
         // Empty-match filter must not loop or fail.
         let empty_filter = CellFilter::Names(["DOES_NOT_EXIST".to_string()].into_iter().collect());
-        let filtered =
-            super::super::parse_slice_document(bytes, Some(&empty_filter), false, true, None, true)
-                .unwrap();
+        let filtered = super::super::parse_slice_document(
+            bytes,
+            Some(&empty_filter),
+            super::super::TableLoading::Raw,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
         assert!(filtered.cells.is_empty());
 
         // Error parity across seq and par:
@@ -2186,7 +2220,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_syntax.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             false,
             None,
             true,
@@ -2195,7 +2229,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_syntax.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             true,
             None,
             true,
@@ -2210,7 +2244,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_comment.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             false,
             None,
             true,
@@ -2219,7 +2253,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_comment.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             true,
             None,
             true,
@@ -2234,7 +2268,7 @@ library (ccs_parity) {
         let seq_err = super::super::parse_slice_document(
             broken_brace.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             false,
             None,
             true,
@@ -2243,7 +2277,7 @@ library (ccs_parity) {
         let par_err = super::super::parse_slice_document(
             broken_brace.as_bytes(),
             None,
-            false,
+            super::super::TableLoading::Raw,
             true,
             None,
             true,

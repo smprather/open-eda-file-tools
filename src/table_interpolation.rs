@@ -1,4 +1,5 @@
 use open_eda_file_tools_core::liberty::flat_index;
+use open_eda_file_tools_core::liberty::number_storage::FloatValues;
 
 #[derive(Clone, Copy)]
 enum Extrapolation {
@@ -79,12 +80,16 @@ impl Bracket {
 pub(super) struct InterpolationGrid<'a> {
     axes: [&'a [f64]; 3],
     rank: usize,
-    values: &'a [f64],
+    values: FloatValues<'a>,
     mode: Extrapolation,
 }
 
 impl<'a> InterpolationGrid<'a> {
-    pub(super) fn new(axes: [&'a [f64]; 3], values: &'a [f64], mode: &str) -> Result<Self, String> {
+    pub(super) fn new(
+        axes: [&'a [f64]; 3],
+        values: FloatValues<'a>,
+        mode: &str,
+    ) -> Result<Self, String> {
         let mode = Extrapolation::parse(mode)?;
         let rank = axes.iter().take_while(|axis| !axis.is_empty()).count();
         if axes[rank..].iter().any(|axis| !axis.is_empty()) {
@@ -152,7 +157,10 @@ impl<'a> InterpolationGrid<'a> {
     fn blend_at(&self, brackets: &[Bracket; 3], axis: usize, mut indices: [usize; 3]) -> f64 {
         if axis == self.rank {
             let [i, j, k] = indices;
-            return self.values[flat_index(i, j, k, self.axes[1].len(), self.axes[2].len())];
+            return self
+                .values
+                .get(flat_index(i, j, k, self.axes[1].len(), self.axes[2].len()))
+                .unwrap();
         }
         match brackets[axis] {
             Bracket::Exact(position) => {

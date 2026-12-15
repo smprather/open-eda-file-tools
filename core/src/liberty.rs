@@ -11,14 +11,21 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 mod clock_roles;
+mod dense_ccs;
 #[cfg(test)]
 mod digest_perf;
 mod gzip_pipe;
+#[doc(hidden)]
+pub mod number_storage;
 mod progress;
 pub(crate) mod simd_scan;
+mod table_storage;
+mod wave_storage;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
+use number_storage::{FloatValues, PackedValues};
 pub use progress::ParseProgress;
 use progress::ProgressCursor;
+use wave_storage::{FrozenWaves, WaveView};
 
 /// Unit scales resolved from the library header and inherited by every cell
 /// and pin, so that scalar accessors can report values with their scale
@@ -710,18 +717,34 @@ pub struct CcsVectorEntry {
 pub struct CcsVectorSet {
     pub pool: Vec<f64>,
     pub entries: Vec<CcsVectorEntry>,
-    pub templates: Vec<(String, [Option<String>; 3], [Vec<f64>; 3])>,
+    pub templates: Vec<CcsTemplate>,
+    frozen: Option<Arc<FrozenWaves>>,
+}
+
+type CcsTemplate = (String, [Option<String>; 3], [Vec<f64>; 3]);
+
+fn missing_ccs_axes(entries: &[CcsVectorEntry]) -> u16 {
+    let mut missing = 0;
+    for entry in entries {
+        missing |= !entry.flags_and_template & 0x7;
+        if missing == 0x7 {
+            break;
+        }
+    }
+    missing
 }
 
 impl CcsVectorSet {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.frozen
+            .as_ref()
+            .map_or(self.entries.len(), |waves| waves.len())
     }
 
     #[inline]
@@ -748,17 +771,22 @@ impl CcsVectorSet {
         template_axes: &[[Vec<f64>; 3]],
         index: &TemplateIndex<'_>,
     ) {
-        if self.templates.is_empty() {
-            return;
-        }
-        let mut missing_axes_mask: u8 = 0;
-        for entry in &self.entries {
-            missing_axes_mask |= (!entry.flags_and_template) as u8 & 0x7;
-            if missing_axes_mask == 0x7 {
-                break;
+        let (wave_templates, missing_axes_mask) = if let Some(waves) = &mut self.frozen {
+            // The gzip pipeline can discover additional templates after the
+            // cell workers finish. Handles are published after resolution.
+            Arc::get_mut(waves).unwrap().templates_for_resolution()
+        } else {
+            self.pool.shrink_to_fit();
+            self.entries.shrink_to_fit();
+            if self.templates.is_empty() {
+                return;
             }
-        }
-        for (name, axis_vars, inherited_axes) in &mut self.templates {
+            (
+                self.templates.as_mut_slice(),
+                missing_ccs_axes(&self.entries),
+            )
+        };
+        for (name, axis_vars, inherited_axes) in wave_templates {
             if let Some(pos) = index.get(name) {
                 *axis_vars = templates[pos].1.clone();
                 if missing_axes_mask != 0 {
@@ -773,6 +801,31 @@ impl CcsVectorSet {
     }
 
     pub fn materialize_one(&self, idx: usize) -> TimingTableData {
+        if let Some(waves) = &self.frozen {
+            let wave = WaveView::new(waves, idx);
+            let [index_1, index_2, index_3] = [0, 1, 2].map(|axis| wave.axis(axis).to_vec());
+            let (template, axis_vars) =
+                wave.template().map_or((None, [None, None, None]), |data| {
+                    (Some(data.0.clone()), data.1.clone())
+                });
+            return TimingTableData {
+                name: String::from("vector"),
+                sigma_type: None,
+                index_1,
+                index_2,
+                index_3,
+                values: wave.values().to_vec(),
+                template,
+                axis_vars,
+                reference_time: wave.reference_time(),
+                vectors: Vec::new(),
+                compact_vectors: CcsVectorSet::default(),
+                local_axes: wave.local_axes(),
+                shared_text: None,
+                shared_grid: None,
+                encoding: None,
+            };
+        }
         let entry = self.entries[idx];
         let mut off = entry.data_start as usize;
         let n1 = entry.index_1_len as usize;
@@ -827,13 +880,39 @@ impl CcsVectorSet {
             vectors: Vec::new(),
             compact_vectors: CcsVectorSet::default(),
             local_axes,
+            shared_text: None,
+            shared_grid: None,
+            encoding: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn view_one(&self, idx: usize) -> TimingTableData {
+        let Some(waves) = &self.frozen else {
+            return self.materialize_one(idx);
+        };
+        let wave = WaveView::new(waves, idx);
+        TimingTableData {
+            name: String::new(),
+            sigma_type: None,
+            index_1: Vec::new(),
+            index_2: Vec::new(),
+            index_3: Vec::new(),
+            values: Vec::new(),
+            template: None,
+            axis_vars: [None, None, None],
+            reference_time: wave.reference_time(),
+            vectors: Vec::new(),
+            compact_vectors: CcsVectorSet::default(),
+            local_axes: wave.local_axes(),
+            shared_text: None,
+            shared_grid: None,
+            encoding: Some(Box::new(TableEncoding::Wave(wave))),
         }
     }
 
     pub fn materialize_all(&self) -> Vec<TimingTableData> {
-        (0..self.entries.len())
-            .map(|i| self.materialize_one(i))
-            .collect()
+        (0..self.len()).map(|i| self.materialize_one(i)).collect()
     }
 }
 
@@ -877,9 +956,95 @@ pub struct TimingTableData {
     #[doc(hidden)]
     pub compact_vectors: CcsVectorSet,
     local_axes: [bool; 3],
+    shared_text: Option<Arc<table_storage::TableText>>,
+    shared_grid: Option<Arc<table_storage::Grid>>,
+    encoding: Option<Box<TableEncoding>>,
+}
+
+#[derive(Debug, Clone)]
+enum TableEncoding {
+    Samples(PackedValues),
+    Wave(WaveView),
 }
 
 impl TimingTableData {
+    #[doc(hidden)]
+    pub fn table_name(&self) -> &str {
+        if matches!(self.encoding.as_deref(), Some(TableEncoding::Wave(_))) {
+            return "vector";
+        }
+        self.shared_text
+            .as_ref()
+            .map_or(&self.name, |text| &text.name)
+    }
+
+    #[doc(hidden)]
+    pub fn table_sigma_type(&self) -> Option<&str> {
+        self.shared_text
+            .as_ref()
+            .map_or(&self.sigma_type, |text| &text.sigma_type)
+            .as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn table_template(&self) -> Option<&str> {
+        if let Some(TableEncoding::Wave(wave)) = self.encoding.as_deref() {
+            return wave.template().map(|template| template.0.as_str());
+        }
+        self.shared_text
+            .as_ref()
+            .map_or(&self.template, |text| &text.template)
+            .as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn table_axis_vars(&self) -> &[Option<String>; 3] {
+        if let Some(TableEncoding::Wave(wave)) = self.encoding.as_deref() {
+            return wave
+                .template()
+                .map_or(&self.axis_vars, |template| &template.1);
+        }
+        self.shared_text
+            .as_ref()
+            .map_or(&self.axis_vars, |text| &text.axis_vars)
+    }
+
+    #[doc(hidden)]
+    pub fn table_axes(&self) -> [&[f64]; 3] {
+        if let Some(TableEncoding::Wave(wave)) = self.encoding.as_deref() {
+            return [0, 1, 2].map(|axis| wave.axis(axis));
+        }
+        match &self.shared_grid {
+            Some(grid) => grid.each_ref().map(|axis| axis.as_ref()),
+            None => [&self.index_1, &self.index_2, &self.index_3],
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn table_axis(&self, axis: usize) -> &[f64] {
+        if let Some(TableEncoding::Wave(wave)) = self.encoding.as_deref() {
+            return wave.axis(axis);
+        }
+        self.table_axes()[axis]
+    }
+
+    #[doc(hidden)]
+    pub fn table_axis_lengths(&self) -> [usize; 3] {
+        if let Some(TableEncoding::Wave(wave)) = self.encoding.as_deref() {
+            return wave.axis_lengths();
+        }
+        self.table_axes().map(<[f64]>::len)
+    }
+
+    #[doc(hidden)]
+    pub fn table_values(&self) -> FloatValues<'_> {
+        match self.encoding.as_deref() {
+            Some(TableEncoding::Samples(values)) => FloatValues::Packed(values),
+            Some(TableEncoding::Wave(wave)) => wave.values(),
+            None => FloatValues::Raw(&self.values),
+        }
+    }
+
     #[inline]
     #[doc(hidden)]
     pub fn has_vectors(&self) -> bool {
@@ -1001,13 +1166,52 @@ pub fn parse_file_document_filtered(
     skip_tables: bool,
     progress: Option<&ParseProgress>,
 ) -> Result<Document, ParseLoadError> {
-    parse_file_document_inner(path, filter, skip_tables, progress, true)
+    parse_file_document_inner(
+        path,
+        filter,
+        TableLoading::new(skip_tables, false),
+        progress,
+        true,
+    )
+}
+
+#[doc(hidden)]
+pub fn parse_file_document_for_binding(
+    path: &str,
+    filter: Option<&CellFilter>,
+    skip_tables: bool,
+    progress: Option<&ParseProgress>,
+) -> Result<Document, ParseLoadError> {
+    parse_file_document_inner(
+        path,
+        filter,
+        TableLoading::new(skip_tables, true),
+        progress,
+        true,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableLoading {
+    Skip,
+    Raw,
+    Compact,
+}
+
+impl TableLoading {
+    fn new(skip: bool, compact: bool) -> Self {
+        match (skip, compact) {
+            (true, _) => Self::Skip,
+            (false, true) => Self::Compact,
+            (false, false) => Self::Raw,
+        }
+    }
 }
 
 fn parse_file_document_inner(
     path: &str,
     filter: Option<&CellFilter>,
-    skip_tables: bool,
+    tables: TableLoading,
     progress: Option<&ParseProgress>,
     digest: bool,
 ) -> Result<Document, ParseLoadError> {
@@ -1015,14 +1219,14 @@ fn parse_file_document_inner(
     let file_path = Path::new(path);
     let loaded = read_file_classified(file_path, progress, digest).map_err(ParseLoadError::Io)?;
     let parse_slice = |data: &[u8], hash_source| {
-        parse_slice_document(data, filter, skip_tables, parallel, progress, hash_source)
+        parse_slice_document(data, filter, tables, parallel, progress, hash_source)
             .map_err(ParseLoadError::Parse)
     };
     let check = || ParseProgress::check_io(progress).map_err(ParseLoadError::Io);
     let parse_gzip = |compressed: &[u8]| {
         if parallel
             && let Some(document) =
-                gzip_pipe::try_parse_gzip_pipelined(compressed, filter, skip_tables, progress)?
+                gzip_pipe::try_parse_gzip_pipelined(compressed, filter, tables, progress)?
         {
             return Ok(document);
         }
@@ -1058,6 +1262,11 @@ fn parse_file_document_inner(
         LoadedFile::Plain(data, None) => parse_slice(&data, true)?,
         LoadedFile::Gzip(data) => parse_gzip(&data)?,
     };
+    if tables == TableLoading::Compact {
+        document
+            .share_table_storage(progress)
+            .map_err(ParseLoadError::Parse)?;
+    }
     document.source_path = Some(path.to_string());
     Ok(document)
 }
@@ -1065,7 +1274,7 @@ fn parse_file_document_inner(
 fn parse_slice_document(
     data: &[u8],
     filter: Option<&CellFilter>,
-    skip_tables: bool,
+    tables: TableLoading,
     parallel: bool,
     progress: Option<&ParseProgress>,
     hash_source: bool,
@@ -1075,7 +1284,8 @@ fn parse_slice_document(
         p.source_len.store(data.len(), Relaxed);
     }
     if !parallel || data.len() < PARALLEL_MIN_BYTES {
-        let mut parser = Parser::from_slice(data, filter, skip_tables)?;
+        let mut parser = Parser::from_slice(data, filter, tables == TableLoading::Skip)?;
+        parser.pack_cell_tables = tables == TableLoading::Compact;
         if let Some(p) = progress {
             p.scanned.store(data.len(), Relaxed);
             parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, 0));
@@ -1086,7 +1296,7 @@ fn parse_slice_document(
         return Ok(document);
     }
 
-    let mut parser = Parser::from_slice(data, filter, skip_tables)?;
+    let mut parser = Parser::from_slice(data, filter, tables == TableLoading::Skip)?;
     if let Some(p) = progress {
         parser.lexer.progress = Some(ProgressCursor::new(p, &p.scanned, 0));
     }
@@ -1113,7 +1323,7 @@ fn parse_slice_document(
             cells.push(parse_deferred_cell(
                 data,
                 cell,
-                skip_tables,
+                tables,
                 units,
                 templates,
                 template_axes,
@@ -1127,7 +1337,7 @@ fn parse_slice_document(
             scaled_cells.push(parse_deferred_scaled_cell(
                 data,
                 cell,
-                skip_tables,
+                tables,
                 units,
                 templates,
                 template_axes,
@@ -1159,7 +1369,7 @@ fn parse_slice_document(
                                 parse_deferred_cell(
                                     data,
                                     cell,
-                                    skip_tables,
+                                    tables,
                                     units,
                                     templates,
                                     template_axes,
@@ -1176,7 +1386,7 @@ fn parse_slice_document(
                                 parse_deferred_scaled_cell(
                                     data,
                                     cell,
-                                    skip_tables,
+                                    tables,
                                     units,
                                     templates,
                                     template_axes,
@@ -1216,7 +1426,7 @@ fn parse_slice_document(
 fn parse_deferred_cell(
     data: &[u8],
     cell: DeferredCell,
-    skip_tables: bool,
+    tables: TableLoading,
     units: UnitContext,
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
@@ -1224,7 +1434,12 @@ fn parse_deferred_cell(
     progress: Option<&ParseProgress>,
 ) -> Result<CellData, ParseError> {
     ParseProgress::check_parse(progress)?;
-    let mut parser = Parser::from_subslice(data, cell.body_start, cell.body_end, skip_tables)?;
+    let mut parser = Parser::from_subslice(
+        data,
+        cell.body_start,
+        cell.body_end,
+        tables == TableLoading::Skip,
+    )?;
     if let Some(p) = progress {
         parser.lexer.progress = Some(ProgressCursor::new(p, &p.parsed, cell.body_start));
     }
@@ -1239,13 +1454,16 @@ fn parse_deferred_cell(
         template_axes,
         template_index,
     );
+    if tables == TableLoading::Compact {
+        table_storage::pack_cell(&mut parsed, progress)?;
+    }
     Ok(parsed)
 }
 
 fn parse_deferred_scaled_cell(
     data: &[u8],
     cell: DeferredScaledCell,
-    skip_tables: bool,
+    tables: TableLoading,
     units: UnitContext,
     templates: &[(String, [Option<String>; 3])],
     template_axes: &[[Vec<f64>; 3]],
@@ -1261,7 +1479,7 @@ fn parse_deferred_scaled_cell(
             body_start: cell.body_start,
             body_end: cell.body_end,
         },
-        skip_tables,
+        tables,
         units,
         templates,
         template_axes,
@@ -1347,15 +1565,24 @@ pub fn compare_token_streams(
 
 #[doc(hidden)]
 pub fn table_position(table: &TimingTableData, idx: usize) -> (usize, usize, usize) {
-    if !table.index_3.is_empty() {
-        let n3 = table.index_3.len();
-        let n2 = table.index_2.len().max(1);
+    table_position_for_axes(table.table_axes(), idx)
+}
+
+#[inline]
+#[doc(hidden)]
+pub fn table_position_for_axes(
+    [axis_1, axis_2, axis_3]: [&[f64]; 3],
+    idx: usize,
+) -> (usize, usize, usize) {
+    if !axis_3.is_empty() {
+        let n3 = axis_3.len();
+        let n2 = axis_2.len().max(1);
         let plane = n2 * n3;
         (idx / plane, (idx % plane) / n3, idx % n3)
-    } else if !table.index_2.is_empty() {
-        let n2 = table.index_2.len();
+    } else if !axis_2.is_empty() {
+        let n2 = axis_2.len();
         (idx / n2, idx % n2, 0)
-    } else if !table.index_1.is_empty() {
+    } else if !axis_1.is_empty() {
         (idx, 0, 0)
     } else {
         (0, idx, 0)
@@ -2432,7 +2659,7 @@ impl LibraryIndex {
         &self.header.templates
     }
 
-    pub(crate) fn parse_cell_by_name(&self, name: &str) -> Result<Cell, CellLookupError> {
+    fn parse_cell_by_name(&self, name: &str, compact: bool) -> Result<Cell, CellLookupError> {
         let &(start, end) = self
             .ranges
             .get(name)
@@ -2466,7 +2693,11 @@ impl LibraryIndex {
             &self.header.bus_types,
             &style,
         );
-        cell.materialize_compact_vectors();
+        if compact {
+            table_storage::compact_cell(&mut cell);
+        } else {
+            cell.materialize_compact_vectors();
+        }
         Ok(cell)
     }
 
@@ -3278,6 +3509,8 @@ pub(crate) struct Parser<'a> {
     /// Skip floating-point table bodies (`cell_rise`, power, CCSN) without
     /// materializing them. Structural metadata (pins, arcs, scalars) is kept.
     skip_tables: bool,
+    /// Freeze each cell before accumulating the rest of a sequential parse.
+    pack_cell_tables: bool,
     /// Validate nested groups while retaining only direct cell attributes.
     project_cells: bool,
     /// End offset of the most recently consumed token. `advance()` overwrites
@@ -3352,6 +3585,7 @@ impl<'a> Parser<'a> {
             current: None,
             cell_filter,
             skip_tables,
+            pack_cell_tables: false,
             project_cells: false,
             previous_end: 0,
             cell_spans: Vec::new(),
@@ -3372,6 +3606,7 @@ impl<'a> Parser<'a> {
             current: None,
             cell_filter,
             skip_tables,
+            pack_cell_tables: false,
             project_cells: false,
             previous_end: 0,
             cell_spans: Vec::new(),
@@ -3393,6 +3628,7 @@ impl<'a> Parser<'a> {
             current: None,
             cell_filter: None,
             skip_tables,
+            pack_cell_tables: false,
             project_cells: false,
             previous_end: start,
             cell_spans: Vec::new(),
@@ -3892,7 +4128,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error_here("expected '(' or ':' after cell item name"));
             }
         }
-        let cell = CellData {
+        let mut cell = CellData {
             name,
             area,
             pins,
@@ -3913,6 +4149,9 @@ impl<'a> Parser<'a> {
             pg_pins,
             units: UnitContext::default(),
         };
+        if self.pack_cell_tables {
+            table_storage::pack_cell(&mut cell, self.lexer.progress.as_ref().map(|c| c.progress))?;
+        }
         Ok((cell, memory))
     }
 
@@ -5491,6 +5730,9 @@ impl<'a> Parser<'a> {
             vectors,
             compact_vectors: CcsVectorSet::default(),
             local_axes,
+            shared_text: None,
+            shared_grid: None,
+            encoding: None,
         })
     }
 
@@ -6854,7 +7096,7 @@ fn resolve_table_templates_in_indexed(
             // A wave container's coordinates belong to its individual vectors.
             let wave_container = table.has_vectors()
                 || (table.name.starts_with("output_current_")
-                    && table.values.is_empty()
+                    && table.table_values().is_empty()
                     && !table.local_axes.contains(&true));
             if !wave_container {
                 let axes = [&mut table.index_1, &mut table.index_2, &mut table.index_3];
@@ -6865,6 +7107,10 @@ fn resolve_table_templates_in_indexed(
                 }
             }
         }
+        table.index_1.shrink_to_fit();
+        table.index_2.shrink_to_fit();
+        table.index_3.shrink_to_fit();
+        table.values.shrink_to_fit();
         if !table.vectors.is_empty() {
             resolve_table_templates_in_indexed(&mut table.vectors, templates, template_axes, index);
         }
@@ -6901,147 +7147,106 @@ fn resolve_table_templates_indexed(
     template_axes: &[[Vec<f64>; 3]],
     index: &TemplateIndex<'_>,
 ) {
-    fn resolve_stages(
+    visit_cell_tables(
+        cells,
+        &mut |tables| resolve_table_templates_in_indexed(tables, templates, template_axes, index),
+        &mut |pool| pool.resolve_templates(templates, template_axes, index),
+    );
+}
+
+fn visit_cell_tables(
+    cells: &mut [CellData],
+    visit: &mut impl FnMut(&mut [TimingTableData]),
+    visit_noise: &mut impl FnMut(&mut CcsVectorSet),
+) {
+    fn stages(
         stages: &mut [CcsnStageData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
         for stage in stages {
-            if let Some(table) = stage.dc_current.as_mut() {
-                resolve_table_templates_in_indexed(
-                    std::slice::from_mut(table),
-                    templates,
-                    template_axes,
-                    index,
-                );
-            }
-            resolve_table_templates_in_indexed(
-                &mut stage.output_voltage_rise,
-                templates,
-                template_axes,
-                index,
-            );
-            resolve_table_templates_in_indexed(
-                &mut stage.output_voltage_fall,
-                templates,
-                template_axes,
-                index,
-            );
-            stage
-                .compact_output_voltage_rise
-                .resolve_templates(templates, template_axes, index);
-            stage
-                .compact_output_voltage_fall
-                .resolve_templates(templates, template_axes, index);
+            visit(stage.dc_current.as_mut_slice());
+            visit(&mut stage.output_voltage_rise);
+            visit(&mut stage.output_voltage_fall);
+            visit_noise(&mut stage.compact_output_voltage_rise);
+            visit_noise(&mut stage.compact_output_voltage_fall);
         }
     }
-    fn resolve_powers(
-        powers: &mut [InternalPowerData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+    fn groups(
+        timing: &mut [TimingArcData],
+        power: &mut [InternalPowerData],
+        electromigration: &mut [ElectromigrationData],
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
-        for group in powers {
-            resolve_table_templates_in_indexed(&mut group.tables, templates, template_axes, index);
-            resolve_table_templates_in_indexed(
-                &mut group.sigma_tables,
-                templates,
-                template_axes,
-                index,
-            );
+        for arc in timing {
+            visit(&mut arc.tables);
+            visit(&mut arc.sigma_tables);
+            stages(&mut arc.ccsn_stages, visit, visit_noise);
+        }
+        for group in power {
+            visit(&mut group.tables);
+            visit(&mut group.sigma_tables);
+        }
+        for group in electromigration {
+            visit(&mut group.tables);
         }
     }
-    fn resolve_arcs(
-        arcs: &mut [TimingArcData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
-    ) {
-        for arc in arcs {
-            resolve_table_templates_in_indexed(&mut arc.tables, templates, template_axes, index);
-            resolve_table_templates_in_indexed(
-                &mut arc.sigma_tables,
-                templates,
-                template_axes,
-                index,
-            );
-            resolve_stages(&mut arc.ccsn_stages, templates, template_axes, index);
-        }
-    }
-    fn resolve_pins(
+    fn pins(
         pins: &mut [PinData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
         for pin in pins {
-            resolve_arcs(&mut pin.timing_arcs, templates, template_axes, index);
-            resolve_powers(&mut pin.internal_powers, templates, template_axes, index);
-            resolve_stages(&mut pin.ccsn_stages, templates, template_axes, index);
-            resolve_table_templates_in_indexed(
-                &mut pin.receiver_capacitances,
-                templates,
-                template_axes,
-                index,
+            groups(
+                &mut pin.timing_arcs,
+                &mut pin.internal_powers,
+                &mut pin.electromigrations,
+                visit,
+                visit_noise,
             );
-            for em in &mut pin.electromigrations {
-                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
-            }
+            stages(&mut pin.ccsn_stages, visit, visit_noise);
+            visit(&mut pin.receiver_capacitances);
         }
     }
-    fn resolve_containers(
+    fn containers(
         buses: &mut [BusData],
         bundles: &mut [BundleData],
-        templates: &[(String, [Option<String>; 3])],
-        template_axes: &[[Vec<f64>; 3]],
-        index: &TemplateIndex<'_>,
+        visit: &mut impl FnMut(&mut [TimingTableData]),
+        visit_noise: &mut impl FnMut(&mut CcsVectorSet),
     ) {
         for bus in buses {
-            resolve_arcs(&mut bus.timing_arcs, templates, template_axes, index);
-            resolve_pins(&mut bus.pins, templates, template_axes, index);
-            resolve_powers(&mut bus.internal_powers, templates, template_axes, index);
-            for em in &mut bus.electromigrations {
-                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
-            }
+            groups(
+                &mut bus.timing_arcs,
+                &mut bus.internal_powers,
+                &mut bus.electromigrations,
+                visit,
+                visit_noise,
+            );
+            pins(&mut bus.pins, visit, visit_noise);
         }
         for bundle in bundles {
-            resolve_arcs(&mut bundle.timing_arcs, templates, template_axes, index);
-            resolve_pins(&mut bundle.pins, templates, template_axes, index);
-            resolve_powers(&mut bundle.internal_powers, templates, template_axes, index);
-            for em in &mut bundle.electromigrations {
-                resolve_table_templates_in_indexed(&mut em.tables, templates, template_axes, index);
-            }
+            groups(
+                &mut bundle.timing_arcs,
+                &mut bundle.internal_powers,
+                &mut bundle.electromigrations,
+                visit,
+                visit_noise,
+            );
+            pins(&mut bundle.pins, visit, visit_noise);
         }
     }
     for cell in cells {
-        resolve_pins(&mut cell.pins, templates, template_axes, index);
-        resolve_containers(
-            &mut cell.buses,
-            &mut cell.bundles,
-            templates,
-            template_axes,
-            index,
-        );
-        if let Some(test_cell) = cell.test_cell.as_mut() {
-            resolve_pins(&mut test_cell.pins, templates, template_axes, index);
-            resolve_containers(
-                &mut test_cell.buses,
-                &mut test_cell.bundles,
-                templates,
-                template_axes,
-                index,
-            );
+        pins(&mut cell.pins, visit, visit_noise);
+        containers(&mut cell.buses, &mut cell.bundles, visit, visit_noise);
+        if let Some(test) = cell.test_cell.as_mut() {
+            pins(&mut test.pins, visit, visit_noise);
+            containers(&mut test.buses, &mut test.bundles, visit, visit_noise);
         }
         for dynamic in &mut cell.dynamic_currents {
             for group in &mut dynamic.switching_groups {
                 for current in &mut group.pg_currents {
-                    resolve_table_templates_in_indexed(
-                        &mut current.vectors,
-                        templates,
-                        template_axes,
-                        index,
-                    );
+                    visit(&mut current.vectors);
                 }
             }
         }
@@ -7341,7 +7546,12 @@ impl LibraryIndex {
     /// Parse one cell fully (pins, arcs, tables), resolving the library
     /// header's units and templates.
     pub fn cell(&self, name: &str) -> Result<Cell, CellLookupError> {
-        self.parse_cell_by_name(name)
+        self.parse_cell_by_name(name, false)
+    }
+
+    #[doc(hidden)]
+    pub fn cell_for_binding(&self, name: &str) -> Result<Cell, CellLookupError> {
+        self.parse_cell_by_name(name, true)
     }
 
     /// Parse one cell structurally only (`skip_tables`): simple attributes and
