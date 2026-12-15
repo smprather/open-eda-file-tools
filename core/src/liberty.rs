@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 mod clock_roles;
+mod dense_ccs;
 #[cfg(test)]
 mod digest_perf;
 mod gzip_pipe;
