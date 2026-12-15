@@ -8,6 +8,7 @@ use hashbrown::{Equivalent, HashSet};
 
 use crate::def::{FastHashMap, FxBuildHasher};
 
+use super::wave_storage::{WaveStreams, WaveStreamsKey, WaveStreamsView};
 use super::{
     CcsVectorSet, CellData, FloatValues, FrozenWaves, PackedValues, ParseError, ParseProgress,
     TableEncoding, TimingTableData, visit_cell_tables,
@@ -111,6 +112,7 @@ impl Equivalent<AxisKey> for AxisView<'_> {
 
 #[derive(Default)]
 pub(super) struct Interner {
+    wave_streams: HashSet<WaveStreamsKey, FxBuildHasher>,
     samples: HashSet<SamplesKey, FxBuildHasher>,
     axes: HashSet<AxisKey, FxBuildHasher>,
     grids: FastHashMap<[*const f64; 3], Arc<Grid>>,
@@ -155,6 +157,20 @@ impl Interner {
         }
     }
 
+    pub(super) fn share_wave_streams(&mut self, streams: &mut Arc<WaveStreams>) {
+        let view = WaveStreamsView {
+            fingerprint: streams.fingerprint,
+            times: streams.times.full(),
+            values: streams.values.full(),
+        };
+        if let Some(existing) = self.wave_streams.get(&view) {
+            *streams = Arc::clone(&existing.0);
+        } else {
+            self.wave_streams
+                .insert(WaveStreamsKey(Arc::clone(streams)));
+        }
+    }
+
     fn waves(&mut self, waves: &mut CcsVectorSet) {
         if let Some(waves) = waves.frozen.as_mut().and_then(Arc::get_mut) {
             waves.share(self);
@@ -163,7 +179,20 @@ impl Interner {
 
     pub(super) fn tables(&mut self, tables: &mut [TimingTableData]) {
         for table in tables {
+            // Samples and wave streams intern library-wide, so they are
+            // shared even when this table's text was already interned by a
+            // per-cell pass. Text and grids stay behind the guard below.
+            if let Some(TableEncoding::Samples(packed)) = table.encoding.as_deref_mut() {
+                let view = SamplesView(FloatValues::Packed(packed));
+                if let Some(existing) = self.samples.get(&view) {
+                    *packed = Arc::clone(&existing.0);
+                } else {
+                    self.samples.insert(SamplesKey(Arc::clone(packed)));
+                }
+            }
             if table.shared_text.is_some() {
+                self.waves(&mut table.compact_vectors);
+                self.tables(&mut table.vectors);
                 continue;
             }
             let text = TableText {
@@ -184,14 +213,6 @@ impl Interner {
                 let axes = [&mut table.index_1, &mut table.index_2, &mut table.index_3]
                     .map(|axis| self.axis(axis));
                 table.shared_grid = Some(self.grid(axes));
-            }
-            if let Some(TableEncoding::Samples(packed)) = table.encoding.as_deref_mut() {
-                let view = SamplesView(FloatValues::Packed(packed));
-                if let Some(existing) = self.samples.get(&view) {
-                    *packed = Arc::clone(&existing.0);
-                } else {
-                    self.samples.insert(SamplesKey(Arc::clone(packed)));
-                }
             }
             self.waves(&mut table.compact_vectors);
             self.tables(&mut table.vectors);
@@ -425,5 +446,60 @@ mod tests {
             "different NaN payloads differ"
         );
         assert!(!Arc::ptr_eq(arc(3), arc(4)), "-0.0 and 0.0 differ");
+    }
+    #[test]
+    #[ignore = "local probe: SKY130 CCSN packed-table sharing counts"]
+    fn sky130_ccsn_table_sharing_probe() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        let path = std::env::var("OEFT_SKY130_CCSN_LIB").unwrap_or_else(|_| {
+            "/home/mylesp/.ciel/ciel/sky130/versions/8afc8346a57fe1ab7934ba5a6056ea8b43078e71/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__ff_n40C_1v95_ccsnoise.lib"
+                .to_owned()
+        });
+        fn count(doc: &mut super::super::Document, label: &str) -> (usize, usize, usize) {
+            let mut groups: HashMap<usize, (usize, usize)> = HashMap::new();
+            let mut total = 0usize;
+            {
+                let mut visit = |tables: &mut [TimingTableData]| {
+                    for table in tables {
+                        if let Some(TableEncoding::Samples(packed)) = table.encoding.as_deref() {
+                            total += 1;
+                            let entry = groups
+                                .entry(Arc::as_ptr(packed) as usize)
+                                .or_insert_with(|| (0, packed.storage_bytes()));
+                            entry.0 += 1;
+                        }
+                    }
+                };
+                super::super::visit_cell_tables(&mut doc.cells, &mut visit, &mut |_| {});
+                for (_, cell) in &mut doc.scaled_cells {
+                    super::super::visit_cell_tables(
+                        std::slice::from_mut(cell),
+                        &mut visit,
+                        &mut |_| {},
+                    );
+                }
+                visit(&mut doc.driver_waveforms);
+                drop(visit);
+            }
+            let unique = groups.len();
+            let saved: usize = groups.values().map(|(n, b)| (n - 1) * b).sum();
+            let dup_groups = groups.values().filter(|(n, _)| *n > 1).count();
+            println!(
+                "{label}: packed_tables={total} unique_payloads={unique} duplicate_tables={} dup_groups={dup_groups} tables_in_dup_groups={} modeled_saved_bytes={saved}",
+                total - unique,
+                (total - unique) + dup_groups
+            );
+            (total, unique, saved)
+        }
+        let started = Instant::now();
+        let mut doc =
+            crate::liberty::parse_file_document_for_binding(&path, None, false, None).unwrap();
+        let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+        count(&mut doc, "after binding parse");
+        doc.share_table_storage(None).unwrap();
+        count(&mut doc, "after share_table_storage");
+        println!("parse_ms={parse_ms:.1}");
     }
 }

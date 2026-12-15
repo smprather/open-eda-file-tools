@@ -9,7 +9,7 @@ use super::table_storage::{Grid, Interner};
 use super::{CcsTemplate, CcsVectorEntry, CcsVectorSet, missing_ccs_axes};
 
 #[derive(Debug, Clone)]
-enum Stream {
+pub(super) enum Stream {
     Raw(Box<[f64]>),
     Packed(Box<PackedValues>),
     Repeated(Arc<[f64]>),
@@ -29,6 +29,125 @@ impl Stream {
             Self::Packed(values) => values.window(range),
             Self::Repeated(values) => FloatValues::Raw(values),
         }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Raw(values) => values.len(),
+            Self::Packed(values) => values.len(),
+            Self::Repeated(values) => values.len(),
+        }
+    }
+
+    pub(super) fn full(&self) -> FloatValues<'_> {
+        self.window(0..self.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn storage_bytes(&self) -> usize {
+        match self {
+            Self::Raw(values) => values.len() * size_of::<f64>(),
+            Self::Packed(values) => values.storage_bytes(),
+            Self::Repeated(values) => values.len() * size_of::<f64>(),
+        }
+    }
+}
+
+fn stream_fingerprint(times: &Stream, values: &Stream) -> u64 {
+    fn mix(hash: &mut u64, word: u64) {
+        *hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn mix_stream(hash: &mut u64, stream: &Stream) {
+        let values = stream.full();
+        mix(hash, values.len() as u64);
+        if values.is_empty() {
+            return;
+        }
+        let step = (values.len() / 8).max(1);
+        let mut index = 0;
+        while index < values.len() {
+            mix(hash, values.get(index).unwrap().to_bits());
+            index += step;
+        }
+        mix(hash, values.get(values.len() - 1).unwrap().to_bits());
+    }
+    let mut hash = 0x9e37_79b9_7f4a_7c15u64;
+    mix_stream(&mut hash, times);
+    mix_stream(&mut hash, values);
+    hash
+}
+
+/// The concatenated time and amplitude streams of one wave set. Identical
+/// stream pairs are hash-consed library-wide during the share pass, so a
+/// set keeps only an `Arc` to the shared pair.
+#[derive(Debug, Clone)]
+pub(super) struct WaveStreams {
+    pub(super) times: Stream,
+    pub(super) values: Stream,
+    pub(super) fingerprint: u64,
+}
+
+impl WaveStreams {
+    fn new(times: Stream, values: Stream) -> Self {
+        let fingerprint = stream_fingerprint(&times, &values);
+        Self {
+            times,
+            values,
+            fingerprint,
+        }
+    }
+
+    fn matches(&self, times: FloatValues<'_>, values: FloatValues<'_>) -> bool {
+        fn equal(a: FloatValues<'_>, b: FloatValues<'_>) -> bool {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        equal(self.times.full(), times) && equal(self.values.full(), values)
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.matches(other.times.full(), other.values.full())
+    }
+
+    #[cfg(test)]
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.times.storage_bytes() + self.values.storage_bytes()
+    }
+}
+
+pub(super) struct WaveStreamsKey(pub(super) Arc<WaveStreams>);
+
+impl PartialEq for WaveStreamsKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_content(&other.0)
+    }
+}
+
+impl Eq for WaveStreamsKey {}
+
+impl std::hash::Hash for WaveStreamsKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.fingerprint);
+    }
+}
+
+pub(super) struct WaveStreamsView<'a> {
+    pub(super) fingerprint: u64,
+    pub(super) times: FloatValues<'a>,
+    pub(super) values: FloatValues<'a>,
+}
+
+impl std::hash::Hash for WaveStreamsView<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fingerprint);
+    }
+}
+
+impl hashbrown::Equivalent<WaveStreamsKey> for WaveStreamsView<'_> {
+    fn equivalent(&self, key: &WaveStreamsKey) -> bool {
+        key.0.fingerprint == self.fingerprint && key.0.matches(self.times, self.values)
     }
 }
 
@@ -51,8 +170,7 @@ pub(super) struct FrozenWaves {
     // The end of one wave is the start of the next. The final pair is a
     // sentinel so that short and irregular waves need no separate lengths.
     offsets: Box<[[u32; 2]]>,
-    times: Stream,
-    values: Stream,
+    streams: Arc<WaveStreams>,
     templates: Vec<CcsTemplate>,
 }
 
@@ -73,7 +191,9 @@ impl FrozenWaves {
             )
         });
         let raw_bytes = (time_len + value_len) * size_of::<f64>();
-        let extra_bytes = (set.entries.len() + 1) * size_of::<[u32; 2]>() + size_of::<Self>();
+        let extra_bytes = (set.entries.len() + 1) * size_of::<[u32; 2]>()
+            + size_of::<Self>()
+            + size_of::<WaveStreams>();
         if dense.is_none() && raw_bytes <= extra_bytes {
             return;
         }
@@ -154,11 +274,11 @@ impl FrozenWaves {
         } else {
             Stream::new(values, packed_values)
         };
+        let streams = Arc::new(WaveStreams::new(Stream::new(times, packed_times), values));
         set.frozen = Some(Arc::new(Self {
             layout,
             offsets: offsets.into_boxed_slice(),
-            times: Stream::new(times, packed_times),
-            values,
+            streams,
             templates: std::mem::take(&mut set.templates),
         }));
         set.pool = Vec::new();
@@ -181,9 +301,14 @@ impl FrozenWaves {
         if let Layout::Dense { grid, .. } = &mut self.layout {
             *grid = interner.share_grid(grid.each_ref().map(Arc::clone));
         }
-        if let Stream::Repeated(values) = &mut self.values {
-            *values = interner.share_numbers(Arc::clone(values));
+        if let Some(streams) = Arc::get_mut(&mut self.streams) {
+            if let Stream::Repeated(values) = &mut streams.values {
+                // Content-identical replacement; the freeze-time fingerprint
+                // over these values remains valid.
+                *values = interner.share_numbers(Arc::clone(values));
+            }
         }
+        interner.share_wave_streams(&mut self.streams);
     }
 
     fn flags(&self, i: usize) -> u16 {
@@ -294,14 +419,14 @@ impl WaveView {
         if axis < 2 {
             return self.local_coordinate(axis);
         }
-        match self.waves.times.window(self.range(0)) {
+        match self.waves.streams.times.window(self.range(0)) {
             FloatValues::Raw(times) => times,
             times => self.time.get_or_init(|| times.to_vec().into_boxed_slice()),
         }
     }
 
     pub(super) fn values(&self) -> FloatValues<'_> {
-        self.waves.values.window(self.range(1))
+        self.waves.streams.values.window(self.range(1))
     }
 }
 
@@ -375,7 +500,7 @@ mod tests {
                     ));
                 }
                 if label == "repeated" {
-                    let Stream::Repeated(samples) = &waves.values else {
+                    let Stream::Repeated(samples) = &waves.streams.values else {
                         panic!("repeated amplitudes should be shared");
                     };
                     assert!(Arc::ptr_eq(
@@ -432,5 +557,256 @@ mod tests {
                 started.elapsed().as_nanos() as f64 / 500_000.0
             );
         }
+    }
+    fn share_set(set: &mut CcsVectorSet, interner: &mut Interner) {
+        let waves = Arc::get_mut(set.frozen.as_mut().unwrap()).expect("unique frozen waves");
+        waves.share(interner);
+    }
+
+    fn streams_of(set: &CcsVectorSet) -> &Arc<WaveStreams> {
+        &set.frozen.as_ref().unwrap().streams
+    }
+
+    fn wave_bits(set: &CcsVectorSet) -> Vec<(Vec<u64>, Vec<u64>)> {
+        (0..set.len())
+            .map(|i| {
+                let view = set.view_one(i);
+                (
+                    view.table_axes()[2].iter().map(|v| v.to_bits()).collect(),
+                    view.table_values().iter().map(|v| v.to_bits()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_sets_share_streams() {
+        let raw = rectangle(2, 2, 23);
+        let mut a = raw.clone();
+        let mut b = raw.clone();
+        FrozenWaves::freeze(&mut a);
+        FrozenWaves::freeze(&mut b);
+        let mut interner = Interner::default();
+        share_set(&mut a, &mut interner);
+        share_set(&mut b, &mut interner);
+        assert!(Arc::ptr_eq(streams_of(&a), streams_of(&b)));
+        assert_eq!(wave_bits(&a), wave_bits(&b));
+        assert_eq!(wave_bits(&a), wave_bits(&raw));
+    }
+
+    #[test]
+    fn distinct_sets_stay_distinct() {
+        let mut a = rectangle(2, 2, 23);
+        let mut b = rectangle(2, 2, 23);
+        b.pool[10] += 1.0;
+        FrozenWaves::freeze(&mut a);
+        FrozenWaves::freeze(&mut b);
+        let mut interner = Interner::default();
+        share_set(&mut a, &mut interner);
+        share_set(&mut b, &mut interner);
+        assert!(!Arc::ptr_eq(streams_of(&a), streams_of(&b)));
+        assert_ne!(wave_bits(&a), wave_bits(&b));
+    }
+
+    #[test]
+    fn repeated_sets_share_streams() {
+        let mut a = rectangle(3, 1, 5);
+        let mut b = rectangle(3, 1, 5);
+        FrozenWaves::freeze(&mut a);
+        FrozenWaves::freeze(&mut b);
+        // Both take the Repeated values path.
+        assert!(matches!(streams_of(&a).values, Stream::Repeated(_)));
+        let mut interner = Interner::default();
+        share_set(&mut a, &mut interner);
+        share_set(&mut b, &mut interner);
+        assert!(Arc::ptr_eq(streams_of(&a), streams_of(&b)));
+        assert_eq!(wave_bits(&a), wave_bits(&b));
+    }
+
+    fn manual_set(times: Stream, values: Stream) -> CcsVectorSet {
+        let mut set = CcsVectorSet::default();
+        set.frozen = Some(Arc::new(FrozenWaves {
+            layout: Layout::Explicit {
+                axes: Box::new([]),
+                entries: Box::new([]),
+            },
+            offsets: Box::new([[0, 0], [4, 4]]),
+            streams: Arc::new(WaveStreams::new(times, values)),
+            templates: Vec::new(),
+        }));
+        set
+    }
+
+    #[test]
+    fn raw_and_packed_same_content_share() {
+        let times = [0.0, 0.25, 0.5, 0.75];
+        let values: Vec<f64> = (0..4).map(|i| i as f64 / 1000.0).collect();
+        let mut a = manual_set(
+            Stream::Raw(times.into()),
+            Stream::new(values.clone(), PackedValues::try_pack(&values)),
+        );
+        let mut b = manual_set(
+            Stream::new(times.to_vec(), PackedValues::try_pack(&times)),
+            Stream::Raw(values.into()),
+        );
+        let mut interner = Interner::default();
+        share_set(&mut a, &mut interner);
+        share_set(&mut b, &mut interner);
+        assert!(Arc::ptr_eq(streams_of(&a), streams_of(&b)));
+    }
+
+    #[test]
+    fn specials_share_by_exact_bits() {
+        fn raw(values: [f64; 4]) -> Stream {
+            Stream::Raw(values.into())
+        }
+        let times = [0.0, 0.25, 0.5, 0.75];
+        let nan_a = f64::from_bits(0x7ff8_0000_0000_0123);
+        let nan_b = f64::from_bits(0x7ff8_0000_0000_0456);
+        let cases: Vec<[f64; 4]> = vec![
+            [nan_a, -0.0, 0.0, f64::MIN_POSITIVE / 2.0],
+            [nan_a, -0.0, 0.0, f64::MIN_POSITIVE / 2.0],
+            [nan_b, -0.0, 0.0, f64::MIN_POSITIVE / 2.0],
+            [nan_a, 0.0, 0.0, f64::MIN_POSITIVE / 2.0],
+        ];
+        let mut sets: Vec<CcsVectorSet> = cases
+            .iter()
+            .map(|values| manual_set(raw(times), raw(*values)))
+            .collect();
+        let mut interner = Interner::default();
+        for set in &mut sets {
+            share_set(set, &mut interner);
+        }
+        let arc = |i: usize| streams_of(&sets[i]);
+        assert!(Arc::ptr_eq(arc(0), arc(1)), "identical specials share");
+        assert!(
+            !Arc::ptr_eq(arc(0), arc(2)),
+            "different NaN payloads differ"
+        );
+        assert!(!Arc::ptr_eq(arc(0), arc(3)), "-0.0 differs from 0.0");
+        for (set, expected) in sets.iter().zip(&cases) {
+            let got: Vec<u64> = streams_of(set)
+                .values
+                .full()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let want: Vec<u64> = expected.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn stage_compact_waves_share_with_table_waves() {
+        use super::super::{CcsnStageData, TimingTableData};
+        let raw = rectangle(2, 2, 23);
+        let mut plain = raw.clone();
+        let mut stage = CcsnStageData {
+            name: String::new(),
+            is_inverting: None,
+            is_needed: None,
+            is_pass_gate: None,
+            stage_type: None,
+            miller_cap_rise: None,
+            miller_cap_fall: None,
+            when: None,
+            mode: None,
+            dc_current: None,
+            output_voltage_rise: Vec::<TimingTableData>::new(),
+            output_voltage_fall: Vec::<TimingTableData>::new(),
+            compact_output_voltage_rise: raw.clone(),
+            compact_output_voltage_fall: CcsVectorSet::default(),
+        };
+        FrozenWaves::freeze(&mut plain);
+        FrozenWaves::freeze(&mut stage.compact_output_voltage_rise);
+        let mut interner = Interner::default();
+        share_set(&mut plain, &mut interner);
+        let waves =
+            Arc::get_mut(stage.compact_output_voltage_rise.frozen.as_mut().unwrap()).unwrap();
+        waves.share(&mut interner);
+        assert!(Arc::ptr_eq(
+            streams_of(&plain),
+            streams_of(&stage.compact_output_voltage_rise)
+        ));
+        assert_eq!(
+            wave_bits(&stage.compact_output_voltage_rise),
+            wave_bits(&raw)
+        );
+    }
+
+    #[test]
+    #[ignore = "local probe: ASAP7 wave stream sharing counts"]
+    fn asap7_wave_stream_sharing_probe() {
+        use std::collections::HashMap;
+
+        use super::super::Document;
+        let path = std::env::var("OEFT_ASAP7_LIB").unwrap_or_else(|_| {
+            "/tmp/open-eda-liberty-memory/asap7/asap7sc7p5t_AO_RVT_FF_ccs_211120.lib.gz".to_owned()
+        });
+        struct Counters {
+            total: usize,
+            groups: HashMap<usize, (usize, usize)>,
+        }
+        impl Counters {
+            fn visit(&mut self, set: &mut CcsVectorSet) {
+                if let Some(waves) = &set.frozen {
+                    self.total += 1;
+                    let streams = &waves.streams;
+                    let entry = self
+                        .groups
+                        .entry(Arc::as_ptr(streams) as usize)
+                        .or_insert_with(|| (0, streams.storage_bytes()));
+                    entry.0 += 1;
+                }
+            }
+            fn walk(&mut self, tables: &mut [super::super::TimingTableData]) {
+                for table in tables {
+                    self.visit(&mut table.compact_vectors);
+                    let vectors = &mut table.vectors;
+                    self.walk(vectors);
+                }
+            }
+            fn report(&self, label: &str) -> (usize, usize, usize) {
+                let saved: usize = self.groups.values().map(|(n, b)| (n - 1) * b).sum();
+                println!(
+                    "{label}: frozen_sets={} unique_streams={} modeled_saved_bytes={saved}",
+                    self.total,
+                    self.groups.len()
+                );
+                (self.total, self.groups.len(), saved)
+            }
+        }
+        fn count(doc: &mut Document) -> Counters {
+            let counters = std::cell::RefCell::new(Counters {
+                total: 0,
+                groups: HashMap::new(),
+            });
+            let mut visit_tables =
+                |tables: &mut [super::super::TimingTableData]| counters.borrow_mut().walk(tables);
+            let mut visit_noise = |set: &mut CcsVectorSet| counters.borrow_mut().visit(set);
+            super::super::visit_cell_tables(&mut doc.cells, &mut visit_tables, &mut visit_noise);
+            for (_, cell) in &mut doc.scaled_cells {
+                super::super::visit_cell_tables(
+                    std::slice::from_mut(cell),
+                    &mut visit_tables,
+                    &mut visit_noise,
+                );
+            }
+            drop(visit_tables);
+            drop(visit_noise);
+            let mut counters = counters.into_inner();
+            counters.walk(&mut doc.driver_waveforms);
+            counters
+        }
+        let started = Instant::now();
+        let mut doc =
+            crate::liberty::parse_file_document_for_binding(&path, None, false, None).unwrap();
+        let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let before = count(&mut doc);
+        before.report("after binding parse");
+        doc.share_table_storage(None).unwrap();
+        let after = count(&mut doc);
+        let (_, _, saved) = after.report("after share_table_storage");
+        println!("parse_ms={parse_ms:.1} modeled_saved_bytes={saved}");
     }
 }
