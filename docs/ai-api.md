@@ -23,6 +23,7 @@ framing. Parse filters and thread counts leave these values unchanged.
 | --- | --- | --- | --- |
 | Parse Liberty `.lib` / `.lib.gz` | `liberty_tools.parse_file(path)` | `cells=["..."]` or `cell_regex=r"..."` skips unselected cells at byte level | `LibertyDocument` |
 | Parse Liberty structure only (pins, `ff`/`latch`, arcs — no float tables) | `liberty_tools.parse_file(path, skip_tables=True)` | `skip_tables=True` skips table bodies | `LibertyDocument` (table lists empty) |
+| Parse selected Liberty table kinds only | `liberty_tools.parse_file(path, skip_kinds=[...])` | Byte-skips family aliases or exact group names; unknown kind raises `ValueError` | `LibertyDocument` (skipped lists empty) |
 | Lazy random-access cell lookup on huge `.lib` | `liberty_tools.LibraryIndex.open(path)` | `.cell(name)` parses one cell on demand | `LibraryIndex` |
 | Extract timing or switching-energy tables to Polars | `doc.to_polars(kind="timing" \| "power", **filters)` | `when="..."` uses Boolean implication | `polars.DataFrame` |
 | Read LVF per-arc sigma tables | `arc.sigma_tables()` / `arc.sigma_table(name, sigma_type=...)` | Separate from nominal tables; defaults to `early_and_late` | `list[lt.TimingTable]` / `lt.TimingTable` |
@@ -134,6 +135,12 @@ import liberty_tools as lt
 # - skip_tables=True: byte-skip floating-point table bodies, including CCS power and
 #   LVF sigma tables, when only pins, directions, attributes, ff/latch, or
 #   timing-arc scalars are needed.
+# - skip_kinds=[...]: byte-skip selected table kinds/families while keeping
+#   structure as with skip_tables. Aliases: ccsn, output_current, ccst, ccsp,
+#   driver_waveform, internal_power, constraint, ocv_sigma, cell_delay,
+#   transition, retaining, receiver_capacitance, electromigration,
+#   dynamic_current; exact table/vector group names also accepted. Unknown
+#   kinds raise ValueError before file I/O. skip_tables=True skips every kind.
 # - max_memory_bytes: optional Linux process-RSS ceiling (positive int); large
 #   allocations are preflighted and RSS is monitored, raising MemoryError instead
 #   of letting the process OOM-abort.
@@ -143,6 +150,7 @@ lt.parse_file(
     *,
     cell_regex: str | None = None,
     skip_tables: bool = False,
+    skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
 ) -> lt.LibertyDocument

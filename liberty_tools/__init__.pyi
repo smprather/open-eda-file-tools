@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -845,6 +845,7 @@ def parse_file(
     *,
     cell_regex: str | None = None,
     skip_tables: bool = False,
+    skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
 ) -> LibertyDocument: ...

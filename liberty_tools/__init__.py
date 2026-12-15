@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -2431,6 +2431,7 @@ def parse_file(
     *,
     cell_regex: str | None = None,
     skip_tables: bool = False,
+    skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
 ) -> LibertyDocument:
@@ -2455,6 +2456,24 @@ def parse_file(
             floating-point table bodies (``cell_rise``, ``cell_fall``,
             transitions, constraints, internal power, CCSN waves, driver
             waveforms) at the byte level, leaving table lists empty.
+        skip_kinds: Optional collection of table kinds to skip at the byte
+            level while keeping structure as with ``skip_tables``. Family
+            aliases: ``"cell_delay"`` (``cell_rise``/``cell_fall``),
+            ``"transition"`` (``rise_transition``/``fall_transition``),
+            ``"constraint"`` (``rise_constraint``/``fall_constraint``),
+            ``"output_current"`` (``output_current_rise``/``_fall``),
+            ``"ccst"``, ``"ccsp"``, ``"retaining"``, ``"receiver_capacitance"``,
+            ``"internal_power"``, ``"ocv_sigma"`` (all LVF sigma/moment groups),
+            ``"ccsn"`` (all CCSN stage waves), ``"driver_waveform"``
+            (``normalized_driver_waveform``), ``"electromigration"``, and
+            ``"dynamic_current"``. Exact table group names (for example
+            ``"rise_power"``, ``"vector"``, ``"ocv_sigma_cell_rise"``,
+            ``"em_max_toggle_rate"``, ``"ccsn_first_stage"``,
+            ``"receiver_capacitance2_fall"``) are also accepted. Containers such as
+            timing arcs, internal_power groups, and
+            CCSN stage scalars remain, with skipped table/vector lists empty.
+            A single string is accepted as one kind. Unknown kinds raise
+            ``ValueError`` before file I/O. ``skip_tables=True`` skips every kind.
         progress: Optional ``progress(done, total)`` callback. Both arguments
             are integer work units. ``total`` stays fixed, and ``done`` starts
             at zero and reaches ``total`` on success. Intermediate updates are
@@ -2473,15 +2492,25 @@ def parse_file(
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
         >>> buffers = parse_file("library.lib.gz", cell_regex=r"^(BUF|INV)_X\\d+$")
+        >>> delay_only = parse_file(
+        ...     "library.lib.gz",
+        ...     skip_kinds=["ccsn", "output_current", "driver_waveform",
+        ...                 "internal_power", "constraint"],
+        ... )
         >>> pins_only = parse_file("library.lib", skip_tables=True)
     """
     cell_list = list(cells) if cells is not None else None
+    if isinstance(skip_kinds, str):
+        kind_list = [skip_kinds]
+    else:
+        kind_list = list(skip_kinds) if skip_kinds is not None else None
     return LibertyDocument(
         _native.parse_file(
             str(path),
             cells=cell_list,
             cell_regex=cell_regex,
             skip_tables=skip_tables,
+            skip_kinds=kind_list,
             progress=progress,
             max_memory_bytes=max_memory_bytes,
         )
