@@ -22,12 +22,17 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
+      # --no-install-project: the docs build (mkdocs + the stdlib-only
+      # llms hook) never imports the extension, so skip the PEP 517
+      # editable build that a plain sync would run.
       - name: Sync dependencies
-        run: uv sync --dev
+        run: uv sync --dev --no-install-project
 
       - name: Build the site (strict)
-        run: uv run mkdocs build --strict
+        run: uv run --no-sync mkdocs build --strict
 
       - name: Upload the site artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
