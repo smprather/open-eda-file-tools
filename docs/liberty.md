@@ -989,6 +989,18 @@ The parser releases spare numeric table and waveform buffer capacity when it
 finalizes the library. Table coordinates and samples preserve their parsed
 `f64` values.
 
+Immutable table and waveform storage stays bit-exact while sharing more data.
+Table values pack into exact-decimal, raw, or sparse-exception blocks; small
+tables pack whenever packing saves bytes, and blocks of at least 64 values may
+choose a smaller decimal scale with raw exception values when that is smaller.
+Duplicate packed table value payloads are hash-consed within the library.
+CCS wave sets store one concatenated time/value stream pair per set; identical
+stream pairs are hash-consed across the library, while repeated single-wave
+values keep their shared representation. Wave streams use production-first
+sparse rescue without replacing accepted decimal blocks. Table lookups and
+wave reads remain O(1) per value; sparse blocks and shared streams trade a
+small amount of parse/access time for lower memory.
+
 On the 500 MB fixture from issue #36, a regex selected 10 of 24,549 cells.
 Medians of nine fresh processes on a Ryzen 9 5900X, using the default thread
 budget and a warm file cache, were 83 ms before and 76 ms with the digest on
@@ -1014,15 +1026,17 @@ RAYON_NUM_THREADS=4 cargo test --offline --locked --release -p open-eda-file-too
 ```
 
 On a Ryzen 9 5900X with four parser threads and a warm file cache, medians
-across five fresh processes were as follows. RSS excludes the process's
-pre-parse resident memory and is measured before any allocator trimming.
+across five fresh processes before and after the immutable-storage sharing and
+sparse-block changes were as follows. RSS excludes the process's pre-parse
+resident memory and is measured before any allocator trimming.
 
 | Library | Retained RSS | Peak RSS | Full parse |
 | --- | ---: | ---: | ---: |
-| SKY130 HD fast NLDM | 30 → 24 MiB | 41 → 35 MiB | 15.4 → 18.1 ms |
-| SKY130 HD fast CCS noise | 89 → 47 MiB | 155 → 113 MiB | 44.7 → 46.8 ms |
-| ASAP7 AO RVT FF CCS timing, gzip | 188 → 135 MiB | 388 → 336 MiB | 222 → 242 ms |
-| 500 MB replicated IHP NLDM | 1,354 → 1,130 MiB | 1,827 → 1,602 MiB | 638 → 798 ms |
+| SKY130 HD fast NLDM | 23.3 → 22.6 MiB | 34.4 → 33.0 MiB | 18.0 → 22.4 ms |
+| SKY130 HD fast CCS noise | 46.6 → 44.3 MiB | 113.3 → 111.1 MiB | 49.3 → 69.4 ms |
+| ASAP7 AO RVT FF CCS timing, gzip | 138.4 → 134.6 MiB | 338.9 → 334.5 MiB | 248.0 → 263.9 ms |
+| Nangate45 typ | 17.7 → 17.0 MiB | 22.7 → 21.5 MiB | 15.0 → 17.6 ms |
+| IHP SG13G2 typ | 6.1 → 6.0 MiB | 6.2 → 6.0 MiB | 4.7 → 5.0 ms |
 
 
 ### Tier 3 Groups: Memory, State Tables, Modes, Test Cells, Electromigration
