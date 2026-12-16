@@ -24,8 +24,8 @@ compression from the file contents. Use conventional extensions where a
 command selects the input format from the filename.
 
 Rust applications can use `open-eda-file-tools-core` from the `core/`
-workspace member. It includes targeted LEF, Liberty, and DEF readers
-and clock-tree tracing from SDC without a Python runtime.
+workspace member: the Liberty, LEF, DEF, SDC, SPEF/DSPF, SPICE, and nutmeg
+readers plus clock-tree tracing, without a Python runtime.
 [Rust API guide](docs/ai-api.md#10-rust-core-open-eda-file-tools-core--plain-rust-no-python)
 
 **Using this from an AI coding agent?** Read [docs/ai-api.md](docs/ai-api.md)
@@ -43,7 +43,10 @@ uv add "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-too
 uv tool install "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools.git"
 ```
 
-There are no published wheels yet, so the install builds the Rust extension
+GitHub releases carry a prebuilt wheel for CPython 3.15
+(`manylinux_2_28`, compatible with RHEL 8.10's glibc 2.28; the target still
+needs a modern Python such as the Loadout portable build — RHEL 8.10's stock
+Python is too old). Installing from git instead builds the Rust extension
 from source. You need:
 
 - Python 3.14 or newer
@@ -232,21 +235,14 @@ the timing file. [Timing-data readers and reports](docs/timing-data.md).
 
 ## Performance
 
-Measured with the release build:
-
-| Operation | Result |
-| --- | --- |
-| Full parse of the 1.72 MB IHP SG13G2 typical Liberty, plain | 25.2 ms → 18.6 ms |
-| Full parse of the same Liberty as gzip | 69.4 ms → 19.2 ms |
-| Timing frame from the same library (52,442 rows) | 143.0 ms → 8.1 ms |
-| `def-tools instances` CSV, 118 MB routed DEF (302k instances) | 0.08 s |
-| `def-tools net-shapes`, one net in the same DEF | 0.02 s |
-
-The Liberty figures compare five-run medians against revision `ed884cc`.
-Reproduce them with `scripts/liberty_bench.py`. Parsing releases the GIL, so several libraries can be parsed at once from
-Python threads. DEF, SPEF and DSPF work is batched and parallelized in Rust,
-on all logical CPUs by default; `--threads N` or `set_threads(N)` limits it.
-More numbers in [docs/def.md](docs/def.md#performance-and-cpu-use).
+Numbers move with hardware and inputs, so the benchmarks are the docs:
+`scripts/liberty_bench.py` measures Liberty parse/storage workloads (see the
+storage table in [docs/liberty.md](docs/liberty.md)),
+and [docs/def-performance.md](docs/def-performance.md) covers DEF scans.
+Liberty parsing releases the GIL, so several libraries can be parsed at once
+from Python threads. DEF, SPEF and DSPF work is batched and parallelized in
+Rust, on all logical CPUs by default; `--threads N` or `set_threads(N)`
+limits it.
 
 ## Documentation
 
@@ -259,9 +255,10 @@ More numbers in [docs/def.md](docs/def.md#performance-and-cpu-use).
 | [OTD overview](docs/otd-overview.md) · [Specification](docs/otd.md) · [Implementation notes](docs/otd-tools.md) | Open Timing Data exchange format, community review guide and project tools |
 | [docs/installation.md](docs/installation.md) | Prerequisites and install options |
 | [docs/tools.md](docs/tools.md) | How the project is organized and how to add a tool |
-| [BUILD.md](BUILD.md), [VERSIONING_PLAN.md](VERSIONING_PLAN.md) | Building wheels and the release scheme |
+| [BUILD.md](BUILD.md) | Offline builds; RHEL 8.10 (`manylinux_2_28`) wheel builds |
+| [VERSIONING_PLAN.md](VERSIONING_PLAN.md) | Calendar versioning and release tags |
 
-Every package ships `py.typed` and `.pyi` stubs.
+Every package ships `py.typed`; `liberty_tools` also ships `.pyi` stubs.
 
 ## Development
 
@@ -274,8 +271,9 @@ uv run maturin develop --release   # repeat after any Rust change
 
 ```bash
 uv run pytest -q
-cargo test
+cargo test --workspace
 cargo fmt --all --check
+scripts/build-wheel-el8.sh   # release wheels, always via AlmaLinux 8.10 (manylinux_2_28)
 uv run ruff check .
 uv run ty check
 ```
