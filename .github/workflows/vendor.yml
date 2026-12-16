@@ -25,11 +25,24 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache the wheel build target directory
+        uses: actions/cache@v4
+        with:
+          path: .wheel-target
+          key: wheel-target-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            wheel-target-${{ runner.os }}-
 
       - name: Build and smoke-test the wheel from the extracted source archive
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.wheel-target"
+          mkdir -p "$CARGO_TARGET_DIR"
+          chmod -R u+w "$CARGO_TARGET_DIR" 2>/dev/null || true
           uv venv --python 3.14 "$scratch/build-env"
           uv pip install --python "$scratch/build-env/bin/python" 'maturin>=1.8,<2'
           "$scratch/build-env/bin/maturin" sdist --out "$scratch/sdist"
