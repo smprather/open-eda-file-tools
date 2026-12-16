@@ -267,11 +267,30 @@ uv sync --dev
 
 # Native extension (Rust crates come from vendor/cargo via .cargo/config.toml):
 uv run maturin develop --release
-#   build a wheel instead:  uv run maturin build --release
 ```
 `.cargo/config.toml` points cargo at the vendored crates unconditionally, so the
 crate side is already offline. Set `CARGO_NET_OFFLINE=true` to make any stray
 crate fetch fail loudly.
+
+### Wheels: always RHEL 8.10-compatible (`manylinux_2_28`)
+
+Release wheels are **always** built in AlmaLinux 8.10 (glibc 2.28), never on
+the host. A host-built wheel picks up newer glibc symbols (`GLIBC_2.34`+ on
+this machine) and will not install or import on RHEL 8.10. The canonical
+build bind-mounts the Rust sysroot, a glibc-2.28-compatible CPython
+(uv-managed 3.15 here), and the static-pie `maturin` into an
+`almalinux:8.10` container, builds offline from `vendor/cargo`, and verifies
+the `manylinux_2_28` tag, a maximum `GLIBC_2.28` symbol requirement, and a
+`pip install --no-deps` + import smoke test inside the container:
+
+```bash
+scripts/build-wheel-el8.sh   # -> dist/*-cp315-cp315-manylinux_2_28_x86_64.whl
+```
+
+The wheel targets the CPython it was built for (3.15 with the uv toolchain
+above); RHEL 8.10's stock Python is too old regardless of glibc, so the
+target still needs the Loadout/portable Python. Do not ship wheels produced
+by a bare host `maturin build` / `uv build --wheel`.
 
 ## Run / test
 

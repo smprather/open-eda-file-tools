@@ -107,6 +107,7 @@ corresponding documentation in the same change:
 ```bash
 uv sync --dev
 uv run maturin develop --release   # required after any Rust change (thin LTO; wheels use the fat-LTO `dist` profile)
+scripts/build-wheel-el8.sh         # release wheels: ALWAYS via AlmaLinux 8.10 (manylinux_2_28); never ship host-built wheels to RHEL 8.10
 
 # Tests
 uv run pytest -q                   # Python tests across Liberty, LEF, and DEF (testpaths = tests/)
