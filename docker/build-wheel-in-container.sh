@@ -75,6 +75,7 @@ PY
 # Run from /tmp, not /src: the checkout contains a host-built _native*.so
 # that would shadow the installed wheel and require newer glibc symbols.
 cd /tmp
-PYTHONPATH=/tmp/wheel-venv/lib/python3.15/site-packages "$PYTHON" -c \
+site_packages=$(/tmp/wheel-venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+PYTHONPATH="$site_packages" "$PYTHON" -c \
     'import liberty_tools; print(f"package import ok: {liberty_tools.__file__}")'
 echo "ok: $wheel"
