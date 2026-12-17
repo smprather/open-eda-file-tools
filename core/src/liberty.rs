@@ -15,7 +15,9 @@ mod dense_ccs;
 #[cfg(test)]
 mod digest_perf;
 mod gzip_pipe;
+mod input_info;
 mod memory;
+pub use memory::current_rss_bytes as process_rss_bytes;
 #[doc(hidden)]
 pub mod number_storage;
 mod progress;
@@ -23,6 +25,9 @@ pub(crate) mod simd_scan;
 mod table_storage;
 mod wave_storage;
 pub use clock_roles::{CellClockRole, cell_clock_roles_for_cells};
+pub use input_info::{
+    InputFormat, InputInfo, STRUCTURE_PARSE_FACTOR, TABLE_PARSE_FACTOR, input_info,
+};
 use number_storage::{FloatValues, PackedValues};
 pub use progress::ParseProgress;
 use progress::ProgressCursor;

@@ -166,15 +166,36 @@ pub(crate) struct GzipTextSize {
 /// multi-member stream's trailer covers only its last member: callers
 /// verify the inflated length and fall back when it differs.
 pub(crate) fn single_member_text_size(compressed: &[u8]) -> Option<GzipTextSize> {
-    let deflate_start = parse_simple_gzip_header(compressed)?;
     let n = compressed.len();
-    let deflate_len = n - 8 - deflate_start;
-    let isize = u32::from_le_bytes([
-        compressed[n - 4],
-        compressed[n - 3],
-        compressed[n - 2],
-        compressed[n - 1],
-    ]) as usize;
+    if n < 18 {
+        return None;
+    }
+    let trailer: [u8; 8] = compressed[n - 8..].try_into().ok()?;
+    text_size_from_parts(&compressed[..n - 8], &trailer, n)
+}
+
+/// `single_member_text_size` from the stream's first bytes (`head`, at least
+/// the header; more makes the ratio sample better), its 8-byte trailer and
+/// its total length, so a file need not be read whole.
+pub(crate) fn text_size_from_parts(
+    head: &[u8],
+    trailer: &[u8; 8],
+    compressed_len: usize,
+) -> Option<GzipTextSize> {
+    if head.len() < 10 {
+        return None;
+    }
+    // parse_simple_gzip_header wants 8 bytes past the header; when `head` is
+    // little more than the header, a short copy with the trailer supplies them.
+    let deflate_start = parse_simple_gzip_header(head).or_else(|| {
+        (head.len() < 1 << 16).then(|| {
+            let mut probe = head.to_vec();
+            probe.extend_from_slice(trailer);
+            parse_simple_gzip_header(&probe)
+        })?
+    })?;
+    let deflate_len = compressed_len.checked_sub(8 + deflate_start)?;
+    let isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]) as usize;
     let wrap = 1usize << 32;
     let hi = deflate_len.saturating_mul(MAX_DEFLATE_RATIO).max(64 * 1024);
     if isize > hi {
@@ -190,7 +211,7 @@ pub(crate) fn single_member_text_size(compressed: &[u8]) -> Option<GzipTextSize>
         });
     }
     // Ambiguous: estimate the ratio from the stream's start.
-    let payload = &compressed[deflate_start..n - 8];
+    let payload = &head[deflate_start.min(head.len())..];
     let mut dec = Decompress::new(false);
     let mut scratch = vec![MaybeUninit::<u8>::uninit(); 1024 * 1024];
     while (dec.total_out() as usize) < RATIO_SAMPLE_BYTES {

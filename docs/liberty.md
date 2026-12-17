@@ -646,6 +646,48 @@ gunzip→parse pipeline therefore runs at any size. Earlier releases sent text
 over 1 GiB to a doubling buffer that peaked at 2.05x the text
 (1.15 GB of text: 2.36 GB peak, now 1.36 GB, and 1.95 s, now 1.20 s).
 
+`max_memory_growth_bytes` states the same ceiling relative to the RSS when
+the call starts, which is what a caller can compute from available memory or
+cgroup headroom (both leave the calling process out). With both arguments,
+the lower ceiling wins.
+
+### Knowing the cost before parsing
+
+`lt.input_info(path)` reads only a file's header, trailer and at most 4 MiB
+of its stream:
+
+```python
+info = lt.input_info("library.lib.gz")
+info.format            # "plain", "gzip", "bgzf" or "custom"
+info.text_bytes        # decompressed size; None when the input does not record it
+info.text_bytes_exact  # False when gzip's size field wrapped (text >= 4 GiB) and
+                       # the stream's compression ratio chose the multiple
+info.floor_bytes       # held by every parse: the whole text, plus the compressed
+                       # bytes for gzip, whatever cells are selected
+info.estimated_peak_bytes(skip_tables=False)  # upper estimate of what a parse adds
+```
+
+The floor is measured, not modeled. A selective parse of 1.15 GB of gzip
+text peaked 1.364 GB above baseline, against a floor of 1.362 GB; ASAP7 AO
+peaked at 213 MB against 212 MB. The estimate adds 2.5x the text with tables
+(measured 2.26-2.27x on replicated NLDM, 0.8x on ASAP7 CCS) or 1.0x with
+`skip_tables` (0.83x and 0.08x). Cell selection and `skip_kinds` lower the
+real peak toward the floor by an amount only the parse can know.
+
+### Parsing many files under one budget
+
+```python
+docs = lt.parse_files(paths, cell_regex=r"^(INV|BUF)_", skip_kinds=[...],
+                      max_memory_growth_bytes=8 * 1024**3)
+```
+
+`parse_files` sizes the batch itself. The largest files start first, and a
+parse starts only while the estimated peaks of the running parses fit the
+budget; one parse always runs. Every parse shares one ceiling, the RSS at
+the call plus the budget, so a wrong estimate ends as `MemoryError`, not an
+OOM abort. A file whose floor alone exceeds the budget is refused with
+`MemoryError` before any parse starts, because no selection can make it fit.
+
 For pool sizing, a local table-heavy full parse with four threads peaked at
 roughly 3.1–3.6× the decompressed input size (500 MiB synthetic plain: 1.6 GiB
 peak; the same input gzipped: 1.73 GiB peak). These are local measurements, not

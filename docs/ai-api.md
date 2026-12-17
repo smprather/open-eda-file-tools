@@ -153,7 +153,22 @@ lt.parse_file(
     skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
+    max_memory_growth_bytes: int | None = None,  # ceiling = RSS at the call + this
 ) -> lt.LibertyDocument
+# Pre-parse facts (reads header, trailer, <= 4 MiB; never parses):
+lt.input_info(path) -> lt.InputInfo
+#   .format: "plain" | "gzip" | "bgzf" | "custom"; .file_bytes: int
+#   .text_bytes: int | None (decompressed; gzip ISIZE disambiguated past 4 GiB)
+#   .text_bytes_exact: bool (False when the stream's ratio chose the 2^32 multiple)
+#   .floor_bytes: int | None  -> held by ANY parse: text (+ compressed bytes for gzip)
+#   .estimated_peak_bytes(skip_tables=False) -> floor + 2.5x text (1.0x with skip_tables), upper bound
+# Batch parse under one memory budget; returns documents in path order:
+lt.parse_files(paths, cells=None, *, cell_regex=None, skip_tables=False, skip_kinds=None,
+               max_memory_growth_bytes=None, workers=None,
+               progress: Callable[[Path, int, int], object] | None = None) -> list[lt.LibertyDocument]
+#   largest first; a parse starts while running estimated peaks fit the budget (one always runs);
+#   all share one ceiling (RSS at call + budget); a file whose floor exceeds the budget raises
+#   MemoryError before any parse.
 lt.set_threads(threads: int | None = None) -> None  # process-wide native CPU limit (None/0 = all CPUs)
 lt.get_threads() -> int
 lt.release_memory() -> bool  # glibc malloc_trim: hand freed heap back to the OS

@@ -25,7 +25,27 @@ def parse_file(
     skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
+    max_memory_growth_bytes: int | None = None,
 ) -> Document: ...
+
+@final
+class InputInfo:
+    """What a Liberty input is and what parsing it costs, known before parsing."""
+
+    @property
+    def format(self) -> Literal["plain", "gzip", "bgzf", "custom"]: ...
+    @property
+    def file_bytes(self) -> int: ...
+    @property
+    def text_bytes(self) -> int | None: ...
+    @property
+    def text_bytes_exact(self) -> bool: ...
+    @property
+    def floor_bytes(self) -> int | None: ...
+    def estimated_peak_bytes(self, skip_tables: bool = False) -> int | None: ...
+
+def input_info(path: str) -> InputInfo:
+    """Describe a Liberty input (format, decompressed size) without parsing it."""
 
 @final
 class Document:
