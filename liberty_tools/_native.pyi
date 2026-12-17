@@ -830,6 +830,12 @@ def set_threads(threads: int | None = None) -> None:
 def get_threads() -> int:
     """CPUs native readers will use: the limit, else all logical CPUs."""
 
+def release_memory() -> bool:
+    """Return heap memory freed by earlier parses to the OS (glibc ``malloc_trim``).
+
+    ``True`` when memory was released; a no-op returning ``False`` elsewhere.
+    """
+
 def evaluate_sdc(path: _StrPath) -> tuple[list[list[str]], str | None]: ...
 def sdc_clocks(path: _StrPath) -> list[
     tuple[

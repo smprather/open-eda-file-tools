@@ -22,7 +22,14 @@ fn get_threads() -> usize {
     open_eda_file_tools_core::threads::get_threads()
 }
 
+/// Return memory freed by earlier parses to the operating system.
+#[pyfunction]
+fn release_memory(py: Python<'_>) -> bool {
+    py.detach(open_eda_file_tools_core::alloc::release_free_memory)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(release_memory, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(get_threads, m)?)?;
     Ok(())

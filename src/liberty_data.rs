@@ -37,6 +37,13 @@ impl<T> Clone for Shared<T> {
     }
 }
 
+impl<T> Shared<T> {
+    /// No other view (clone, child handle) holds this data.
+    pub(crate) fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+}
+
 impl<T> Deref for Shared<T> {
     type Target = T;
 

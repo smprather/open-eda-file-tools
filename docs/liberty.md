@@ -629,6 +629,23 @@ platforms requesting a limit returns an error because RSS monitoring is
 unavailable. `max_memory_bytes` composes with cell filters, `skip_tables`,
 `skip_kinds`, `progress`, and both thread modes.
 
+glibc keeps memory freed by a parse inside its heap, where it still counts
+in `VmRSS`. Dropping a 1.4 GB document left 1.31 GB resident until a trim
+brought it to 15 MB. `parse_file` of an input of 4 MiB or more therefore trims
+the heap when it ends, whether it succeeds or fails at its ceiling. Dropping
+the last reference to a document parsed from 4 MiB or more of source trims
+too. Documents with live cell handles, and clones, leave the trim to the
+last owner. `lt.release_memory()` trims on demand; it takes tens of
+milliseconds after a GB-scale parse and is a no-op returning `False` off
+glibc.
+
+`.lib.gz` inputs preallocate their exact decompressed size from the gzip
+`ISIZE` trailer, including text past 4 GiB, where the size wraps and the
+ratio of the stream's start picks the multiple. The overlapped
+gunzip→parse pipeline therefore runs at any size. Earlier releases sent text
+over 1 GiB to a doubling buffer that peaked at 2.05x the text
+(1.15 GB of text: 2.36 GB peak, now 1.36 GB, and 1.95 s, now 1.20 s).
+
 For pool sizing, a local table-heavy full parse with four threads peaked at
 roughly 3.1–3.6× the decompressed input size (500 MiB synthetic plain: 1.6 GiB
 peak; the same input gzipped: 1.73 GiB peak). These are local measurements, not

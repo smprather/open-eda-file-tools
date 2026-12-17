@@ -3851,6 +3851,25 @@ impl LibraryIndex {
     }
 }
 
+impl Drop for Document {
+    /// Dropping the last view of a large document's cells frees most of the
+    /// heap it grew: hand that to the OS (glibc keeps it resident otherwise).
+    /// Clones and documents whose cells live on in handles skip the trim.
+    fn drop(&mut self) {
+        if (self.source_len as u64) < open_eda_file_tools_core::alloc::RELEASE_AFTER_INPUT_BYTES {
+            return;
+        }
+        let frees = self.cells.iter().any(Shared::is_unique)
+            || self.scaled_cells.iter().any(|(_, cell)| cell.is_unique());
+        if !frees {
+            return;
+        }
+        self.cells.clear();
+        self.scaled_cells.clear();
+        open_eda_file_tools_core::alloc::release_free_memory();
+    }
+}
+
 impl From<liberty::Document> for Document {
     fn from(value: liberty::Document) -> Self {
         let mut first_cell = HashMap::with_capacity(value.cells.len());

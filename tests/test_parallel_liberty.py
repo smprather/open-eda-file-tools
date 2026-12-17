@@ -402,6 +402,35 @@ def test_max_memory_bytes_rejects_large_input_before_allocating(tmp_path: Path) 
         lt.parse_file(path, max_memory_bytes=512 * 1024**2)
 
 
+def test_release_memory_is_exported_and_reports_a_bool() -> None:
+    assert lt.release_memory is _native.release_memory
+    assert isinstance(lt.release_memory(), bool)
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_dropping_a_large_document_keeps_live_cell_handles_intact(
+    tmp_path: Path, compressed: bool
+) -> None:
+    # 6000 cells is ~4.9 MB of text: over the 4 MiB trim threshold, so the
+    # parse trims when it ends and the drop runs the release path.
+    text = _generate_library(6000)
+    path = tmp_path / ("big.lib.gz" if compressed else "big.lib")
+    if compressed:
+        path.write_bytes(gzip.compress(text.encode(), compresslevel=1))
+    else:
+        path.write_text(text, encoding="utf-8")
+    doc = lt.parse_file(path)
+    cell = doc.cell("CELL_0123")
+    area = cell.area
+    clone_names = doc.cells()
+    del doc
+    gc.collect()
+    assert cell.area == area  # the handle outlives the document's own views
+    assert "CELL_5999" in clone_names
+    again = lt.parse_file(path)
+    assert again.cells() == clone_names
+
+
 @pytest.mark.parametrize("value", [0, -1])
 def test_max_memory_bytes_must_be_positive(tmp_path: Path, value: int) -> None:
     with pytest.raises(ValueError, match=r"max_memory_bytes"):

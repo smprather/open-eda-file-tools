@@ -156,6 +156,9 @@ lt.parse_file(
 ) -> lt.LibertyDocument
 lt.set_threads(threads: int | None = None) -> None  # process-wide native CPU limit (None/0 = all CPUs)
 lt.get_threads() -> int
+lt.release_memory() -> bool  # glibc malloc_trim: hand freed heap back to the OS
+# (parse_file of an input >= 4 MiB trims when it ends, success or failure, and
+# dropping the last reference to such a document trims; call it for anything else).
 
 # Lazy cell-indexed reader (parse each requested cell on demand):
 index = lt.LibraryIndex.open(path: str | Path) -> lt.LibraryIndex

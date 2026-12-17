@@ -46,8 +46,15 @@ use super::{
 const PIPELINE_MIN_COMPRESSED_BYTES: usize = 128 * 1024;
 /// Stride at which the inflate producer publishes newly decompressed bytes.
 const PRODUCER_STRIDE_BYTES: usize = 1024 * 1024;
-/// Maximum preallocation hint from an untrusted gzip `ISIZE` trailer (1 GiB).
-const MAX_ISIZE_PREALLOC: usize = 1024 * 1024 * 1024;
+/// Largest DEFLATE expansion ratio (RFC 1951 maximum is about 1032:1): an
+/// `ISIZE` reading beyond it is corrupt, never trusted for preallocation.
+const MAX_DEFLATE_RATIO: usize = 1032;
+/// Liberty text compresses far below this ratio; within it, `ISIZE` (the
+/// size mod 2^32) is unambiguous only while a second 2^32 wrap would exceed it.
+const PLAUSIBLE_LIBERTY_RATIO: usize = 64;
+/// Output inflated from the stream's start to estimate its compression ratio
+/// when `ISIZE` is ambiguous (text of 4 GiB or more is possible).
+const RATIO_SAMPLE_BYTES: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 1. GF(2) CRC32 combine (RFC 1952 / IEEE 802.3 polynomial 0xedb8_8320)
@@ -139,6 +146,95 @@ fn parse_simple_gzip_header(data: &[u8]) -> Option<usize> {
     Some(pos)
 }
 
+/// Decompressed size of a single-member gzip stream, from its trailer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GzipTextSize {
+    /// Decompressed bytes.
+    pub bytes: usize,
+    /// `false` when `ISIZE` (the size mod 2^32) admitted several sizes and
+    /// the choice came from the compression ratio of the stream's start.
+    pub exact: bool,
+}
+
+/// The decompressed size of a single-member `.gz` held in memory.
+///
+/// `ISIZE` is the size mod 2^32, so text of 4 GiB or more wraps. When only
+/// one `ISIZE + k * 2^32` fits a plausible Liberty ratio the answer is exact;
+/// otherwise the start of the stream is inflated (up to 8 MiB of output) and
+/// the candidate nearest that ratio wins. `None` for BGZF / `FEXTRA` /
+/// `FHCRC` headers and for an `ISIZE` no DEFLATE stream could produce. A
+/// multi-member stream's trailer covers only its last member: callers
+/// verify the inflated length and fall back when it differs.
+pub(crate) fn single_member_text_size(compressed: &[u8]) -> Option<GzipTextSize> {
+    let deflate_start = parse_simple_gzip_header(compressed)?;
+    let n = compressed.len();
+    let deflate_len = n - 8 - deflate_start;
+    let isize = u32::from_le_bytes([
+        compressed[n - 4],
+        compressed[n - 3],
+        compressed[n - 2],
+        compressed[n - 1],
+    ]) as usize;
+    let wrap = 1usize << 32;
+    let hi = deflate_len.saturating_mul(MAX_DEFLATE_RATIO).max(64 * 1024);
+    if isize > hi {
+        return None;
+    }
+    let plausible = deflate_len
+        .saturating_mul(PLAUSIBLE_LIBERTY_RATIO)
+        .max(64 * 1024);
+    if isize.saturating_add(wrap) > plausible {
+        return Some(GzipTextSize {
+            bytes: isize,
+            exact: true,
+        });
+    }
+    // Ambiguous: estimate the ratio from the stream's start.
+    let payload = &compressed[deflate_start..n - 8];
+    let mut dec = Decompress::new(false);
+    let mut scratch = vec![MaybeUninit::<u8>::uninit(); 1024 * 1024];
+    while (dec.total_out() as usize) < RATIO_SAMPLE_BYTES {
+        let consumed = dec.total_in() as usize;
+        let before = dec.total_out();
+        let status = dec
+            .decompress_uninit(&payload[consumed..], &mut scratch, FlushDecompress::None)
+            .ok()?;
+        if status == Status::StreamEnd || dec.total_out() == before {
+            break;
+        }
+    }
+    let (inflated, consumed) = (dec.total_out() as usize, dec.total_in() as usize);
+    if consumed == 0 || inflated == 0 {
+        return None;
+    }
+    let ratio = inflated as f64 / consumed as f64;
+    let bytes = nearest_wrapped_size(isize, deflate_len, ratio, wrap)?;
+    (bytes <= hi).then_some(GzipTextSize {
+        bytes,
+        exact: false,
+    })
+}
+
+/// The `isize + k * wrap` (k >= 0) nearest `deflate_len * ratio`.
+fn nearest_wrapped_size(
+    isize: usize,
+    deflate_len: usize,
+    ratio: f64,
+    wrap: usize,
+) -> Option<usize> {
+    let estimate = deflate_len as f64 * ratio;
+    let k = ((estimate - isize as f64) / wrap as f64).round().max(0.0) as usize;
+    isize.checked_add(k.checked_mul(wrap)?)
+}
+
+/// Allocate `cap` bytes without aborting the process when the allocator
+/// refuses (a multi-GB `ISIZE` on a small host): `None` lets callers fall back.
+fn try_vec_with_capacity<T>(cap: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap).ok()?;
+    Some(v)
+}
+
 // ---------------------------------------------------------------------------
 // 2. Low-level `flate2::Decompress::new_gzip(15)` multi-member slice stream
 // ---------------------------------------------------------------------------
@@ -182,6 +278,10 @@ impl<'a> GzSliceStream<'a> {
             ParseProgress::check_io(progress)?;
             if out.len() == out.capacity() {
                 let extra = (goal_len - out.len()).max(64 * 1024);
+                if let Some(p) = progress {
+                    // Amortized growth may double the capacity.
+                    p.check_memory_room(extra.max(out.capacity()))?;
+                }
                 out.reserve(extra);
             }
             let prev_in = self.decompressor.total_in();
@@ -416,41 +516,24 @@ pub(super) fn decompress_gzip_slice(
         return res;
     }
 
-    let isize_hint = if compressed.len() >= 18 {
-        let n = compressed.len();
-        u32::from_le_bytes([
-            compressed[n - 4],
-            compressed[n - 3],
-            compressed[n - 2],
-            compressed[n - 1],
-        ]) as usize
-    } else {
-        0
-    };
-    let max_reasonable = compressed
-        .len()
-        .saturating_mul(64)
-        .max(64 * 1024)
-        .min(MAX_ISIZE_PREALLOC);
-    let initial_cap = if isize_hint > 0 && isize_hint <= max_reasonable {
-        isize_hint.saturating_add(1)
-    } else {
-        compressed
-            .len()
-            .saturating_mul(6)
-            .clamp(64 * 1024, 64 * 1024 * 1024)
-    };
-
-    if let Some(p) = progress {
-        p.check_memory_room(initial_cap)?;
+    // Preallocate the exact text size when the trailer gives it: growing by
+    // doubling from a guess leaves capacity far past the text.
+    let exact = single_member_text_size(compressed).map(|size| size.bytes.saturating_add(1));
+    if let (Some(p), Some(cap)) = (progress, exact) {
+        p.check_memory_room(cap)?;
     }
-    let mut out = Vec::with_capacity(initial_cap);
+    let fallback_cap = compressed
+        .len()
+        .saturating_mul(6)
+        .clamp(64 * 1024, 64 * 1024 * 1024);
+    let mut out = exact
+        .and_then(try_vec_with_capacity)
+        .unwrap_or_else(|| Vec::with_capacity(fallback_cap));
     let mut stream = GzSliceStream::new(compressed);
     while !stream.is_eof() {
-        let step = out
-            .capacity()
-            .saturating_sub(out.len())
-            .max(2 * 1024 * 1024);
+        // Fill the preallocated capacity first; grow only once it is full.
+        let spare = out.capacity().saturating_sub(out.len());
+        let step = if spare > 0 { spare } else { 2 * 1024 * 1024 };
         stream.decompress_append(&mut out, step, progress)?;
     }
     Ok(out)
@@ -480,14 +563,14 @@ unsafe impl Send for SharedAppendBuf {}
 unsafe impl Sync for SharedAppendBuf {}
 
 impl SharedAppendBuf {
-    fn with_capacity(cap: usize) -> Self {
-        let mut backing: Vec<MaybeUninit<u8>> = Vec::with_capacity(cap);
+    fn try_with_capacity(cap: usize) -> Option<Self> {
+        let mut backing: Vec<MaybeUninit<u8>> = try_vec_with_capacity(cap)?;
         let ptr = backing.as_mut_ptr();
-        Self {
+        Some(Self {
             ptr,
             cap,
             _backing: backing,
-        }
+        })
     }
 
     /// SAFETY: Caller must be the sole producer and `start <= end <= self.cap`.
@@ -734,18 +817,13 @@ pub(super) fn try_parse_gzip_pipelined(
         compressed[n - 6],
         compressed[n - 5],
     ]);
-    let expected_isize = u32::from_le_bytes([
-        compressed[n - 4],
-        compressed[n - 3],
-        compressed[n - 2],
-        compressed[n - 1],
-    ]) as usize;
-    let max_reasonable = compressed
-        .len()
-        .saturating_mul(64)
-        .max(64 * 1024)
-        .min(MAX_ISIZE_PREALLOC);
-    if expected_isize == 0 || expected_isize > max_reasonable {
+    // The full decompressed size (ISIZE disambiguated past 4 GiB). A wrong
+    // guess ends as a length mismatch below, and the caller falls back.
+    let Some(text_size) = single_member_text_size(compressed) else {
+        return Ok(None);
+    };
+    let expected_isize = text_size.bytes;
+    if expected_isize == 0 {
         return Ok(None);
     }
     if let Some(p) = progress {
@@ -757,7 +835,9 @@ pub(super) fn try_parse_gzip_pipelined(
         p.check_memory_room(expected_isize)
             .map_err(ParseLoadError::Io)?;
     }
-    let shared = SharedAppendBuf::with_capacity(expected_isize);
+    let Some(shared) = SharedAppendBuf::try_with_capacity(expected_isize) else {
+        return Ok(None);
+    };
     let ready = AtomicUsize::new(0);
     let done = AtomicBool::new(false);
     let producer_fallback = AtomicBool::new(false);
@@ -1861,5 +1941,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         crate::threads::set_threads(None).unwrap();
+    }
+
+    #[test]
+    fn text_size_reads_the_trailer_and_rejects_impossible_isize() {
+        let text = build_realistic_test_lib(40);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
+        let mut gz = enc.finish().unwrap();
+        let size = single_member_text_size(&gz).unwrap();
+        assert_eq!(
+            size,
+            GzipTextSize {
+                bytes: text.len(),
+                exact: true
+            }
+        );
+        // An ISIZE beyond the DEFLATE maximum ratio is corrupt.
+        let n = gz.len();
+        gz[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(single_member_text_size(&gz), None);
+    }
+
+    #[test]
+    fn wrapped_isize_picks_the_multiple_nearest_the_sampled_ratio() {
+        let wrap = 1usize << 32;
+        // 700 MB of DEFLATE at a 6.5x ratio: 4.55 GB of text, ISIZE wrapped once.
+        let deflate_len = 700_000_000;
+        let text = 4_550_000_000usize;
+        let isize = text % wrap;
+        assert_eq!(
+            nearest_wrapped_size(isize, deflate_len, 6.5, wrap),
+            Some(text)
+        );
+        // A sampled ratio a little off still lands on the same multiple.
+        assert_eq!(
+            nearest_wrapped_size(isize, deflate_len, 5.2, wrap),
+            Some(text)
+        );
+        // Below one wrap the trailer is the size.
+        assert_eq!(
+            nearest_wrapped_size(1_000, deflate_len, 0.0, wrap),
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn exact_preallocation_leaves_no_spare_capacity_past_the_text() {
+        let text = build_realistic_test_lib(40);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let out = decompress_gzip_slice(&gz, None).unwrap();
+        assert_eq!(out, text.as_bytes());
+        assert!(
+            out.capacity() <= text.len() + 1,
+            "capacity {}",
+            out.capacity()
+        );
     }
 }
