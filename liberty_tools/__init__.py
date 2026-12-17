@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _native
-from ._native import get_threads, set_threads
+from ._native import get_threads, release_memory, set_threads
 from .comparison import (
     ArcKey,
     AxisRoleMismatch,
@@ -2560,5 +2560,6 @@ __all__ = [
     "compare",
     "get_threads",
     "parse_file",
+    "release_memory",
     "set_threads",
 ]

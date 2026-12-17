@@ -1680,6 +1680,26 @@ fn parse_file_document_inner(
     digest: bool,
     max_memory_bytes: Option<usize>,
 ) -> Result<Document, ParseLoadError> {
+    let result =
+        parse_file_document_limited(path, filter, tables, progress, digest, max_memory_bytes);
+    // A large parse (or one stopped at its memory ceiling) frees far more
+    // than it keeps: hand that back to the OS instead of leaving it resident.
+    let large = std::fs::metadata(path)
+        .is_ok_and(|meta| meta.len() >= crate::alloc::RELEASE_AFTER_INPUT_BYTES);
+    if large {
+        crate::alloc::release_free_memory();
+    }
+    result
+}
+
+fn parse_file_document_limited(
+    path: &str,
+    filter: Option<&CellFilter>,
+    tables: TableLoading,
+    progress: Option<&ParseProgress>,
+    digest: bool,
+    max_memory_bytes: Option<usize>,
+) -> Result<Document, ParseLoadError> {
     let Some(limit) = max_memory_bytes else {
         return parse_file_document_unlimited(path, filter, tables, progress, digest);
     };

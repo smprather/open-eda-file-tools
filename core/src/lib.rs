@@ -12,6 +12,7 @@
 //! else is crate-private. Every public entry point that runs parallel work
 //! does so inside the [`threads`] CPU limit.
 
+pub mod alloc;
 pub(crate) mod connectivity;
 pub mod def;
 pub mod input;

@@ -276,6 +276,19 @@ Logic-symbol rendering lessons learned:
   thread that cancels the parse when `VmRSS` exceeds the positive limit,
   returning `ParseLoadError::Memory` (`MemoryError` in Python) instead of
   letting the process OOM-abort. Without the limit no monitor thread starts.
+- **Large parses hand freed heap back (`core::alloc::release_free_memory`).**
+  glibc keeps freed memory resident, so `parse_file` of an input >= 4 MiB
+  calls `malloc_trim(0)` when it ends (success or failure), and the binding's
+  `Document` trims on drop when it held the last view of a large document's
+  cells (`Shared::is_unique`; clones and documents with live handles skip it).
+  `liberty_tools.release_memory()` trims on demand.
+- **`.lib.gz` text size comes from `gzip_pipe::single_member_text_size`.**
+  `ISIZE` is the size mod 2^32: it is exact while a second wrap would exceed
+  a 64:1 ratio, else the stream's first 8 MiB of output picks the multiple.
+  Both the pipeline and `decompress_gzip_slice` preallocate that size with
+  `try_reserve_exact` (no size cap, no abort on refusal) and fall back on a
+  length mismatch; never reintroduce a fixed preallocation cap, which sent
+  text over 1 GiB to a doubling buffer at ~2x the text in RSS.
   `progress` cancellation is unchanged; a memory cancellation is distinguished
   by the flag on `ParseProgress`.
 - **`skip_tables=True` is the structural parse.** It keeps cells, pins, arcs
