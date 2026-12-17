@@ -5,6 +5,9 @@
 #   /opt/python   CPython >= 3.14 (uv-managed CPython 3.15 here)
 #   /usr/local/bin/maturin (static-pie, runs on glibc 2.28)
 # and the checkout at /src (read-only) plus the output dir at /out.
+# The wheel is built and checked in a fresh directory and copied to /out
+# only after every gate passes, so /out keeps wheels already there (build
+# each interpreter into the same WHEEL_OUT) and never receives a failed one.
 set -euo pipefail
 
 export PATH="/opt/rust/bin:/opt/python/bin:$PATH"
@@ -24,13 +27,19 @@ echo "maturin: $("$MATURIN" --version)"
 echo "cc: $(cc --version | head -1)"
 
 cd /src
-rm -f /out/*.whl
+build=/tmp/wheel-build
+rm -rf "$build"
 "$MATURIN" build --release --locked --offline \
     --interpreter "$PYTHON" \
     --compatibility manylinux_2_28 \
-    --out /out
+    --out "$build"
 
-wheel=$(echo /out/*.whl)
+wheels=("$build"/*.whl)
+if [ "${#wheels[@]}" -ne 1 ] || [ ! -f "${wheels[0]}" ]; then
+    echo "error: expected one wheel in $build, found: ${wheels[*]}" >&2
+    exit 1
+fi
+wheel=${wheels[0]}
 case "$wheel" in
     *manylinux_2_28*) ;;
     *)
@@ -78,4 +87,5 @@ cd /tmp
 site_packages=$(/tmp/wheel-venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 PYTHONPATH="$site_packages" "$PYTHON" -c \
     'import liberty_tools; print(f"package import ok: {liberty_tools.__file__}")'
-echo "ok: $wheel"
+cp "$wheel" /out/
+echo "ok: /out/$(basename "$wheel")"

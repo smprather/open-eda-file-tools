@@ -285,10 +285,14 @@ the `manylinux_2_28` tag, a maximum `GLIBC_2.28` symbol requirement, and a
 
 ```bash
 scripts/build-wheel-el8.sh   # -> dist/*-cp315-cp315-manylinux_2_28_x86_64.whl
+# A release ships 3.14 and 3.15: run it once per interpreter. Each run adds
+# its checked wheel to WHEEL_OUT (default dist/) and leaves the others there.
+PYTHON_HOME=~/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu \
+    scripts/build-wheel-el8.sh   # -> dist/*-cp314-cp314-manylinux_2_28_x86_64.whl
 ```
 
-The wheel targets the CPython it was built for (3.15 with the uv toolchain
-above); RHEL 8.10's stock Python is too old regardless of glibc, so the
+The wheel is copied to `WHEEL_OUT` only after every check passes. It targets
+the CPython it was built for (3.15 with the uv toolchain above); RHEL 8.10's stock Python is too old regardless of glibc, so the
 target still needs the Loadout/portable Python. Do not ship wheels produced
 by a bare host `maturin build` / `uv build --wheel`.
 
