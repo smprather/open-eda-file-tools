@@ -79,13 +79,15 @@ def test_parse_files_keeps_path_order_and_reports_progress(tmp_path: Path) -> No
     assert lt.parse_files([]) == []
 
 
-def test_parse_files_refuses_a_file_whose_floor_cannot_fit(tmp_path: Path) -> None:
+def test_parse_files_in_fast_mode_refuses_a_file_whose_floor_cannot_fit(tmp_path: Path) -> None:
     small = tmp_path / "small.lib"
     small.write_text(_library(2))
     big = tmp_path / "big.lib"
     big.write_text(_library(3000))
     with pytest.raises(MemoryError, match="big.lib") as excinfo:
-        lt.parse_files([small, big], cells=["C0001"], max_memory_growth_bytes=50_000)
+        lt.parse_files(
+            [small, big], cells=["C0001"], max_memory_growth_bytes=50_000, memory="fast"
+        )
     assert "small.lib" not in str(excinfo.value)
 
 
@@ -144,3 +146,24 @@ def test_parse_files_propagates_a_parse_error(tmp_path: Path) -> None:
     bad.write_text("library (x) { cell (A) { area : ; }")
     with pytest.raises(Exception):
         lt.parse_files([good, bad])
+
+
+def test_parse_files_streams_a_file_whose_floor_cannot_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small = tmp_path / "small.lib"
+    small.write_text(_library(2))
+    big = tmp_path / "big.lib"
+    big.write_text(_library(3000))
+    modes: dict[str, str] = {}
+    real = lt.parse_file
+
+    def recording(path: Path, *args: Any, **kwargs: Any) -> lt.LibertyDocument:
+        modes[Path(path).name] = kwargs["memory"]
+        kwargs.pop("max_memory_bytes", None)  # tiny budget, real allocations
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(lt, "parse_file", recording)
+    docs = lt.parse_files([small, big], cells=["C0001"], max_memory_growth_bytes=50_000)
+    assert [doc.cells() for doc in docs] == [["C0001"], ["C0001"]]
+    assert modes == {"small.lib": "fast", "big.lib": "low"}

@@ -674,6 +674,35 @@ peaked at 213 MB against 212 MB. The estimate adds 2.5x the text with tables
 `skip_tables` (0.83x and 0.08x). Cell selection and `skip_kinds` lower the
 real peak toward the floor by an amount only the parse can know.
 
+### Streaming: `memory="low"`
+
+```python
+doc = lt.parse_file("huge.lib.gz", cell_regex=r"^(INV|BUF)_", memory="low")
+```
+
+The default `memory="fast"` holds the whole decompressed text, plus the
+compressed bytes for gzip, while cells parse in parallel. `memory="low"`
+streams the input once through a window of an eighth of the text (1–64 MiB).
+It keeps only the library header, the library-level items (templates, late
+declarations, attributes) and the cells `cells` / `cell_regex` select; an
+unselected cell leaves only its newlines, so error positions are the same.
+The kept text then parses as usual, and cell spans, the source length, the
+writer fingerprint and the digest are mapped back to the full input. The
+document is therefore identical, and `write()` works unchanged.
+
+| 1.0 GB text | fast | low |
+| --- | ---: | ---: |
+| `.gz`, 5 cells | 1,187 MB, 0.96 s | 91 MB, 1.06 s |
+| `.gz`, 2,925 cells | 1,223 MB, 0.87 s | 108 MB, 1.07 s |
+| plain, 5 cells | 1,003 MB, 0.13 s | 91 MB, 0.62 s |
+| 4.5 GB `.gz`, 13,155 cells | 5,391 MB, 5.58 s | 338 MB, 4.85 s |
+
+Gzip streaming costs little because inflation already bounds the fast
+path; plain files lose the parallel whole-file read. Without a selection
+everything is kept, so `"low"` saves only the compressed buffer.
+`memory="auto"` picks `"low"` when a memory ceiling is set and the input's
+`floor_bytes` would not fit under it, and `"fast"` otherwise.
+
 ### Parsing many files under one budget
 
 ```python
@@ -685,8 +714,9 @@ docs = lt.parse_files(paths, cell_regex=r"^(INV|BUF)_", skip_kinds=[...],
 parse starts only while the estimated peaks of the running parses fit the
 budget; one parse always runs. Every parse shares one ceiling, the RSS at
 the call plus the budget, so a wrong estimate ends as `MemoryError`, not an
-OOM abort. A file whose floor alone exceeds the budget is refused with
-`MemoryError` before any parse starts, because no selection can make it fit.
+OOM abort. A file whose floor alone exceeds the budget streams with
+`memory="low"` and runs alone (the default `memory="auto"`); with
+`memory="fast"` it is refused with `MemoryError` before any parse starts.
 
 For pool sizing, a local table-heavy full parse with four threads peaked at
 roughly 3.1–3.6× the decompressed input size (500 MiB synthetic plain: 1.6 GiB

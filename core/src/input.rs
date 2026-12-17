@@ -91,6 +91,65 @@ fn decode(input: impl Read + Send + 'static, header: &[u8]) -> Box<dyn BufRead +
     Box::new(Cursor::new(prefix).take(header.len() as u64).chain(reader))
 }
 
+/// Counts the raw bytes a streaming reader pulls from its file.
+struct CountedRead<R> {
+    inner: R,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<R: Read> Read for CountedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// One streaming pass over a text input (Liberty `memory="low"`).
+pub(crate) struct StreamingInput {
+    /// The decoded text.
+    pub(crate) reader: Box<dyn BufRead + Send>,
+    /// For a gzip file: hashes the compressed bytes as they are read, so the
+    /// digest matches the in-memory readers'. `None` for plain files and
+    /// custom openers, whose digest covers the decoded text the caller sees.
+    pub(crate) gzip_digest: Option<DigestInput>,
+}
+
+/// Open `path` for one streaming pass, counting raw file bytes into
+/// `raw_read` (custom openers count nothing).
+pub(crate) fn open_streaming(
+    path: &Path,
+    raw_read: Arc<std::sync::atomic::AtomicUsize>,
+    digest: bool,
+) -> io::Result<StreamingInput> {
+    if let Some(reader) = open_custom(path)? {
+        return Ok(StreamingInput {
+            reader,
+            gzip_digest: None,
+        });
+    }
+    let mut file = File::open(path)?;
+    let (header, length) = read_prefix(&mut file)?;
+    let prefix = &header[..length];
+    raw_read.fetch_add(length, std::sync::atomic::Ordering::Relaxed);
+    let counted = CountedRead {
+        inner: file,
+        count: raw_read,
+    };
+    if digest && has_gzip_magic(prefix) {
+        let input = DigestInput::new(counted, prefix);
+        return Ok(StreamingInput {
+            reader: decode(input.clone(), prefix),
+            gzip_digest: Some(input),
+        });
+    }
+    Ok(StreamingInput {
+        reader: decode(counted, prefix),
+        gzip_digest: None,
+    })
+}
+
 pub(crate) fn format_digest(hash: blake3::Hash) -> String {
     format!("blake3:{}", hash.to_hex())
 }
