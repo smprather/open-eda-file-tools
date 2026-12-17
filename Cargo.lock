@@ -690,6 +690,7 @@ dependencies = [
  "rayon",
  "regex",
  "spice-netlist-syntax",
+ "zlib-rs",
 ]
 
 [[package]]

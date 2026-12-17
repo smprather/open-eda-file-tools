@@ -16,7 +16,9 @@ mod dense_ccs;
 mod digest_perf;
 mod gzip_pipe;
 mod input_info;
+mod range_index;
 mod streaming;
+pub use range_index::CHECKPOINT_SPAN_BYTES;
 pub use streaming::STREAM_WINDOW_BYTES;
 mod memory;
 pub use memory::current_rss_bytes as process_rss_bytes;
@@ -1395,6 +1397,7 @@ pub fn parse_file_document_filtered(
         true,
         None,
         MemoryMode::Fast,
+        None,
     )
 }
 
@@ -1443,10 +1446,12 @@ pub fn parse_file_document_for_binding_with_options(
         progress,
         max_memory_bytes,
         MemoryMode::Fast,
+        None,
     )
 }
 
-/// `parse_file_document_for_binding_with_options` with a [`MemoryMode`].
+/// `parse_file_document_for_binding_with_options` with a [`MemoryMode`] and
+/// an optional cell-range index directory.
 #[doc(hidden)]
 pub fn parse_file_document_for_binding_with_mode(
     path: &str,
@@ -1456,6 +1461,7 @@ pub fn parse_file_document_for_binding_with_mode(
     progress: Option<&ParseProgress>,
     max_memory_bytes: Option<usize>,
     memory: MemoryMode,
+    index_dir: Option<&Path>,
 ) -> Result<Document, ParseLoadError> {
     let requested = match skip_kinds.as_deref() {
         Some(kinds) => Some(TableSkip::from_kinds(kinds).map_err(ParseLoadError::SkipKinds)?),
@@ -1474,6 +1480,7 @@ pub fn parse_file_document_for_binding_with_mode(
         true,
         max_memory_bytes,
         memory,
+        index_dir,
     )
 }
 
@@ -1734,6 +1741,7 @@ fn parse_file_document_inner(
     digest: bool,
     max_memory_bytes: Option<usize>,
     memory: MemoryMode,
+    index_dir: Option<&Path>,
 ) -> Result<Document, ParseLoadError> {
     let memory = match (memory, max_memory_bytes) {
         (MemoryMode::Auto, Some(limit)) => {
@@ -1758,6 +1766,7 @@ fn parse_file_document_inner(
         digest,
         max_memory_bytes,
         memory,
+        index_dir,
     );
     // A large parse (or one stopped at its memory ceiling) frees far more
     // than it keeps: hand that back to the OS instead of leaving it resident.
@@ -1777,9 +1786,12 @@ fn parse_file_document_limited(
     digest: bool,
     max_memory_bytes: Option<usize>,
     memory: MemoryMode,
+    index_dir: Option<&Path>,
 ) -> Result<Document, ParseLoadError> {
     let Some(limit) = max_memory_bytes else {
-        return parse_file_document_unlimited(path, filter, tables, progress, digest, memory);
+        return parse_file_document_unlimited(
+            path, filter, tables, progress, digest, memory, index_dir,
+        );
     };
     let owned_progress;
     let progress = match progress {
@@ -1790,7 +1802,15 @@ fn parse_file_document_limited(
         }
     };
     memory::parse_with_limit(limit, progress, || {
-        parse_file_document_unlimited(path, filter, tables, Some(progress), digest, memory)
+        parse_file_document_unlimited(
+            path,
+            filter,
+            tables,
+            Some(progress),
+            digest,
+            memory,
+            index_dir,
+        )
     })
 }
 
@@ -1801,10 +1821,31 @@ fn parse_file_document_unlimited(
     progress: Option<&ParseProgress>,
     digest: bool,
     memory: MemoryMode,
+    index_dir: Option<&Path>,
 ) -> Result<Document, ParseLoadError> {
-    if memory == MemoryMode::Low {
-        let mut document =
-            streaming::parse_streaming(Path::new(path), filter, tables.clone(), progress, digest)?;
+    let indexed = match (index_dir, filter) {
+        (Some(dir), Some(filter)) => range_index::parse_indexed(
+            Path::new(path),
+            filter,
+            tables.clone(),
+            progress,
+            digest,
+            dir,
+        )?
+        .map(|(document, _)| document),
+        _ => None,
+    };
+    if indexed.is_some() || memory == MemoryMode::Low {
+        let mut document = match indexed {
+            Some(document) => document,
+            None => streaming::parse_streaming(
+                Path::new(path),
+                filter,
+                tables.clone(),
+                progress,
+                digest,
+            )?,
+        };
         if tables.compact() {
             document
                 .share_table_storage(progress)

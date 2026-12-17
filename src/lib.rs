@@ -3239,7 +3239,7 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None, max_memory_growth_bytes=None, memory="fast"))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None, max_memory_growth_bytes=None, memory="fast", index_dir=None))]
 #[allow(clippy::too_many_arguments)]
 fn parse_file(
     py: Python<'_>,
@@ -3252,6 +3252,7 @@ fn parse_file(
     max_memory_bytes: Option<i64>,
     max_memory_growth_bytes: Option<i64>,
     memory: &str,
+    index_dir: Option<std::path::PathBuf>,
 ) -> PyResult<Document> {
     let memory = match memory {
         "fast" => liberty::MemoryMode::Fast,
@@ -3338,6 +3339,7 @@ fn parse_file(
                     None,
                     max_memory_bytes,
                     memory,
+                    index_dir.as_deref(),
                 )
                 .map(Document::from)
             })
@@ -3361,6 +3363,7 @@ fn parse_file(
                     Some(progress),
                     max_memory_bytes,
                     memory,
+                    index_dir.as_deref(),
                 );
                 let _ = finished.send(parsed);
             });

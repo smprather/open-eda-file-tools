@@ -27,6 +27,7 @@ def parse_file(
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,
     memory: Literal["fast", "low", "auto"] = "fast",
+    index_dir: str | None = None,
 ) -> Document: ...
 
 @final

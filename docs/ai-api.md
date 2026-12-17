@@ -155,12 +155,19 @@ lt.parse_file(
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,  # ceiling = RSS at the call + this
     memory: "fast" | "low" | "auto" = "fast",
+    index_dir: str | Path | None = None,  # cell-range index cache (needs cells/cell_regex)
 ) -> lt.LibertyDocument
 # memory="low": stream through one window (text/8, 1-64 MiB), keep header + library-level
 #   items + selected cells only; identical document (spans, digest, writer); peak follows the
 #   selection (4.5 GB gzip text, 13k cells: 5.39 GB -> 0.34 GB, 5.6 s -> 4.9 s).
 #   Without cells/cell_regex it saves only the gzip compressed buffer.
 # memory="auto": "low" when a ceiling is set and input_info().floor_bytes would not fit it.
+# index_dir: first selective parse of a plain / single-member gzip file streams it once and stores
+#   cell ranges + library-level text + gzip inflate checkpoints (every 4 MiB of text, 32 KiB window)
+#   as <index_dir>/<blake3(canonical path)[:32]>.ltidx; later selective parses read only the
+#   selected cells (4.5 GB gzip text, 1 cell: 5.2 s / 5.3 GB -> 0.18 s / 0.16 GB). Valid while the
+#   (dev, inode, size, mtime) stamp matches, else while the BLAKE3 digest matches. Ignored without a
+#   selection; BGZF, multi-member gzip and custom-opener inputs parse normally. Same documents.
 # Pre-parse facts (reads header, trailer, <= 4 MiB; never parses):
 lt.input_info(path) -> lt.InputInfo
 #   .format: "plain" | "gzip" | "bgzf" | "custom"; .file_bytes: int
@@ -172,7 +179,7 @@ lt.input_info(path) -> lt.InputInfo
 lt.parse_files(paths, cells=None, *, cell_regex=None, skip_tables=False, skip_kinds=None,
                max_memory_growth_bytes=None, workers=None,
                progress: Callable[[Path, int, int], object] | None = None,
-               memory="auto") -> list[lt.LibertyDocument]
+               memory="auto", index_dir=None) -> list[lt.LibertyDocument]
 #   largest first; a parse starts while running estimated peaks fit the budget (one always runs);
 #   all share one ceiling (RSS at call + budget); a file whose floor exceeds the budget streams
 #   (memory="low") and runs alone, or raises MemoryError before any parse with memory="fast".

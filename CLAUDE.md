@@ -293,6 +293,16 @@ Logic-symbol rendering lessons learned:
   `source_len`, `source_hash` (streamed `fast_source_hash`) and `digest`
   describe the full input: low documents must equal fast ones, writer
   included (`tests/test_liberty_streaming.py`).
+- **`index_dir` = cell-range index (`core/src/liberty/range_index.rs`).**
+  The build pass is the streaming compactor in recording mode
+  (`Compactor::recording`: every depth-1 cell's source range from its
+  statement start, newline count, kept range) fed by `CheckpointReader`, a
+  raw zlib-rs inflater (`__internal-api`: `Z_BLOCK`, `data_type`, `prime`,
+  `set_dictionary`) that records zran checkpoints. Segments must tile the
+  text exactly (`RangeIndex::is_consistent`); a hit rebuilds the very
+  compacted text `memory="low"` would, so documents equal full parses
+  (`tests/test_liberty_range_index.py`). The index format is private and
+  versioned by its magic (`LTCRIDX1`); bump it on any layout change.
 - **`input_info` never parses** (`core/src/liberty/input_info.rs`): plain
   size from `st_size`, BGZF from block ISIZEs (18 + XLEN + 4 bytes read per
   block), gzip from `text_size_from_parts` over the header, trailer and at
