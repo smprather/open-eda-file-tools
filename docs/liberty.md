@@ -703,6 +703,51 @@ everything is kept, so `"low"` saves only the compressed buffer.
 `memory="auto"` picks `"low"` when a memory ceiling is set and the input's
 `floor_bytes` would not fit under it, and `"fast"` otherwise.
 
+### Reading a few cells again and again: `index_dir`
+
+```python
+doc = lt.parse_file("huge.lib.gz", cell_regex=r"^(INV|BUF)_", index_dir="~/.cache/liberty-index")
+```
+
+Callers that load a handful of cells from the same multi-GB library on
+every run can keep a cell-range index. The first selective parse with
+`index_dir` streams the file once, as `memory="low"` does, and records the
+following:
+
+- every library-level `cell` / `scaled_cell` group's byte range;
+- the library-level text between the cell groups, verbatim;
+- for gzip, an inflate checkpoint every 4 MiB of text: the compressed bit
+  offset at a deflate block boundary and the 32 KiB window before it
+  (zlib's `zran` technique).
+
+The record is written to `index_dir` as `<hash of the canonical path>.ltidx`.
+Later selective parses rebuild the same compacted text from the index:
+selected cells are read by seeking (plain files) or by inflating from the
+nearest checkpoint (gzip), and unselected cells become their newlines.
+Documents, digests and the surgical writer are the same as for a full parse.
+
+| 4.5 GB gzip text, default skip_kinds | wall | peak |
+| --- | ---: | ---: |
+| fast, 1 cell | 5.20 s | 5,333 MB |
+| index build, 1 cell | 5.03 s | 221 MB |
+| index hit, 1 cell | 0.18 s | 163 MB |
+| index hit, 13,155 cells spread over the file | 2.60 s | 396 MB |
+
+The index for that library is 14.6 MB. A 1.0 GB library gives similar
+results: one cell takes 0.047 s from gzip and 0.032 s from plain text, and
+its index is about 3 MB.
+
+**Validity.** The index is checked against the file's (device, inode,
+size, mtime) stamp. When the stamp differs but the size does not, the file
+is hashed: an unchanged BLAKE3 digest refreshes the stamp, and a changed
+one rebuilds the index.
+
+**When it is skipped.** Without `cells` or `cell_regex` the index is
+ignored. BGZF, multi-member gzip and custom-opener inputs parse normally.
+An index that cannot be written is skipped. Checkpoints can be no finer
+than the encoder's deflate blocks; gzip, pigz and zlib write blocks of tens
+of KB.
+
 ### Parsing many files under one budget
 
 ```python

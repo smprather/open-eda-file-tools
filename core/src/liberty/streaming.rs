@@ -218,8 +218,20 @@ fn newlines(bytes: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', bytes).count()
 }
 
+/// One library-level `cell` / `scaled_cell` group seen by a recording
+/// [`Compactor`]: its source range (from the statement start after the
+/// previous item) and where it sits in the compacted text.
+pub(super) struct CellRecord {
+    pub(super) name: String,
+    pub(super) src_start: u64,
+    pub(super) src_end: u64,
+    pub(super) newlines: u64,
+    pub(super) kept_start: usize,
+    pub(super) kept_end: usize,
+}
+
 /// Builds the compacted text from successive windows.
-struct Compactor<'f> {
+pub(super) struct Compactor<'f> {
     filter: Option<&'f CellFilter>,
     lex: Lex,
     depth: usize,
@@ -228,6 +240,13 @@ struct Compactor<'f> {
     segments: Vec<(usize, u64)>,
     /// Kept offset where the current library-level statement began.
     stmt_out: usize,
+    /// Source offset of `kept[stmt_out]`.
+    stmt_src: u64,
+    /// Whether to record every cell group in `cells`.
+    record: bool,
+    pub(super) cells: Vec<CellRecord>,
+    /// The cell group being scanned: name, source start, kept start.
+    open: Option<(String, u64, usize)>,
     /// Newlines of the unselected group being dropped, when dropping.
     dropping: Option<usize>,
     /// Source offset of the current window's first byte.
@@ -243,17 +262,58 @@ impl<'f> Compactor<'f> {
             kept: Vec::new(),
             segments: vec![(0, 0)],
             stmt_out: 0,
+            stmt_src: 0,
+            record: false,
+            cells: Vec::new(),
+            open: None,
             dropping: None,
             base: 0,
         }
     }
 
-    /// Whether the group whose head is `kept[stmt_out..]` is an unselected cell.
-    fn drops_group(&self) -> bool {
-        let Some(filter) = self.filter else {
+    /// A compactor that also records every cell group (for an index).
+    pub(super) fn recording(filter: Option<&'f CellFilter>) -> Self {
+        Self {
+            record: true,
+            ..Self::new(filter)
+        }
+    }
+
+    /// The next statement starts at kept end, source offset `src`.
+    fn statement_at(&mut self, src: u64) {
+        self.stmt_out = self.kept.len();
+        self.stmt_src = src;
+    }
+
+    /// A library-level group ended at source offset `src_end`.
+    fn group_ended(&mut self, src_end: u64) {
+        if let Some((name, src_start, kept_start)) = self.open.take() {
+            self.cells.push(CellRecord {
+                name,
+                src_start,
+                src_end,
+                newlines: newlines(&self.kept[kept_start..]) as u64,
+                kept_start,
+                kept_end: self.kept.len(),
+            });
+        }
+        self.statement_at(src_end);
+    }
+
+    /// Whether the group whose head is `kept[stmt_out..]` is an unselected
+    /// cell; a recording compactor remembers the cell it opens.
+    fn drops_group(&mut self) -> bool {
+        if self.filter.is_none() && !self.record {
+            return false;
+        }
+        let Some(name) = group_cell_name(&self.kept[self.stmt_out..]) else {
             return false;
         };
-        group_cell_name(&self.kept[self.stmt_out..]).is_some_and(|name| !filter.matches(&name))
+        let drop = self.filter.is_some_and(|filter| !filter.matches(&name));
+        if self.record {
+            self.open = Some((name, self.stmt_src, self.stmt_out));
+        }
+        drop
     }
 
     /// Start dropping the group whose `{` is at window offset `at`.
@@ -268,11 +328,11 @@ impl<'f> Compactor<'f> {
         self.kept.resize(self.kept.len() + lines, b'\n');
         self.segments
             .push((self.kept.len(), self.base + end as u64));
-        self.stmt_out = self.kept.len();
         self.dropping = None;
+        self.group_ended(self.base + end as u64);
     }
 
-    fn window(&mut self, w: &[u8]) {
+    pub(super) fn window(&mut self, w: &[u8]) {
         let mut i = 0;
         // Start of the bytes still to copy (when keeping) or to count
         // newlines in (when dropping).
@@ -294,7 +354,7 @@ impl<'f> Compactor<'f> {
                             self.end_drop(lines, end);
                         } else {
                             self.kept.extend_from_slice(&w[i..end]);
-                            self.stmt_out = self.kept.len();
+                            self.group_ended(self.base + end as u64);
                         }
                         run = end;
                         i = end;
@@ -324,7 +384,7 @@ impl<'f> Compactor<'f> {
                         // The library group opened: statements start here.
                         self.kept.extend_from_slice(&w[run..i]);
                         run = i;
-                        self.stmt_out = self.kept.len();
+                        self.statement_at(self.base + i as u64);
                     }
                 }
                 Some(Event::Close) => {
@@ -335,7 +395,7 @@ impl<'f> Compactor<'f> {
                             self.end_drop(lines, i);
                         } else {
                             self.kept.extend_from_slice(&w[run..i]);
-                            self.stmt_out = self.kept.len();
+                            self.group_ended(self.base + i as u64);
                         }
                         run = i;
                     }
@@ -343,7 +403,7 @@ impl<'f> Compactor<'f> {
                 Some(Event::Semicolon) if self.depth == 1 && self.dropping.is_none() => {
                     self.kept.extend_from_slice(&w[run..i]);
                     run = i;
-                    self.stmt_out = self.kept.len();
+                    self.statement_at(self.base + i as u64);
                 }
                 _ => {}
             }
@@ -355,47 +415,41 @@ impl<'f> Compactor<'f> {
         self.base += w.len() as u64;
     }
 
-    /// Map a kept offset back to its source offset.
-    fn source_offset(&self, out: usize) -> usize {
-        let index = self.segments.partition_point(|&(start, _)| start <= out) - 1;
-        let (start, src) = self.segments[index];
-        (src + (out - start) as u64) as usize
+    /// The compacted text and its `(kept, source)` run starts.
+    pub(super) fn into_parts(self) -> (Vec<u8>, Vec<(usize, u64)>, Vec<CellRecord>) {
+        (self.kept, self.segments, self.cells)
     }
 }
 
-/// Parse `path` streaming, holding the window, the compacted text and the
-/// document instead of the whole input.
-pub(super) fn parse_streaming(
-    path: &Path,
-    filter: Option<&CellFilter>,
-    tables: TableLoading,
+/// The window for a streamed input: an eighth of the text, 1-64 MiB, so a
+/// small file does not pay for a window larger than holding it whole.
+pub(super) fn window_len(text_bytes: Option<u64>) -> usize {
+    text_bytes.map_or(STREAM_WINDOW_BYTES, |text| {
+        ((text / 8) as usize).clamp(MIN_WINDOW_BYTES, STREAM_WINDOW_BYTES)
+    })
+}
+
+/// A decoded input streamed through a [`Compactor`].
+pub(super) struct Streamed<'f> {
+    pub(super) compactor: Compactor<'f>,
+    pub(super) source_len: usize,
+    pub(super) source_hash: u64,
+    /// BLAKE3 of the decoded text, when asked for.
+    pub(super) text_digest: Option<String>,
+}
+
+/// Stream `reader` through `compactor`, one window at a time.
+pub(super) fn stream<'f>(
+    reader: &mut dyn Read,
+    mut compactor: Compactor<'f>,
+    window_len: usize,
+    hash_text: bool,
     progress: Option<&ParseProgress>,
-    digest: bool,
-) -> Result<Document, ParseLoadError> {
-    let raw_read = Arc::new(AtomicUsize::new(0));
-    let file_len = std::fs::metadata(path)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
-    if let Some(p) = progress {
-        p.read_len.store(1, Relaxed);
-        p.read.store(1, Relaxed);
-        p.inflate_len.store(file_len.max(1), Relaxed);
-    }
-    let input = crate::input::open_streaming(path, Arc::clone(&raw_read), digest)
-        .map_err(ParseLoadError::Io)?;
-    let mut reader = input.reader;
-    let mut text_digest = (digest && input.gzip_digest.is_none()).then(blake3::Hasher::new);
+    raw_read: &AtomicUsize,
+) -> Result<Streamed<'f>, ParseLoadError> {
     let parallel = crate::threads::budget() > 1;
+    let mut text_digest = hash_text.then(blake3::Hasher::new);
     let mut hasher = SourceHasher::new();
-    let mut compactor = Compactor::new(filter);
-    // An eighth of the text, 1-64 MiB: a small file must not pay for a
-    // window larger than holding it whole.
-    let window_len = super::input_info(path)
-        .ok()
-        .and_then(|info| info.text_bytes)
-        .map_or(STREAM_WINDOW_BYTES, |text| {
-            ((text / 8) as usize).clamp(MIN_WINDOW_BYTES, STREAM_WINDOW_BYTES)
-        });
     let mut window = vec![0u8; window_len];
     loop {
         ParseProgress::check_io(progress).map_err(ParseLoadError::Io)?;
@@ -428,8 +482,6 @@ pub(super) fn parse_streaming(
             break;
         }
     }
-    drop(window);
-    drop(reader);
     if let Some(lines) = compactor.dropping {
         let line = newlines(&compactor.kept) + lines + 1;
         return Err(ParseLoadError::Parse(ParseError::new(
@@ -438,18 +490,40 @@ pub(super) fn parse_streaming(
             "unexpected end of file while skipping group",
         )));
     }
-    let digest = match (input.gzip_digest, text_digest) {
-        (Some(gzip), _) => Some(gzip.finish().map_err(ParseLoadError::Io)?),
-        (None, Some(text)) => Some(crate::input::format_digest(text.finalize())),
-        (None, None) => None,
-    };
-    let source_len = hasher.len as usize;
-    let source_hash = hasher.finish();
-    let kept = std::mem::take(&mut compactor.kept);
-    let mut document = parse_slice_document(&kept, filter, tables, parallel, progress, false)
+    Ok(Streamed {
+        compactor,
+        source_len: hasher.len as usize,
+        source_hash: hasher.finish(),
+        text_digest: text_digest.map(|hash| crate::input::format_digest(hash.finalize())),
+    })
+}
+
+/// Map a compacted offset back to its source offset through `(kept, source)`
+/// run starts.
+pub(super) fn map_offset(segments: &[(usize, u64)], out: usize) -> usize {
+    let index = segments.partition_point(|&(start, _)| start <= out) - 1;
+    let (start, src) = segments[index];
+    (src + (out - start) as u64) as usize
+}
+
+/// Parse a compacted text and describe the full input it came from: cell
+/// spans in source offsets, its length, writer fingerprint and digest.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish(
+    kept: &[u8],
+    segments: &[(usize, u64)],
+    filter: Option<&CellFilter>,
+    tables: TableLoading,
+    progress: Option<&ParseProgress>,
+    source_len: usize,
+    source_hash: u64,
+    digest: Option<String>,
+) -> Result<Document, ParseLoadError> {
+    let parallel = crate::threads::budget() > 1;
+    let mut document = parse_slice_document(kept, filter, tables, parallel, progress, false)
         .map_err(ParseLoadError::Parse)?;
     for span in &mut document.cell_spans {
-        let start = compactor.source_offset(span.1);
+        let start = map_offset(segments, span.1);
         span.2 = start + (span.2 - span.1);
         span.1 = start;
     }
@@ -457,6 +531,59 @@ pub(super) fn parse_streaming(
     document.source_hash = Some(source_hash);
     document.digest = digest;
     Ok(document)
+}
+
+/// Parse `path` streaming, holding the window, the compacted text and the
+/// document instead of the whole input.
+pub(super) fn parse_streaming(
+    path: &Path,
+    filter: Option<&CellFilter>,
+    tables: TableLoading,
+    progress: Option<&ParseProgress>,
+    digest: bool,
+) -> Result<Document, ParseLoadError> {
+    let raw_read = Arc::new(AtomicUsize::new(0));
+    let file_len = std::fs::metadata(path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    if let Some(p) = progress {
+        p.read_len.store(1, Relaxed);
+        p.read.store(1, Relaxed);
+        p.inflate_len.store(file_len.max(1), Relaxed);
+    }
+    let input = crate::input::open_streaming(path, Arc::clone(&raw_read), digest)
+        .map_err(ParseLoadError::Io)?;
+    let mut reader = input.reader;
+    let window = window_len(
+        super::input_info(path)
+            .ok()
+            .and_then(|info| info.text_bytes),
+    );
+    let hash_text = digest && input.gzip_digest.is_none();
+    let streamed = stream(
+        &mut reader,
+        Compactor::new(filter),
+        window,
+        hash_text,
+        progress,
+        &raw_read,
+    )?;
+    drop(reader);
+    let digest = match input.gzip_digest {
+        Some(gzip) => Some(gzip.finish().map_err(ParseLoadError::Io)?),
+        None => streamed.text_digest,
+    };
+    let compactor = streamed.compactor;
+    finish(
+        &compactor.kept,
+        &compactor.segments,
+        filter,
+        tables,
+        progress,
+        streamed.source_len,
+        streamed.source_hash,
+        digest,
+    )
 }
 
 #[cfg(test)]
@@ -515,7 +642,7 @@ mod tests {
             );
             // Kept text maps back to the same source bytes.
             let at = kept.find("cell (\"B\")").unwrap();
-            let src = c.source_offset(at);
+            let src = map_offset(&c.segments, at);
             assert_eq!(
                 &LIB.as_bytes()[src..src + 10],
                 &c.kept[at..at + 10],

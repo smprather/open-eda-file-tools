@@ -2436,6 +2436,7 @@ def parse_file(
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,
     memory: Literal["fast", "low", "auto"] = "fast",
+    index_dir: str | Path | None = None,
 ) -> LibertyDocument:
     """Parse a Liberty file into a :class:`LibertyDocument`.
 
@@ -2505,6 +2506,17 @@ def parse_file(
             ``"auto"`` picks ``"low"`` when a memory ceiling is set and the
             input's :func:`input_info` floor would not fit under it, else
             ``"fast"``. Documents are identical in every mode.
+        index_dir: A cache directory for cell-range indexes. With ``cells``
+            or ``cell_regex``, the first parse of a plain or single-member
+            gzip file streams it once (as ``memory="low"``) and stores where
+            every cell lies, plus inflate checkpoints every 4 MiB of gzip
+            text; later selective parses read only the selected cells. An
+            index is keyed by the file's path and checked against its
+            (device, inode, size, mtime) stamp, then its BLAKE3 digest, so a
+            changed file rebuilds it. Ignored without a selection, and for
+            BGZF, multi-member gzip and custom-opener inputs. The directory
+            is created if missing; an index that cannot be written is
+            skipped. Documents equal those of a full parse.
 
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
@@ -2532,6 +2544,7 @@ def parse_file(
             max_memory_bytes=max_memory_bytes,
             max_memory_growth_bytes=max_memory_growth_bytes,
             memory=memory,
+            index_dir=None if index_dir is None else str(index_dir),
         )
     )
 
@@ -2577,6 +2590,7 @@ def parse_files(
     workers: int | None = None,
     progress: Callable[[Path, int, int], object] | None = None,
     memory: Literal["fast", "low", "auto"] = "auto",
+    index_dir: str | Path | None = None,
 ) -> list[LibertyDocument]:
     """Parse several Liberty files under one memory budget, in path order.
 
@@ -2606,6 +2620,7 @@ def parse_files(
             with the units of :func:`parse_file`'s callback.
         memory: As for :func:`parse_file`; ``"auto"`` (default) streams
             only the files whose floor cannot fit the budget.
+        index_dir: As for :func:`parse_file`.
 
     Raises:
         MemoryError: a file cannot fit, or a parse crossed the ceiling.
@@ -2680,6 +2695,7 @@ def parse_files(
                 progress=callback,
                 max_memory_bytes=ceiling,
                 memory=modes[i],
+                index_dir=index_dir,
             )
         finally:
             with lock:

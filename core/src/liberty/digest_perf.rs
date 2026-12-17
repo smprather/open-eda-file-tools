@@ -86,6 +86,7 @@ fn selective_digest_performance() {
                 digest,
                 None,
                 super::MemoryMode::Fast,
+                None,
             )
             .unwrap();
             // Match the complete result of a same-read parse using the old
