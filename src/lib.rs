@@ -3239,7 +3239,7 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None, max_memory_growth_bytes=None))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None, max_memory_growth_bytes=None, memory="fast"))]
 #[allow(clippy::too_many_arguments)]
 fn parse_file(
     py: Python<'_>,
@@ -3251,7 +3251,18 @@ fn parse_file(
     progress: Option<Py<PyAny>>,
     max_memory_bytes: Option<i64>,
     max_memory_growth_bytes: Option<i64>,
+    memory: &str,
 ) -> PyResult<Document> {
+    let memory = match memory {
+        "fast" => liberty::MemoryMode::Fast,
+        "low" => liberty::MemoryMode::Low,
+        "auto" => liberty::MemoryMode::Auto,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "memory must be \"fast\", \"low\" or \"auto\", got {other:?}"
+            )));
+        }
+    };
     let positive = |name: &str, value: Option<i64>| -> PyResult<Option<usize>> {
         match value {
             Some(value) if value <= 0 => Err(PyValueError::new_err(format!(
@@ -3319,13 +3330,14 @@ fn parse_file(
     let Some(callback) = progress else {
         return py
             .detach(move || {
-                liberty::parse_file_document_for_binding_with_options(
+                liberty::parse_file_document_for_binding_with_mode(
                     &path,
                     filter.as_ref(),
                     skip_tables,
                     skip_kinds,
                     None,
                     max_memory_bytes,
+                    memory,
                 )
                 .map(Document::from)
             })
@@ -3341,13 +3353,14 @@ fn parse_file(
             let (finished, result) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
-                let parsed = liberty::parse_file_document_for_binding_with_options(
+                let parsed = liberty::parse_file_document_for_binding_with_mode(
                     &path,
                     filter.as_ref(),
                     skip_tables,
                     skip_kinds,
                     Some(progress),
                     max_memory_bytes,
+                    memory,
                 );
                 let _ = finished.send(parsed);
             });

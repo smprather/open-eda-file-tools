@@ -2435,6 +2435,7 @@ def parse_file(
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,
+    memory: Literal["fast", "low", "auto"] = "fast",
 ) -> LibertyDocument:
     """Parse a Liberty file into a :class:`LibertyDocument`.
 
@@ -2494,6 +2495,16 @@ def parse_file(
             when the call starts plus this value. It is what callers can
             compute from available memory, which leaves the process's own
             RSS out. With ``max_memory_bytes`` too, the lower ceiling wins.
+        memory: ``"fast"`` (default) holds the whole decompressed input,
+            plus the compressed bytes for gzip, and parses it in parallel.
+            ``"low"`` streams the input through one 64 MiB window and keeps
+            only the library header, library-level items and the cells that
+            ``cells`` / ``cell_regex`` select, so peak memory follows the
+            selection instead of the file; it reads the file once, more
+            slowly. Without a selection it saves only the compressed buffer.
+            ``"auto"`` picks ``"low"`` when a memory ceiling is set and the
+            input's :func:`input_info` floor would not fit under it, else
+            ``"fast"``. Documents are identical in every mode.
 
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
@@ -2520,6 +2531,7 @@ def parse_file(
             progress=progress,
             max_memory_bytes=max_memory_bytes,
             max_memory_growth_bytes=max_memory_growth_bytes,
+            memory=memory,
         )
     )
 
@@ -2564,6 +2576,7 @@ def parse_files(
     max_memory_growth_bytes: int | None = None,
     workers: int | None = None,
     progress: Callable[[Path, int, int], object] | None = None,
+    memory: Literal["fast", "low", "auto"] = "auto",
 ) -> list[LibertyDocument]:
     """Parse several Liberty files under one memory budget, in path order.
 
@@ -2576,8 +2589,10 @@ def parse_files(
     estimate ends as ``MemoryError``, not an OOM abort.
 
     A file whose floor (its whole text, plus the compressed bytes for gzip,
-    held whatever ``cells`` / ``cell_regex`` select) exceeds the budget is
-    refused with ``MemoryError`` before any parse starts.
+    held whatever ``cells`` / ``cell_regex`` select in the fast mode) exceeds
+    the budget streams with ``memory="low"`` and runs alone under the
+    default ``memory="auto"``; with ``memory="fast"`` it is refused with
+    ``MemoryError`` before any parse starts.
 
     Args:
         paths: Liberty files; the result keeps their order.
@@ -2589,6 +2604,8 @@ def parse_files(
             number of files). Each parse also uses the native thread pool.
         progress: Optional ``progress(path, done, total)`` callback per file,
             with the units of :func:`parse_file`'s callback.
+        memory: As for :func:`parse_file`; ``"auto"`` (default) streams
+            only the files whose floor cannot fit the budget.
 
     Raises:
         MemoryError: a file cannot fit, or a parse crossed the ceiling.
@@ -2607,6 +2624,9 @@ def parse_files(
     budget = max_memory_growth_bytes
     ceiling: int | None = None
     costs = [0] * len(files)
+    modes: list[Literal["fast", "low", "auto"]] = [
+        "fast" if memory == "auto" else memory for _ in files
+    ]
     if budget is not None:
         held = _process_rss()
         if held is None:
@@ -2616,14 +2636,19 @@ def parse_files(
         for i, path in enumerate(files):
             info = input_info(path)
             floor = info.floor_bytes
-            if floor is not None and floor > budget:
-                blocked.append(f"{path} (at least {floor} bytes)")
             peak = info.estimated_peak_bytes(skip_tables)
             costs[i] = min(budget, peak if peak is not None else budget)
+            if floor is not None and floor > budget and memory != "low":
+                if memory == "fast":
+                    blocked.append(f"{path} (at least {floor} bytes)")
+                else:
+                    modes[i] = "low"
+                    costs[i] = budget  # its selection is unknown: run it alone
         if blocked:
             raise MemoryError(
                 "Liberty files cannot fit the memory budget of "
-                f"{budget} bytes whatever cells they select: {'; '.join(blocked)}"
+                f"{budget} bytes in the fast mode whatever cells they select "
+                f"(memory=\"auto\" or \"low\" streams them): {'; '.join(blocked)}"
             )
     order = sorted(range(len(files)), key=lambda i: costs[i], reverse=True)
     results: list[LibertyDocument | None] = [None] * len(files)
@@ -2654,6 +2679,7 @@ def parse_files(
                 skip_kinds=skip_kinds,
                 progress=callback,
                 max_memory_bytes=ceiling,
+                memory=modes[i],
             )
         finally:
             with lock:

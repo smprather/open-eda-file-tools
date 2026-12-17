@@ -16,6 +16,8 @@ mod dense_ccs;
 mod digest_perf;
 mod gzip_pipe;
 mod input_info;
+mod streaming;
+pub use streaming::STREAM_WINDOW_BYTES;
 mod memory;
 pub use memory::current_rss_bytes as process_rss_bytes;
 #[doc(hidden)]
@@ -30,6 +32,22 @@ pub use input_info::{
 };
 use number_storage::{FloatValues, PackedValues};
 pub use progress::ParseProgress;
+
+/// How a Liberty parse trades speed for memory (issue #55).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// Hold the whole decompressed input (plus the compressed bytes for
+    /// gzip) and parse it in parallel: the fastest.
+    #[default]
+    Fast,
+    /// Stream the input through one fixed window, keeping only the header,
+    /// library-level items and the selected cells: peak memory scales with
+    /// the selection, not the file.
+    Low,
+    /// `Fast` unless a memory ceiling is set and the input's floor
+    /// ([`InputInfo::floor_bytes`]) would not fit under it; then `Low`.
+    Auto,
+}
 use progress::ProgressCursor;
 use wave_storage::{FrozenWaves, WaveView};
 
@@ -1376,6 +1394,7 @@ pub fn parse_file_document_filtered(
         progress,
         true,
         None,
+        MemoryMode::Fast,
     )
 }
 
@@ -1416,6 +1435,28 @@ pub fn parse_file_document_for_binding_with_options(
     progress: Option<&ParseProgress>,
     max_memory_bytes: Option<usize>,
 ) -> Result<Document, ParseLoadError> {
+    parse_file_document_for_binding_with_mode(
+        path,
+        filter,
+        skip_tables,
+        skip_kinds,
+        progress,
+        max_memory_bytes,
+        MemoryMode::Fast,
+    )
+}
+
+/// `parse_file_document_for_binding_with_options` with a [`MemoryMode`].
+#[doc(hidden)]
+pub fn parse_file_document_for_binding_with_mode(
+    path: &str,
+    filter: Option<&CellFilter>,
+    skip_tables: bool,
+    skip_kinds: Option<Vec<String>>,
+    progress: Option<&ParseProgress>,
+    max_memory_bytes: Option<usize>,
+    memory: MemoryMode,
+) -> Result<Document, ParseLoadError> {
     let requested = match skip_kinds.as_deref() {
         Some(kinds) => Some(TableSkip::from_kinds(kinds).map_err(ParseLoadError::SkipKinds)?),
         None => None,
@@ -1425,7 +1466,15 @@ pub fn parse_file_document_for_binding_with_options(
     } else {
         TableLoading::with_skip(requested.unwrap_or_default(), true)
     };
-    parse_file_document_inner(path, filter, tables, progress, true, max_memory_bytes)
+    parse_file_document_inner(
+        path,
+        filter,
+        tables,
+        progress,
+        true,
+        max_memory_bytes,
+        memory,
+    )
 }
 
 const SKIP_KIND_ALIASES: &[&str] = &[
@@ -1684,9 +1733,32 @@ fn parse_file_document_inner(
     progress: Option<&ParseProgress>,
     digest: bool,
     max_memory_bytes: Option<usize>,
+    memory: MemoryMode,
 ) -> Result<Document, ParseLoadError> {
-    let result =
-        parse_file_document_limited(path, filter, tables, progress, digest, max_memory_bytes);
+    let memory = match (memory, max_memory_bytes) {
+        (MemoryMode::Auto, Some(limit)) => {
+            let floor = input_info(Path::new(path))
+                .ok()
+                .and_then(|info| info.floor_bytes());
+            let room = (limit as u64).saturating_sub(process_rss_bytes().unwrap_or(0) as u64);
+            if floor.is_some_and(|floor| floor > room) {
+                MemoryMode::Low
+            } else {
+                MemoryMode::Fast
+            }
+        }
+        (MemoryMode::Auto, None) => MemoryMode::Fast,
+        (mode, _) => mode,
+    };
+    let result = parse_file_document_limited(
+        path,
+        filter,
+        tables,
+        progress,
+        digest,
+        max_memory_bytes,
+        memory,
+    );
     // A large parse (or one stopped at its memory ceiling) frees far more
     // than it keeps: hand that back to the OS instead of leaving it resident.
     let large = std::fs::metadata(path)
@@ -1704,9 +1776,10 @@ fn parse_file_document_limited(
     progress: Option<&ParseProgress>,
     digest: bool,
     max_memory_bytes: Option<usize>,
+    memory: MemoryMode,
 ) -> Result<Document, ParseLoadError> {
     let Some(limit) = max_memory_bytes else {
-        return parse_file_document_unlimited(path, filter, tables, progress, digest);
+        return parse_file_document_unlimited(path, filter, tables, progress, digest, memory);
     };
     let owned_progress;
     let progress = match progress {
@@ -1717,7 +1790,7 @@ fn parse_file_document_limited(
         }
     };
     memory::parse_with_limit(limit, progress, || {
-        parse_file_document_unlimited(path, filter, tables, Some(progress), digest)
+        parse_file_document_unlimited(path, filter, tables, Some(progress), digest, memory)
     })
 }
 
@@ -1727,7 +1800,19 @@ fn parse_file_document_unlimited(
     tables: TableLoading,
     progress: Option<&ParseProgress>,
     digest: bool,
+    memory: MemoryMode,
 ) -> Result<Document, ParseLoadError> {
+    if memory == MemoryMode::Low {
+        let mut document =
+            streaming::parse_streaming(Path::new(path), filter, tables.clone(), progress, digest)?;
+        if tables.compact() {
+            document
+                .share_table_storage(progress)
+                .map_err(ParseLoadError::Parse)?;
+        }
+        document.source_path = Some(path.to_string());
+        return Ok(document);
+    }
     let parallel = crate::threads::budget() > 1;
     let file_path = Path::new(path);
     let loaded = read_file_classified(file_path, progress, digest).map_err(ParseLoadError::Io)?;

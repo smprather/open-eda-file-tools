@@ -850,6 +850,7 @@ def parse_file(
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,
+    memory: Literal["fast", "low", "auto"] = "fast",
 ) -> LibertyDocument: ...
 def parse_files(
     paths: Sequence[str | Path],
@@ -861,6 +862,7 @@ def parse_files(
     max_memory_growth_bytes: int | None = None,
     workers: int | None = None,
     progress: Callable[[Path, int, int], object] | None = None,
+    memory: Literal["fast", "low", "auto"] = "auto",
 ) -> list[LibertyDocument]: ...
 def input_info(path: str | Path) -> InputInfo: ...
 def set_threads(threads: int | None = None) -> None: ...

@@ -282,6 +282,17 @@ Logic-symbol rendering lessons learned:
   `Document` trims on drop when it held the last view of a large document's
   cells (`Shared::is_unique`; clones and documents with live handles skip it).
   `liberty_tools.release_memory()` trims on demand.
+- **`memory="low"` streams and compacts (`core/src/liberty/streaming.rs`).**
+  A top-level scanner with `Lexer::skip_braces` semantics (strings, `#`,
+  `//`, `/* */`, bare-word `\` escapes; a `#` inside a word is not a comment)
+  copies the header, library-level items and selected `cell`/`scaled_cell`
+  groups into a compacted text; unselected groups leave only their
+  newlines. `skip_braces_fast` jumps a group inside the window; the byte
+  state machine carries the one straddling a boundary. After the ordinary
+  slice parse, `cell_spans` map back through `(kept, source)` segments and
+  `source_len`, `source_hash` (streamed `fast_source_hash`) and `digest`
+  describe the full input: low documents must equal fast ones, writer
+  included (`tests/test_liberty_streaming.py`).
 - **`input_info` never parses** (`core/src/liberty/input_info.rs`): plain
   size from `st_size`, BGZF from block ISIZEs (18 + XLEN + 4 bytes read per
   block), gzip from `text_size_from_parts` over the header, trailer and at

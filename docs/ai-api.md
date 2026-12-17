@@ -154,7 +154,13 @@ lt.parse_file(
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,  # ceiling = RSS at the call + this
+    memory: "fast" | "low" | "auto" = "fast",
 ) -> lt.LibertyDocument
+# memory="low": stream through one window (text/8, 1-64 MiB), keep header + library-level
+#   items + selected cells only; identical document (spans, digest, writer); peak follows the
+#   selection (4.5 GB gzip text, 13k cells: 5.39 GB -> 0.34 GB, 5.6 s -> 4.9 s).
+#   Without cells/cell_regex it saves only the gzip compressed buffer.
+# memory="auto": "low" when a ceiling is set and input_info().floor_bytes would not fit it.
 # Pre-parse facts (reads header, trailer, <= 4 MiB; never parses):
 lt.input_info(path) -> lt.InputInfo
 #   .format: "plain" | "gzip" | "bgzf" | "custom"; .file_bytes: int
@@ -165,10 +171,11 @@ lt.input_info(path) -> lt.InputInfo
 # Batch parse under one memory budget; returns documents in path order:
 lt.parse_files(paths, cells=None, *, cell_regex=None, skip_tables=False, skip_kinds=None,
                max_memory_growth_bytes=None, workers=None,
-               progress: Callable[[Path, int, int], object] | None = None) -> list[lt.LibertyDocument]
+               progress: Callable[[Path, int, int], object] | None = None,
+               memory="auto") -> list[lt.LibertyDocument]
 #   largest first; a parse starts while running estimated peaks fit the budget (one always runs);
-#   all share one ceiling (RSS at call + budget); a file whose floor exceeds the budget raises
-#   MemoryError before any parse.
+#   all share one ceiling (RSS at call + budget); a file whose floor exceeds the budget streams
+#   (memory="low") and runs alone, or raises MemoryError before any parse with memory="fast".
 lt.set_threads(threads: int | None = None) -> None  # process-wide native CPU limit (None/0 = all CPUs)
 lt.get_threads() -> int
 lt.release_memory() -> bool  # glibc malloc_trim: hand freed heap back to the OS

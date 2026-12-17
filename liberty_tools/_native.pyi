@@ -26,6 +26,7 @@ def parse_file(
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
     max_memory_growth_bytes: int | None = None,
+    memory: Literal["fast", "low", "auto"] = "fast",
 ) -> Document: ...
 
 @final
