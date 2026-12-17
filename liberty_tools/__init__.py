@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _native
-from ._native import get_threads, release_memory, set_threads
+from ._native import InputInfo, get_threads, release_memory, set_threads
 from .comparison import (
     ArcKey,
     AxisRoleMismatch,
@@ -2434,6 +2434,7 @@ def parse_file(
     skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
+    max_memory_growth_bytes: int | None = None,
 ) -> LibertyDocument:
     """Parse a Liberty file into a :class:`LibertyDocument`.
 
@@ -2488,6 +2489,11 @@ def parse_file(
             supported; other platforms raise ``ValueError`` when a limit is
             requested. The ceiling includes pre-existing process memory and the
             input buffer, not just the returned document.
+        max_memory_growth_bytes: Optional positive ceiling on how much the
+            process RSS may grow during this parse: the ceiling is the RSS
+            when the call starts plus this value. It is what callers can
+            compute from available memory, which leaves the process's own
+            RSS out. With ``max_memory_bytes`` too, the lower ceiling wins.
 
     Examples:
         >>> doc = parse_file("library.lib", cells=["target_cell"])
@@ -2513,8 +2519,169 @@ def parse_file(
             skip_kinds=kind_list,
             progress=progress,
             max_memory_bytes=max_memory_bytes,
+            max_memory_growth_bytes=max_memory_growth_bytes,
         )
     )
+
+
+def input_info(path: str | Path) -> InputInfo:
+    """Describe a Liberty input without parsing it.
+
+    Reads only the header, the trailer and a few MiB at most: the format
+    (``plain``, ``gzip``, ``bgzf`` or ``custom``), ``file_bytes``, the
+    decompressed ``text_bytes`` (``None`` when the input does not record it)
+    and whether that size is exact. Gzip records the size mod 2^32; past
+    4 GiB the ratio of the stream's start picks the multiple
+    (``text_bytes_exact`` is then ``False``).
+
+    ``floor_bytes`` is what any parse holds whatever it selects: the whole
+    text, plus the compressed bytes for gzip. ``estimated_peak_bytes()`` is
+    an upper estimate of what a parse adds: the floor plus 2.5x the text with
+    tables, or 1.0x with ``skip_tables=True``. Cell selection and
+    ``skip_kinds`` lower the real peak toward the floor.
+    """
+    return _native.input_info(str(path))
+
+
+def _process_rss() -> int | None:
+    try:
+        text = Path("/proc/self/status").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    return None
+
+
+def parse_files(
+    paths: Sequence[str | Path],
+    cells: Sequence[str] | None = None,
+    *,
+    cell_regex: str | None = None,
+    skip_tables: bool = False,
+    skip_kinds: Collection[str] | None = None,
+    max_memory_growth_bytes: int | None = None,
+    workers: int | None = None,
+    progress: Callable[[Path, int, int], object] | None = None,
+) -> list[LibertyDocument]:
+    """Parse several Liberty files under one memory budget, in path order.
+
+    The library schedules the batch itself instead of the caller sizing a
+    pool from estimates. :func:`input_info` gives each file's decompressed
+    size, floor and estimated peak; the largest files start first, and a
+    parse starts only while the estimated peaks running fit in
+    ``max_memory_growth_bytes`` (one parse always runs). Every parse shares
+    one process ceiling, the RSS at the call plus the budget, so a wrong
+    estimate ends as ``MemoryError``, not an OOM abort.
+
+    A file whose floor (its whole text, plus the compressed bytes for gzip,
+    held whatever ``cells`` / ``cell_regex`` select) exceeds the budget is
+    refused with ``MemoryError`` before any parse starts.
+
+    Args:
+        paths: Liberty files; the result keeps their order.
+        cells, cell_regex, skip_tables, skip_kinds: As for :func:`parse_file`.
+        max_memory_growth_bytes: How much the process may grow while the
+            batch runs. ``None`` parses without a memory limit, up to
+            ``workers`` files at once.
+        workers: Most files parsed at once (default: one per CPU, at most the
+            number of files). Each parse also uses the native thread pool.
+        progress: Optional ``progress(path, done, total)`` callback per file,
+            with the units of :func:`parse_file`'s callback.
+
+    Raises:
+        MemoryError: a file cannot fit, or a parse crossed the ceiling.
+    """
+    import os
+    import threading
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    files = [Path(p) for p in paths]
+    if not files:
+        return []
+    limit = workers if workers and workers > 0 else (os.cpu_count() or 1)
+    limit = max(1, min(limit, len(files)))
+    if max_memory_growth_bytes is not None and max_memory_growth_bytes <= 0:
+        raise ValueError("max_memory_growth_bytes must be a positive integer")
+    budget = max_memory_growth_bytes
+    ceiling: int | None = None
+    costs = [0] * len(files)
+    if budget is not None:
+        held = _process_rss()
+        if held is None:
+            raise ValueError("max_memory_growth_bytes requires Linux /proc/self/status")
+        ceiling = held + budget
+        blocked = []
+        for i, path in enumerate(files):
+            info = input_info(path)
+            floor = info.floor_bytes
+            if floor is not None and floor > budget:
+                blocked.append(f"{path} (at least {floor} bytes)")
+            peak = info.estimated_peak_bytes(skip_tables)
+            costs[i] = min(budget, peak if peak is not None else budget)
+        if blocked:
+            raise MemoryError(
+                "Liberty files cannot fit the memory budget of "
+                f"{budget} bytes whatever cells they select: {'; '.join(blocked)}"
+            )
+    order = sorted(range(len(files)), key=lambda i: costs[i], reverse=True)
+    results: list[LibertyDocument | None] = [None] * len(files)
+    lock = threading.Condition()
+    state = {"reserved": 0, "running": 0}
+    failure: list[BaseException] = []
+
+    def admit(i: int) -> bool:
+        if budget is None:
+            return state["running"] < limit
+        return state["running"] == 0 or (
+            state["running"] < limit and state["reserved"] + costs[i] <= budget
+        )
+
+    def run(i: int) -> None:
+        path = files[i]
+        callback = None
+        if progress is not None:
+
+            def callback(done: int, total: int) -> object:
+                return progress(path, done, total)
+        try:
+            results[i] = parse_file(
+                path,
+                cells,
+                cell_regex=cell_regex,
+                skip_tables=skip_tables,
+                skip_kinds=skip_kinds,
+                progress=callback,
+                max_memory_bytes=ceiling,
+            )
+        finally:
+            with lock:
+                state["reserved"] -= costs[i]
+                state["running"] -= 1
+                lock.notify_all()
+
+    futures: list[Future[None]] = []
+    with ThreadPoolExecutor(max_workers=limit) as pool:
+        for i in order:
+            with lock:
+                lock.wait_for(lambda: admit(i) or _any_failed(futures))
+                if _any_failed(futures):
+                    break
+                state["reserved"] += costs[i]
+                state["running"] += 1
+            futures.append(pool.submit(run, i))
+        for future in futures:
+            error = future.exception()
+            if error is not None and not failure:
+                failure.append(error)
+    if failure:
+        raise failure[0]
+    return [doc for doc in results if doc is not None]
+
+
+def _any_failed(futures: Sequence[Any]) -> bool:
+    return any(f.done() and f.exception() is not None for f in futures)
 
 
 __all__ = [
@@ -2559,7 +2726,10 @@ __all__ = [
     "WaveformMismatch",
     "compare",
     "get_threads",
+    "InputInfo",
+    "input_info",
     "parse_file",
+    "parse_files",
     "release_memory",
     "set_threads",
 ]

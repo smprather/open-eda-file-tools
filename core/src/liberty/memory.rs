@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use super::{ParseLoadError, ParseProgress};
 
-/// Current process resident set size in bytes.
-pub(super) fn current_rss_bytes() -> Option<usize> {
+/// Current process resident set size in bytes (Linux `VmRSS`), `None`
+/// where it cannot be read.
+pub fn current_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;

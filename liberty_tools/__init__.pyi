@@ -9,6 +9,7 @@ from typing import Any, Literal
 # that `liberty_tools.compare` stays the *function* and the module stays
 # importable as `liberty_tools.comparison`. Re-exporting (instead of
 # redeclaring) keeps one nominal type per class.
+from ._native import InputInfo as InputInfo
 from .comparison import (
     ArcKey as ArcKey,
     AxisRoleMismatch as AxisRoleMismatch,
@@ -848,7 +849,20 @@ def parse_file(
     skip_kinds: Collection[str] | None = None,
     progress: Callable[[int, int], object] | None = None,
     max_memory_bytes: int | None = None,
+    max_memory_growth_bytes: int | None = None,
 ) -> LibertyDocument: ...
+def parse_files(
+    paths: Sequence[str | Path],
+    cells: Sequence[str] | None = None,
+    *,
+    cell_regex: str | None = None,
+    skip_tables: bool = False,
+    skip_kinds: Collection[str] | None = None,
+    max_memory_growth_bytes: int | None = None,
+    workers: int | None = None,
+    progress: Callable[[Path, int, int], object] | None = None,
+) -> list[LibertyDocument]: ...
+def input_info(path: str | Path) -> InputInfo: ...
 def set_threads(threads: int | None = None) -> None: ...
 def get_threads() -> int: ...
 def release_memory() -> bool: ...

@@ -3239,7 +3239,8 @@ impl TimingTable {
     }
 }
 #[pyfunction]
-#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None))]
+#[pyo3(signature = (path, cells=None, skip_tables=false, *, cell_regex=None, skip_kinds=None, progress=None, max_memory_bytes=None, max_memory_growth_bytes=None))]
+#[allow(clippy::too_many_arguments)]
 fn parse_file(
     py: Python<'_>,
     path: &str,
@@ -3249,17 +3250,37 @@ fn parse_file(
     skip_kinds: Option<Vec<String>>,
     progress: Option<Py<PyAny>>,
     max_memory_bytes: Option<i64>,
+    max_memory_growth_bytes: Option<i64>,
 ) -> PyResult<Document> {
-    let max_memory_bytes = match max_memory_bytes {
-        Some(value) if value <= 0 => {
-            return Err(PyValueError::new_err(
-                "max_memory_bytes must be a positive integer",
-            ));
+    let positive = |name: &str, value: Option<i64>| -> PyResult<Option<usize>> {
+        match value {
+            Some(value) if value <= 0 => Err(PyValueError::new_err(format!(
+                "{name} must be a positive integer"
+            ))),
+            Some(value) => Ok(Some(usize::try_from(value).map_err(|_| {
+                PyValueError::new_err(format!("{name} is too large for this platform"))
+            })?)),
+            None => Ok(None),
         }
-        Some(value) => Some(usize::try_from(value).map_err(|_| {
-            PyValueError::new_err("max_memory_bytes is too large for this platform")
-        })?),
+    };
+    let max_memory_bytes = positive("max_memory_bytes", max_memory_bytes)?;
+    // A growth limit is relative to the RSS now: what callers can compute
+    // from MemAvailable or cgroup headroom, which leave this process out.
+    let growth_ceiling = match positive("max_memory_growth_bytes", max_memory_growth_bytes)? {
+        Some(growth) => Some(
+            liberty::process_rss_bytes()
+                .ok_or_else(|| {
+                    PyValueError::new_err(
+                        "max_memory_growth_bytes requires Linux /proc/self/status",
+                    )
+                })?
+                .saturating_add(growth),
+        ),
         None => None,
+    };
+    let max_memory_bytes = match (max_memory_bytes, growth_ceiling) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     };
     if cells.is_some() && cell_regex.is_some() {
         return Err(PyValueError::new_err(
@@ -3435,6 +3456,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LeakagePower>()?;
     m.add_class::<PgPin>()?;
     m.add_function(wrap_pyfunction!(parse_file, m)?)?;
+    m.add_function(wrap_pyfunction!(py_input_info, m)?)?;
+    m.add_class::<PyInputInfo>()?;
     m.add_function(wrap_pyfunction!(_sequential_flags, m)?)?;
     m.add_function(wrap_pyfunction!(tokenize, m)?)?;
     m.add_function(wrap_pyfunction!(tokenize_str, m)?)?;
@@ -3849,6 +3872,64 @@ impl LibraryIndex {
     fn power_supply(&self) -> Option<PowerSupply> {
         self.inner.power_supply().map(PowerSupply::from)
     }
+}
+
+/// What a Liberty input is and what parsing it costs, known before parsing.
+#[pyclass(name = "InputInfo", frozen)]
+struct PyInputInfo {
+    inner: liberty::InputInfo,
+}
+
+#[pymethods]
+impl PyInputInfo {
+    /// `plain`, `gzip`, `bgzf` or `custom`.
+    #[getter]
+    fn format(&self) -> &'static str {
+        self.inner.format.as_str()
+    }
+    #[getter]
+    fn file_bytes(&self) -> u64 {
+        self.inner.file_bytes
+    }
+    #[getter]
+    fn text_bytes(&self) -> Option<u64> {
+        self.inner.text_bytes
+    }
+    #[getter]
+    fn text_bytes_exact(&self) -> bool {
+        self.inner.text_bytes_exact
+    }
+    #[getter]
+    fn floor_bytes(&self) -> Option<u64> {
+        self.inner.floor_bytes()
+    }
+    #[pyo3(signature = (skip_tables = false))]
+    fn estimated_peak_bytes(&self, skip_tables: bool) -> Option<u64> {
+        self.inner.estimated_peak_bytes(skip_tables)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "InputInfo(format={:?}, file_bytes={}, text_bytes={}, text_bytes_exact={})",
+            self.inner.format.as_str(),
+            self.inner.file_bytes,
+            self.inner
+                .text_bytes
+                .map_or_else(|| "None".to_string(), |n| n.to_string()),
+            if self.inner.text_bytes_exact {
+                "True"
+            } else {
+                "False"
+            },
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "input_info")]
+fn py_input_info(py: Python<'_>, path: &str) -> PyResult<PyInputInfo> {
+    let path = std::path::PathBuf::from(path);
+    let inner = py.detach(move || liberty::input_info(&path))?;
+    Ok(PyInputInfo { inner })
 }
 
 impl Drop for Document {
