@@ -168,9 +168,11 @@ spice-tools instances cells.cdl --subckt inv      # one subcircuit's instances
 
 Structural placeholder scope: title, dialect, subcircuits, instances, and
 directives only — no hierarchy, includes, expressions, or connectivity. The
-grammar is the `spice-netlist-syntax` crate this repository maintains in
-tree at `crates/spice-netlist-syntax` and depends on by path, so SPICE
-builds need no crates.io index.
+grammar is the canonical `spice-netlist-syntax` crate maintained in tree at
+`crates/spice-netlist-syntax` and shared by path with both `core` and the
+in-tree `spice-netlist-ls/` formatter/linter/LSP (`spicefmt`,
+`spice-netlist-ls`, released separately and not bundled in the Python wheel),
+so SPICE builds need no crates.io index.
 
 ### Waveform (nutmeg) files
 

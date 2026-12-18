@@ -50,7 +50,7 @@ The repo is a Cargo workspace with three crates:
 
 | Crate | Manifest | Kind | Depends on |
 | --- | --- | --- | --- |
-| `spice-netlist-syntax` | `crates/spice-netlist-syntax/Cargo.toml` | `rlib` | std only; local path crate, **not** in `vendor/cargo` |
+| `spice-netlist-syntax` | `crates/spice-netlist-syntax/Cargo.toml` | `rlib` | std only; canonical local path crate, **not** in `vendor/cargo` (shared with `spice-netlist-ls/`) |
 | `open-eda-file-tools-core` | `core/Cargo.toml` | `rlib` | flate2 (zlib-rs), memchr, rayon, hashbrown, quine-mc_cluskey, `spice-netlist-syntax` by path — **no pyo3, no Arrow/Parquet, no C toolchain** |
 | `open-eda-file-tools-native` | `Cargo.toml` (root) | `cdylib` `_native` | core + pyo3, arrow, parquet (zstd → zstd-sys → a C compiler) |
 
@@ -64,6 +64,34 @@ this repository (the `../crates/spice-netlist-syntax` path dependency
 resolves inside the same checkout) and `cargo vendor` its
 (already-minimal) registry tree; the C compiler requirement applies
 only to the wheel/Parquet path.
+
+### Federated offline crate: `spice-netlist-ls/`
+
+`spice-netlist-ls/` (`spicefmt` + `spice-netlist-ls` LSP) is a standalone Cargo
+workspace excluded from the root workspace, wheel, sdist, `ruff`, `ty`, and
+Docker build context. It path-depends on `../crates/spice-netlist-syntax` and
+keeps its own `Cargo.lock` and vendored crates in
+`spice-netlist-ls/vendor/cargo/`.
+
+Because Cargo inherits `[source.crates-io] replace-with = "vendored-sources"`
+from the root `.cargo/config.toml` and cannot unset it in a subdirectory,
+`spice-netlist-ls/.cargo/config.toml` redirects `vendored-sources` to
+`vendor/cargo`. **Always invoke Cargo for the LS from inside
+`spice-netlist-ls/`** (not `--manifest-path spice-netlist-ls/Cargo.toml` from
+the repo root):
+
+```bash
+python3 scripts/check_vendored_crates.py spice-netlist-ls/vendor/cargo
+cd spice-netlist-ls
+CARGO_NET_OFFLINE=true cargo build --release --offline --locked
+CARGO_NET_OFFLINE=true cargo test --offline --locked
+```
+
+When adding or updating a Rust dependency in `spice-netlist-ls/Cargo.toml` on a
+machine with crates.io access, temporarily move the **root** `.cargo/config.toml`
+aside (same procedure as above), run `cargo vendor vendor/cargo` inside
+`spice-netlist-ls/`, restore the root config, and re-run
+`python3 scripts/check_vendored_crates.py spice-netlist-ls/vendor/cargo`.
 
 ### What is vendored and what the environment supplies
 

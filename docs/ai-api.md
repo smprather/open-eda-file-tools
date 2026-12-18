@@ -48,6 +48,7 @@ framing. Parse filters and thread counts leave these values unchanged.
 | Limit CPU use of the native readers | `liberty_tools.set_threads(n)` / `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
 | Inspect SPICE netlist structure (title, subckts, instances) | `spice_tools.parse(path, dialect="auto")` / `spice-tools summary|subckts|instances FILE` | Structural placeholder only: no hierarchy, includes, expressions, or connectivity | `SpiceFile` / TSV |
+| Format, lint, or run LSP on SPICE netlists | `spicefmt` / `spice-netlist-ls` (in `spice-netlist-ls/`) | Separate offline crate and binary/PyPI release; **not** in the `open-eda-file-tools` wheel | Formatted `.sp` / diagnostics / LSP stdio |
 | Read nutmeg simulation output and measure series | `waveform_tools.parse(path)` / `waveform-tools summary|variables|measure FILE` | `series.event(threshold, direction="cross", start=, stop=)`; no event raises `NoEventError` (a `LookupError`), other failures `ValueError` | `NutmegFile` / key-value lines |
 
 ---
@@ -1026,9 +1027,12 @@ for net in pex.nets:
 Structural placeholder only: title, dialect, subcircuits/ports/default
 params, top-level instances, and directives. No hierarchy, `.include`
 following, expression evaluation, connectivity, linting, or formatting.
-The grammar lives in `crates/spice-netlist-syntax`, a local path crate
-maintained in this repository, so SPICE builds need no crates.io index.
-All other crates come from `vendor/cargo`.
+The grammar lives in `crates/spice-netlist-syntax`, the canonical path crate
+maintained in this repository and shared with `spice-netlist-ls/` (the
+federated formatter/linter/LSP crate, released separately via
+`spice-netlist-ls-v*` tags and not bundled in the root wheel). SPICE builds
+need no crates.io index; root crates come from `vendor/cargo` and LS crates
+come from `spice-netlist-ls/vendor/cargo`.
 
 ```python
 import spice_tools

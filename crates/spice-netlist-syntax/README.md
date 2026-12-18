@@ -5,21 +5,21 @@ circuit-simulation netlist format (HSPICE, ngspice, Spectre-SPICE, and
 LTspice dialects). Not the Spice programming language, and not the SPICE
 display protocol.
 
-This is the std-only syntax layer extracted from
-[`spice-netlist-ls`](https://github.com/smprather/spice-netlist-ls):
+This is the std-only syntax layer extracted from `spice-netlist-ls`
+(now in-tree at `spice-netlist-ls/`):
 tokenizing, line continuations, comments, dialect detection, and
 statement parsing into a small IR (`File`/`Stmt`/`Subckt`/`Instance`/
 `Directive`/`Param`). No simulation, expression evaluation, or
 formatting lives here.
 
-## Local stash
+## Canonical source
 
-This copy lives in `crates/spice-netlist-syntax` in the
-`open-eda-file-tools` repository and is maintained there. `core` depends
-on it by path, so building SPICE support needs no crates.io index or
-download. The crates.io publication of the same crate remains the
-upstream consumed by `spice-netlist-ls`; fixes made here are not
-automatically published there.
+`crates/spice-netlist-syntax` in `open-eda-file-tools` is the canonical copy.
+Both `core` (root workspace) and `spice-netlist-ls/` (federated standalone
+workspace) depend on it by path, so grammar fixes take effect in both consumers
+immediately and require no crates.io index or download. The crates.io `0.1.0`
+release and the archived `smprather/spice-netlist-syntax` repository are
+historical snapshots.
 
 ## Use
 
@@ -35,7 +35,7 @@ let text = "demo\nR1 a b 1k\n";
 let file = parse_str(text, get_dialect(detect_dialect(text)));
 ```
 
-Consumers: `spice-netlist-ls` (formatter/language server) and
+Consumers: `spice-netlist-ls` (`spice-netlist-ls/`, formatter/linter/LSP) and
 `open-eda-file-tools` (structural reader, `core::spice`).
 
 ## License

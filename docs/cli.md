@@ -13,6 +13,7 @@ package and version:
 | `sdc-tools` | Extract SDC clocks via a sandboxed Tcl >= 8.6 interpreter and trace clock-tree cells through DEF connectivity. |
 | `pex-tools` | Summarize SPEF/DSPF parasitics, compute capacitance histograms, and rank nets by capacitance. |
 | `spice-tools` | Print structural SPICE netlist summaries: subcircuits, ports, params, and instances (placeholder scope). |
+| `spicefmt` / `spice-netlist-ls` | Format, lint, and serve LSP for SPICE netlists. Separate offline crate and binary/PyPI release in `spice-netlist-ls/`; **not** installed by the `open-eda-file-tools` wheel. |
 | `waveform-tools` | Summarize nutmeg simulation output, list its variables, and measure series (value at a position, threshold crossings, extrema). |
 
 Every command supports `-h` / `--help` and `--version`.
@@ -219,6 +220,17 @@ connectivity). See [`docs/spice.md`](spice.md).
 - `subckts` prints TSV `name`, `ports`, `params`, `instances`, `directives`, `line`; lists within a column are comma-joined.
 - `instances` prints TSV `subckt`, `name`, `type`, `nodes`, `model_or_value`, `params`, `line` for top-level instances, or one subcircuit's body with `--subckt NAME` (case-insensitive).
 - Default dialect is `auto` (detected). The first content statement is the title unless its first line starts with `.`, `*`, `//`, `+`, or `simulator lang`; `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped (unterminated block is an error); a top-level `.end` stops the file. Parse errors, a missing `--subckt`, and unwritable `--output` paths exit 1 with a one-line `Error:` message, no traceback.
+
+### `spicefmt` / `spice-netlist-ls` (separate release in `spice-netlist-ls/`)
+
+The opinionated SPICE formatter/linter (`spicefmt`) and language server
+(`spice-netlist-ls`) live in the federated standalone crate at
+`spice-netlist-ls/` and share `crates/spice-netlist-syntax` by path. They are
+released separately via `spice-netlist-ls-v*` tags (GitHub Releases tarballs
+and the `spice-netlist-ls` PyPI wrapper) and are **not** bundled in the
+`open-eda-file-tools` wheel. Build from source offline/semi-online with
+`cd spice-netlist-ls && cargo build --release --offline --locked`. See
+[`spice-netlist-ls/README.md`](../spice-netlist-ls/README.md).
 
 ---
 

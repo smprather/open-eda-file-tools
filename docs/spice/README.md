@@ -16,15 +16,17 @@ included.
 ## The parser used
 
 The grammar this reader consumes is `crates/spice-netlist-syntax`, the
-local copy this repository maintains and depends on by path, extracted
-from [`spice-netlist-ls`](https://github.com/smprather/spice-netlist-ls)
-(MIT, same author) and originally published on crates.io as `0.1.0`:
+canonical copy maintained in this repository (originally extracted from
+`spice-netlist-ls`, MIT, same author; now shared in-tree with
+`spice-netlist-ls/`):
 tokenizing, continuations, comments, dialect detection, and statement
-parsing. A path dependency means SPICE builds need no crates.io index
-or download, which matters on deployment machines with no index
-access. Every other crate still comes from `vendor/cargo`. There is no
-SPICE grammar under `core/src` — `core/src/spice.rs` maps the local
+parsing. Both `core` and `spice-netlist-ls/` depend on it by path, so SPICE
+builds need no crates.io index or download, which matters on offline and
+semi-online (crates.io-blocked) machines. Every other crate comes from
+`vendor/cargo` (root) or `spice-netlist-ls/vendor/cargo` (LS). There is no
+SPICE grammar under `core/src` — `core/src/spice.rs` maps the canonical
 parser's statement tree onto the placeholder model described in
 [`../spice.md`](../spice.md). Grammar fixes belong in
-`crates/spice-netlist-syntax`; they are not automatically upstream in
-the crates.io publication or in `spice-netlist-ls`.
+`crates/spice-netlist-syntax` and immediately serve both `core` and
+`spice-netlist-ls/`. The old crates.io `0.1.0` publication is a historical
+snapshot.

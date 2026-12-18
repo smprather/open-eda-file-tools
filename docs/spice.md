@@ -8,14 +8,13 @@ slice — enough to answer "what subcircuits and instances are in this
 file?" and no more.
 
 Tokenizing, continuations, comments, and dialect detection live in the
-[`spice-netlist-syntax`](https://github.com/smprather/spice-netlist-ls)
-crate (extracted from the `spice-netlist-ls` formatter/language server,
-same author, MIT), which this repository now maintains in tree at
-`crates/spice-netlist-syntax`. `core` depends on it by path, not from
-crates.io, so SPICE builds need no registry index. Every other crate
-still comes from `vendor/cargo`. `core/src/spice.rs` only maps the
-parser's statement tree onto owned records, and the pyo3 layer in
-`src/spice.rs` only exposes that model.
+canonical `spice-netlist-syntax` crate at `crates/spice-netlist-syntax`
+(shared with the in-tree `spice-netlist-ls/` formatter, linter, and language
+server — same author, MIT). Both `core` and `spice-netlist-ls/` depend on it
+by path, not from crates.io, so SPICE builds need no registry index. Every
+other crate comes from `vendor/cargo` (root) or `spice-netlist-ls/vendor/cargo`
+(LS). `core/src/spice.rs` only maps the parser's statement tree onto owned
+records, and the pyo3 layer in `src/spice.rs` only exposes that model.
 
 ## Python API
 

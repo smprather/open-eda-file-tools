@@ -16,7 +16,8 @@ libraries and command-line tools under the `open-eda-file-tools` umbrella:
 - `pex_tools` — SPEF/DSPF parasitic parser (`pex-tools`), parallel net-block
   parsing with a streaming low-memory mode.
 - `spice_tools` — structural SPICE netlist reader (`spice-tools`), placeholder
-  scope over the local `crates/spice-netlist-syntax` grammar crate.
+  scope over the canonical `crates/spice-netlist-syntax` grammar crate (shared
+  by path with the federated `spice-netlist-ls/` formatter/linter/LSP).
 - `waveform_tools` — waveform file readers (`waveform-tools`); starts with
   nutmeg (ngspice raw) output and series measurements. Future formats join
   as sibling readers with their own storage.
@@ -36,7 +37,8 @@ core/src/pex.rs             SPEF/DSPF parser, summaries, and per-net RC data
 core/src/spice.rs           SPICE structural model over `spice-netlist-syntax` (no grammar here)
 core/src/nutmeg.rs          Nutmeg (ngspice raw) parser and analog series measurements
 core/src/threads.rs         Process-wide CPU limit (`set_threads`)
-crates/spice-netlist-syntax/  Local SPICE grammar crate (path dependency; our stash, see SPICE section)
+crates/spice-netlist-syntax/  Canonical SPICE grammar crate (path dep for both `core` and `spice-netlist-ls/`)
+spice-netlist-ls/             Federated offline SPICE formatter/linter/LSP (own workspace, lockfile, vendor/cargo)
 src/                        The `_native` cdylib (pyo3 shell over core):
 src/lib.rs                  Liberty pyclasses/pyfunctions + pymodule registration
 src/def.rs                  DEF pyclasses/pyfunctions + the Arrow/Parquet writer
@@ -698,8 +700,10 @@ docs/pex/              format notes; MIT Parser-SPEF docs; `local/` is gitignore
 ```
 core/src/spice.rs    structural model over `spice-netlist-syntax` (title, dialect,
                      subckts/ports/params, instances, directives)
-crates/spice-netlist-syntax/  SPICE grammar (tokenizer, parser, IR, dialect
-                     detection); local path crate, maintained in-tree
+crates/spice-netlist-syntax/  Canonical SPICE grammar (tokenizer, parser, IR, dialect
+                     detection); path crate shared by `core` and `spice-netlist-ls/`
+spice-netlist-ls/    Federated standalone offline crate (`spicefmt` + LSP);
+                     own workspace, `Cargo.lock`, `vendor/cargo`, version, release train
 src/spice.rs         SPICE pyclasses and pyfunctions
 spice_tools/         Python wrapper and `spice-tools` CLI
 docs/spice/          reference notes (sources referenced, not copied)
@@ -707,18 +711,22 @@ docs/spice/          reference notes (sources referenced, not copied)
 
 ### Key behaviors to preserve
 
-- **SPICE grammar lives in our own stash.** Tokenizing, continuations,
+- **SPICE grammar has one canonical copy.** Tokenizing, continuations,
   comments, dialect detection, and statement parsing live in
   `crates/spice-netlist-syntax` (extracted from `spice-netlist-ls`, MIT;
   originally published on crates.io as `0.1.0` by the same author).
-  `core` depends on it by path, never by registry version, so SPICE
-  builds need no crates.io index or download — deployment machines may
-  have no index access at all. Every other crate stays vendored under
-  `vendor/cargo` via `.cargo/config.toml`. `core` only maps the local
-  crate's statement tree, so grammar fixes go in
-  `crates/spice-netlist-syntax`, not `core/src/spice.rs`. Fixes made
-  here are not automatically in the crates.io publication or in
-  `spice-netlist-ls`.
+  Both `core` and `spice-netlist-ls/` depend on it by path, never by
+  registry version, so SPICE builds need no crates.io index or download.
+  Grammar fixes go in `crates/spice-netlist-syntax` (not `core/src/spice.rs`)
+  and serve both consumers immediately; `crates/spice-netlist-syntax` changes
+  also trigger the LS test suite in `scripts/test_changed.py`.
+- **`spice-netlist-ls/` stays isolated from the root package.** It is its own
+  Cargo workspace with `spice-netlist-ls/vendor/cargo/` (redirected via
+  `spice-netlist-ls/.cargo/config.toml`). Always run Cargo for it with
+  `cwd = spice-netlist-ls/`, never `--manifest-path` from the root. It must
+  stay excluded from root `Cargo.toml`, `Cargo.lock`, `vendor/cargo`, wheel,
+  sdist (`[tool.maturin] exclude`), `ruff`, `ty`, and `.dockerignore`.
+  Releases use `spice-netlist-ls-v*` tags (disjoint from root `vYYYY.M.P`).
 - **Placeholder scope only:** title, dialect, subckts/ports/default
   params, top-level instances, directives. No hierarchy resolution,
   `.include` following, expression evaluation, connectivity, linting,
