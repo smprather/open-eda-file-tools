@@ -23,11 +23,12 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 VENDOR_DIR = REPO_DIR / "vendor" / "cargo"
 
 
-def tracked_vendor_files() -> set[str] | None:
-    """Paths under vendor/cargo tracked by git, or None outside a checkout."""
+def tracked_vendor_files(vendor_dir: Path) -> set[str] | None:
+    """Paths under vendor_dir tracked by git, or None outside a checkout."""
+    rel = vendor_dir.relative_to(REPO_DIR).as_posix()
     try:
         result = subprocess.run(
-            ["git", "-C", str(REPO_DIR), "ls-files", "-z", "--", "vendor/cargo"],
+            ["git", "-C", str(REPO_DIR), "ls-files", "-z", "--", rel],
             capture_output=True,
             check=True,
         )
@@ -36,13 +37,21 @@ def tracked_vendor_files() -> set[str] | None:
     return {entry.decode() for entry in result.stdout.split(b"\0") if entry}
 
 
-def main() -> int:
-    manifests = sorted(VENDOR_DIR.glob("*/.cargo-checksum.json"))
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) > 1:
+        print(f"usage: {sys.argv[0]} [VENDOR_DIR]", file=sys.stderr)
+        return 2
+    vendor_dir = Path(args[0]) if args else VENDOR_DIR
+    if not vendor_dir.is_absolute():
+        vendor_dir = REPO_DIR / vendor_dir
+    vendor_dir = vendor_dir.resolve()
+    manifests = sorted(vendor_dir.glob("*/.cargo-checksum.json"))
     if not manifests:
-        print(f"no vendored crates found under {VENDOR_DIR}", file=sys.stderr)
+        print(f"no vendored crates found under {vendor_dir}", file=sys.stderr)
         return 1
 
-    tracked = tracked_vendor_files()
+    tracked = tracked_vendor_files(vendor_dir)
     if tracked is None:
         print(
             "note: not a git checkout; skipping the tracked-file check",

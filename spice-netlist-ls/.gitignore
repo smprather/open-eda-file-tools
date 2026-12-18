@@ -27,3 +27,8 @@ manuals/
 
 # bundled binaries for the python wheel (build artifacts, not source)
 /src/spice_netlist_ls/bin/
+
+# Vendored crate trees are committed build inputs. Re-include everything under
+# vendor/cargo/ so unanchored rules above (debug, target, …) cannot silently
+# drop files that `cargo vendor` produced.
+!vendor/cargo/**

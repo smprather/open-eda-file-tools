@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "spice-netlist-ls"
 version = "2026.8.0"
@@ -5,7 +7,6 @@ edition = "2024"
 description = "Highly opinionated SPICE formatter and language server — HSPICE golden reference, dialect-extensible"
 license = "MIT"
 repository = "https://github.com/smprather/spice-netlist-ls"
-homepage = "https://github.com/smprather/spice-netlist-ls"
 documentation = "https://github.com/smprather/spice-netlist-ls"
 keywords = ["spice", "hspice", "netlist", "formatter", "linter", "lsp", "spectre", "ngspice", "ltspice"]
 categories = ["command-line-utilities", "parser-implementations"]
@@ -49,7 +50,7 @@ tap = "smprather/homebrew-spicefmt"
 bin-aliases = { spicefmt = [], spice-netlist-ls = [] }
 
 [dependencies]
-spice-netlist-syntax = "0.1.0"
+spice-netlist-syntax = { version = "0.1.0", path = "../crates/spice-netlist-syntax" }
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 lsp-types = "0.97"
