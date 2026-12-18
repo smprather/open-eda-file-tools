@@ -65,3 +65,25 @@ jobs:
 
       - name: Type check
         run: uv run --no-sync ty check
+
+  spice-netlist-ls:
+    runs-on: ubuntu-latest
+    env:
+      # Crate sources come from spice-netlist-ls/vendor/cargo.
+      CARGO_NET_OFFLINE: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify spice-netlist-ls/vendor/cargo matches its checksum manifests
+        run: python3 scripts/check_vendored_crates.py spice-netlist-ls/vendor/cargo
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spice-netlist-ls
+          key: spice-netlist-ls
+
+      - name: Test spice-netlist-ls
+        working-directory: spice-netlist-ls
+        run: cargo test --offline --locked

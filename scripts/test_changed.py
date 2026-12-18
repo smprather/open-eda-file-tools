@@ -29,6 +29,12 @@ SUITES = {
         (),
         ("spice_api",),
     ),
+    "spicefmt": (
+        ("spice-netlist-ls/*",),
+        (),
+        (),
+        (),
+    ),
     "def": (
         ("def_tools/*", "core/src/def.rs", "core/src/def/*", "src/def.rs", "core/src/connectivity.rs"),
         ("test_def_*.py", "test_*instances.py", "test_net_shapes_routes.py", "test_real_world_def.py"),
@@ -66,6 +72,12 @@ def run(*command: str) -> None:
     subprocess.run(command, check=True)
 
 
+def run_spicefmt() -> None:
+    command = ("cargo", "test", "--offline", "--locked")
+    print(f"+ (cd spice-netlist-ls && {' '.join(command)})", flush=True)
+    subprocess.run(command, cwd="spice-netlist-ls", check=True)
+
+
 def main(base: str) -> None:
     changed = subprocess.check_output(
         ["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"],
@@ -85,6 +97,7 @@ def main(base: str) -> None:
     }
     unit_filters = set()
     cargo = ("cargo", "test", "--offline", "--locked")
+    spicefmt_needed = False
     for name, (sources, python, unit, integration) in SUITES.items():
         if not any(matches(path, sources) for path in changed):
             continue
@@ -92,8 +105,13 @@ def main(base: str) -> None:
             pytest_paths.update(str(path) for path in Path("tests").glob(pattern))
         unit_filters.update(unit)
         rust_tests.update(integration)
+        if name == "spicefmt":
+            spicefmt_needed = True
         if name == "spice" and any(path.startswith("crates/spice-netlist-syntax/") for path in changed):
             run(*cargo, "-p", "spice-netlist-syntax")
+            spicefmt_needed = True
+    if spicefmt_needed:
+        run_spicefmt()
 
     if liberty:
         # Liberty parser benchmarks run locally. Scoped CI exercises the
