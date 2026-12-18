@@ -6,8 +6,8 @@ version = "2026.8.0"
 edition = "2024"
 description = "Highly opinionated SPICE formatter and language server — HSPICE golden reference, dialect-extensible"
 license = "MIT"
-repository = "https://github.com/smprather/spice-netlist-ls"
-documentation = "https://github.com/smprather/spice-netlist-ls"
+repository = "https://github.com/smprather/open-eda-file-tools"
+documentation = "https://github.com/smprather/open-eda-file-tools"
 keywords = ["spice", "hspice", "netlist", "formatter", "linter", "lsp", "spectre", "ngspice", "ltspice"]
 categories = ["command-line-utilities", "parser-implementations"]
 

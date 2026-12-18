@@ -1,5 +1,7 @@
 # Plan: per-section dialect switching for `.scs` files (`simulator lang=…`)
 
+> **Moved (2026-12-18):** Imported from `smprather/spice-netlist-ls` into `open-eda-file-tools/spice-netlist-ls/`. Historical references below to the standalone repo are retained as written.
+
 > **Status (2026-08-26): Implemented and shipped in `v0.3.0` (`7aacd59`) – `src/segments.rs`, `src/formatter.rs:30`, `src/linter.rs:233`, `src/bin/ls.rs:246` all route per-section; `tests/scs_segments.rs` + `testdata/scs/` fixtures are frozen. Current `main` is `v2026.8.0` (calver) with 14 formatter rules (`src/formatter.rs:7`) and statement-level `fmt: off/on/skip` pragmas. This doc retained as design record.
 
 ## Goal

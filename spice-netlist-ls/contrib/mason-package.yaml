@@ -7,23 +7,23 @@
 
 name: spice-netlist-ls
 description: Formatter + linter + LSP for SPICE netlists (HSPICE golden, dialect-extensible)
-homepage: https://github.com/smprather/spice-netlist-ls
+homepage: https://github.com/smprather/open-eda-file-tools
 licenses: [MIT]
 languages: []
 categories: [LSP, Formatter, Linter]
 
 source:
-  id: pkg:github/smprather/spice-netlist-ls@v2026.8.0
+  id: pkg:github/smprather/open-eda-file-tools@spice-netlist-ls-v2026.8.0
   build:
     - target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
       files:
-        - "spicefmt-{{ target }}.tar.gz:{{ target | take_file_name }}"
+        - "spice-netlist-ls-{{ target }}.tar.xz:{{ target | take_file_name }}"
       bin: ["spicefmt", "spice-netlist-ls"]
     - target: [x86_64-apple-darwin, aarch64-apple-darwin]
       files:
-        - "spicefmt-{{ target }}.tar.gz:{{ target | take_file_name }}"
+        - "spice-netlist-ls-{{ target }}.tar.xz:{{ target | take_file_name }}"
       bin: ["spicefmt", "spice-netlist-ls"]
     - target: x86_64-pc-windows-msvc
       files:
-        - "spicefmt-{{ target }}.zip:{{ target | take_file_name }}"
+        - "spice-netlist-ls-{{ target }}.zip:{{ target | take_file_name }}"
       bin: ["spicefmt.exe", "spice-netlist-ls.exe"]

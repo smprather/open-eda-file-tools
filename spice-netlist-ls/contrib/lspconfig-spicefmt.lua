@@ -11,7 +11,7 @@ return {
   single_file_support = true,
   docs = {
     description = [[
-https://github.com/smprather/spice-netlist-ls
+https://github.com/smprather/open-eda-file-tools
 
 Formatter + linter + LSP for SPICE netlists (HSPICE golden, dialects for
 ngspice/LTspice/spectre). Ships as a single statically-linked binary —

@@ -168,7 +168,7 @@ pub fn diagnostics_as_sarif(path: &str, diags: &[Diagnostic]) -> String {
                 driver: SarifDriver {
                     name: "spicefmt",
                     version: env!("CARGO_PKG_VERSION"),
-                    information_uri: "https://github.com/smprather/spice-netlist-ls",
+                    information_uri: "https://github.com/smprather/open-eda-file-tools",
                     rules: rules.into_iter().map(|id| SarifRule { id }).collect(),
                 },
             },

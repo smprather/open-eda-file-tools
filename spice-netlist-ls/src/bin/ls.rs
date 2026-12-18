@@ -28,7 +28,7 @@ fn main() -> anyhow::Result<()> {
               SPICE_NETLIST_LS_LOG_FILE=<path>  Append verbose trace to file\n  \
               SPICEFMT_LS_CMD=<path>            Override binary path (used by after/ftplugin/spice.lua)\n\
             \n\
-            See: https://github.com/smprather/spice-netlist-ls",
+            See: https://github.com/smprather/open-eda-file-tools",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());

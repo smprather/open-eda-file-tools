@@ -19,10 +19,10 @@ that grew out of it (HSPICE, NGSPICE, Spectre-SPICE, LTspice).
 ### 1. Install the binary
 
 ```bash
-cargo install --path .                          # from source
+cd spice-netlist-ls
+cargo install --path . --offline --locked       # from source (no crates.io needed)
 # or grab a static tarball from Releases and put spice-netlist-ls + spicefmt on $PATH
-# https://github.com/smprather/spice-netlist-ls/releases
-cargo install --path . --locked                 # reproducible build
+# https://github.com/smprather/open-eda-file-tools/releases
 ```
 
 Verify: `spice-netlist-ls --help` and `spicefmt --help` print.
@@ -377,7 +377,7 @@ Nets (`variable`), subckt names (`type`), instance names (`function`), param key
 
 Releases ship static binaries for Linux (musl), macOS, and Windows via
 [cargo-dist](https://opensource.axo.dev/cargo-dist/) — see the
-[releases page](https://github.com/smprather/spice-netlist-ls/releases). A man page
+[releases page](https://github.com/smprather/open-eda-file-tools/releases). A man page
 (`spicefmt.1`) is included in each tarball. For Neovim, `contrib/` has an
 nvim-lspconfig snippet and a mason package manifest; `after/ftplugin/spice.lua`
 wires formatting up on save.
