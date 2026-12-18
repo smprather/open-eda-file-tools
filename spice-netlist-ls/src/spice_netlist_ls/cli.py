@@ -18,8 +18,8 @@ and finally to execing the Rust binary's own `--help`.
 
 from __future__ import annotations
 
-import os
 import sys
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 # Prefer rich_click for styled help, fall back to click, then to Rust passthrough.
@@ -39,10 +39,10 @@ except ImportError:  # pragma: no cover - fallback for minimal offline without r
     except ImportError:  # pragma: no cover - no click at all, delegate to Rust
         click = None  # type: ignore[assignment]
 
-# Reuse binary resolution from the package.
-from . import find_binary
-
-_PKG_VERSION = "2026.8.0"
+try:
+    _PKG_VERSION = version("spice-netlist-ls")
+except PackageNotFoundError:  # pragma: no cover - uninstalled checkout
+    _PKG_VERSION = "0.0.0+unknown"
 
 
 # ---------------------------------------------------------------------------

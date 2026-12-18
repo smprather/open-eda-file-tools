@@ -29,7 +29,7 @@ def bundle_rust_binaries() -> None:
         # sdist build: ensure bundled bins exist, otherwise skip silently
         return
     subprocess.run(
-        ["cargo", "build", "--release"],
+        ["cargo", "build", "--release", "--offline", "--locked"],
         cwd=ROOT,
         check=True,
         capture_output=True,
