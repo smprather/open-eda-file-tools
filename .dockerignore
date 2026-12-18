@@ -9,6 +9,7 @@
 **/.pytest_cache/
 **/.ruff_cache/
 /asap5/
+/spice-netlist-ls/
 /dev.lib
 /generic80_ss_125c_1p116v_0p84v.lib
 /asap7sc7p5t_SEQ_LVT_TT_ccs_220123.lib

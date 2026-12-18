@@ -66,6 +66,7 @@ exclude = [
   "*.table",
   "dist",
   "target",
+  "spice-netlist-ls",
 ]
 
 [dependency-groups]
@@ -87,5 +88,8 @@ pythonpath = ["."]
 testpaths = ["tests"]
 markers = ["perf: performance test, needs --runperf"]
 
+[tool.ruff]
+extend-exclude = ["vendor", "spice-netlist-ls"]
+
 [tool.ty.src]
-exclude = ["vendor"]
+exclude = ["vendor", "spice-netlist-ls"]
