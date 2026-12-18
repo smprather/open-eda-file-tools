@@ -45,7 +45,7 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 ]
-dist-url = "https://github.com/smprather/spice-netlist-ls"
+dist-url = "https://github.com/smprather/open-eda-file-tools"
 tap = "smprather/homebrew-spicefmt"
 bin-aliases = { spicefmt = [], spice-netlist-ls = [] }
 
