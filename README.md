@@ -167,8 +167,11 @@ spice-tools instances cells.cdl --subckt inv      # one subcircuit's instances
 ```
 
 Structural placeholder scope: title, dialect, subcircuits, instances, and
-directives only — no hierarchy, includes, expressions, or connectivity. The
-grammar is the canonical `spice-netlist-syntax` crate maintained in tree at
+directives only — no hierarchy, includes, expressions, or connectivity.
+`.subckt`/`.ends` and Spectre `[inline] subckt`/`ends` definitions are both
+read, with backslash/+ continuations, `parameters` lines, and mixed
+`simulator lang=spice`/`spectre` sections. The grammar is the canonical
+`spice-netlist-syntax` crate maintained in tree at
 `crates/spice-netlist-syntax` and shared by path with both `core` and the
 in-tree `spice-netlist-ls/` formatter/linter/LSP (`spicefmt`,
 `spice-netlist-ls`, released separately and not bundled in the Python wheel),

@@ -6,7 +6,7 @@ pub mod segments;
 
 pub use detect::{DialectScores, detect_dialect, score_dialect};
 pub use dialect::{Dialect, DialectKind, get_dialect};
-pub use ir::{Directive, File, Instance, Param, Stmt, Subckt};
+pub use ir::{Directive, File, Instance, Param, Stmt, Subckt, SubcktSyntax};
 pub use parser::{parse_str, parse_str_spanned};
 
 /// Case-insensitive ASCII prefix check without allocating an uppercased copy.

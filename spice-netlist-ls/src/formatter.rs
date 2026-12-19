@@ -573,7 +573,11 @@ fn format_stmt(
                 // `.ends` line inside a fmt: off/skip region – verbatim.
                 out.push_str(raw);
             } else {
-                out.push_str(".ends");
+                if s.syntax == crate::ir::SubcktSyntax::Spectre {
+                    out.push_str("ends");
+                } else {
+                    out.push_str(".ends");
+                }
                 if opts.is_enabled(RULE_ENDS_NAME) {
                     if !s.name.is_empty() {
                         out.push(' ');
@@ -798,15 +802,31 @@ fn format_instance_into(inst: &Instance, dialect: &dyn Dialect, out: &mut String
 }
 
 fn format_subckt_header_into(s: &Subckt, dialect: &dyn Dialect, out: &mut String, opts: &FormatOptions) {
-    if opts.is_enabled(RULE_LOWERCASE_DIRECTIVE) {
-        out.push_str(".subckt ");
-    } else {
-        out.push_str(".subckt ");
+    match s.syntax {
+        crate::ir::SubcktSyntax::Spectre => {
+            if s.inline {
+                out.push_str("inline subckt ");
+            } else {
+                out.push_str("subckt ");
+            }
+        }
+        crate::ir::SubcktSyntax::Spice => out.push_str(".subckt "),
     }
     out.push_str(&s.name);
-    for p in &s.ports {
-        out.push(' ');
-        out.push_str(p);
+    if s.parenthesized_ports {
+        out.push_str(" (");
+        for (i, port) in s.ports.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(port);
+        }
+        out.push(')');
+    } else {
+        for p in &s.ports {
+            out.push(' ');
+            out.push_str(p);
+        }
     }
     for param in normalize_params(&s.params, false, opts) {
         out.push(' ');

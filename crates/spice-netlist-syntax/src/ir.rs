@@ -48,6 +48,15 @@ pub struct Param<'a> {
     pub value: Cow<'a, str>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubcktSyntax {
+    /// SPICE dot-card form: `.subckt ...` / `.ends`.
+    #[default]
+    Spice,
+    /// Spectre keyword form: `[inline] subckt ...` / `ends`.
+    Spectre,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subckt<'a> {
     pub name: Cow<'a, str>,
@@ -63,6 +72,12 @@ pub struct Subckt<'a> {
     /// inside a `fmt: off`/`fmt: skip` region. Set only by the formatter's
     /// fmt-directive rewrite pass.
     pub ends_raw: Option<Cow<'a, str>>,
+    /// Dot-card SPICE syntax or bare Spectre keyword syntax.
+    pub syntax: SubcktSyntax,
+    /// Spectre `inline subckt` header.
+    pub inline: bool,
+    /// Spectre port list written in parentheses (`(a b c)`).
+    pub parenthesized_ports: bool,
 }
 
 impl<'a> File<'a> {
@@ -133,6 +148,9 @@ impl Subckt<'_> {
             inline_comment: self.inline_comment.map(owned),
             ends_name: self.ends_name.map(owned),
             ends_raw: self.ends_raw.map(owned),
+            syntax: self.syntax,
+            inline: self.inline,
+            parenthesized_ports: self.parenthesized_ports,
         }
     }
 }

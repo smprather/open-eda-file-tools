@@ -1043,7 +1043,7 @@ netlist = spice_tools.parse(path: str | Path, dialect: str = "auto") -> spice_to
 # Unreadable -> OSError. Unknown dialect -> ValueError.
 netlist.source -> str         # complete decoded text with original line endings
 netlist.digest -> str         # blake3:<hex> of the file on disk
-netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang
+netlist.title -> str | None    # first content statement, unless its first line starts . * // + simulator lang subckt inline subckt parameters
 netlist.dialect -> str
 netlist.subckts() -> list[spice_tools.Subckt]   # file order, duplicates kept
 sub = netlist.subckt(name: str) -> spice_tools.Subckt   # ASCII case-insensitive; last declaration wins; KeyError if absent
@@ -1052,9 +1052,9 @@ netlist.directives() -> list[spice_tools.Directive]     # top-level only
 
 sub.name -> str
 sub.ports -> list[str]
-sub.params -> list[spice_tools.Param]        # .subckt header defaults
-sub.ends_name -> str | None                  # set only on mismatching .ends <name>
-sub.ends_line -> int | None                  # first physical line of .ends, or None if missing
+sub.params -> list[spice_tools.Param]        # .subckt header defaults and Spectre parameters lines
+sub.ends_name -> str | None                  # set only on mismatching ends <name>
+sub.ends_line -> int | None                  # first physical line of ends card, or None if missing
 sub.line -> int             # 1-based start line
 sub.end_line -> int         # 1-based inclusive end line
 sub.source -> str           # original decoded text for those lines
@@ -1080,11 +1080,17 @@ dir.source -> str           # original decoded text for those lines
 param.name -> str                            # raw, never evaluated
 param.value -> str
 
+# .subckt /.ends and Spectre [inline] subckt / ends are both parsed; paren
+# port lists are cleaned and a Spectre `parameters ...` body line merges into
+# sub.params. `\` line continuation and + continuations join, comments are
+# stripped per physical line before joins, and simulator lang=spice/spectre
+# switch dialect per section (mixed files work; --dialect is the pre-switch
+# fallback).
 # .control/.endc and .protect/.unprotect interiors are skipped (boundary
 # cards kept as directives); a top-level .end is kept and stops the file.
-# An unterminated .control/.protect block or empty .subckt name is a ValueError. // comment lines,
-# orphan + continuations, and simulator lang= headers are not records.
-# A nested .subckt inside a body is a ValueError naming it and its line.
+# An unterminated .control/.protect block or empty subckt name is a ValueError.
+# // comment lines, orphan + continuations, and simulator lang= headers are not records.
+# A nested subckt inside a body is a ValueError naming it and its line.
 # CLI: spice-tools summary FILE [--dialect D]
 #      spice-tools subckts FILE [--dialect D] [--output PATH]
 #      spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]

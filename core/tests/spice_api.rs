@@ -177,3 +177,81 @@ fn spectre_paren_nodes_are_clean() {
     let file = parse_text(text, None).unwrap();
     assert_eq!(file.instances[0].positional, ["d", "g", "s", "b", "nch"]);
 }
+
+#[test]
+fn parses_spectre_subckt_definitions_and_parameters_line() {
+    let text = "// x\n\
+simulator lang=spectre\n\
+subckt INV (A Y VDD VSS)\n\
+parameters w=1u l = 0.1u\n\
+  M1 (Y A VSS VSS) nch w=1u\n\
+ends INV\n";
+    let file = parse_text(text, Some(Dialect::Spectre)).unwrap();
+    assert!(file.title.is_none());
+    assert_eq!(file.subckts.len(), 1);
+    let sub = &file.subckts[0];
+    assert_eq!(sub.name, "INV");
+    assert_eq!(sub.ports, ["A", "Y", "VDD", "VSS"]);
+    assert_eq!(
+        sub.params
+            .iter()
+            .map(|p| (p.name.as_str(), p.value.as_str()))
+            .collect::<Vec<_>>(),
+        [("w", "1u"), ("l", "0.1u")]
+    );
+    assert_eq!(sub.instances.len(), 1);
+    assert_eq!(sub.instances[0].name, "M1");
+    assert_eq!((sub.line, sub.end_line), (3, 6));
+    assert_eq!(sub.ends_line, Some(6));
+    assert_eq!(sub.ends_name, None);
+}
+
+#[test]
+fn parses_spectre_continuations_comments_inline_and_mixed_sections() {
+    let cases = [
+        ("subckt INV A Y \\\n  VDD VSS\nends INV\n", Dialect::Spectre),
+        ("subckt INV A Y \\\n  VDD VSS\nends INV\n", Dialect::Hspice),
+        (
+            "subckt INV A Y // comment\n+ VDD VSS\nends INV\n",
+            Dialect::Spectre,
+        ),
+        (
+            "inline subckt INV A Y VDD VSS\nends INV\n",
+            Dialect::Spectre,
+        ),
+    ];
+    for (text, dialect) in cases {
+        let file = parse_text(text, Some(dialect)).unwrap();
+        let sub = file
+            .subckts
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case("INV"))
+            .unwrap_or_else(|| panic!("missing INV for case: {text:?}"));
+        assert_eq!(sub.ports, ["A", "Y", "VDD", "VSS"], "case: {text:?}");
+    }
+
+    let text = "simulator lang=spice\n\
+.subckt INV A Y\n\
++ VDD VSS\n\
+.ends INV\n\
+simulator lang=spectre\n\
+subckt BUF (A Y VDD VSS) w=2u\n\
+ends BUF\n";
+    let file = parse_text(text, None).unwrap();
+    assert_eq!(
+        file.subckts
+            .iter()
+            .map(|s| (s.name.clone(), s.ports.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "INV".to_string(),
+                vec!["A".to_string(), "Y".into(), "VDD".into(), "VSS".into()]
+            ),
+            (
+                "BUF".to_string(),
+                vec!["A".to_string(), "Y".into(), "VDD".into(), "VSS".into()]
+            ),
+        ]
+    );
+}

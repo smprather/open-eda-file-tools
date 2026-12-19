@@ -1,6 +1,5 @@
 use crate::dialect::Dialect;
-use crate::ir::{Directive, File, Instance, Param, Stmt, Subckt};
-use crate::starts_with_ci;
+use crate::ir::{Directive, File, Instance, Param, Stmt, Subckt, SubcktSyntax};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -25,22 +24,64 @@ fn parse_str_impl<'a>(
     dialect: Arc<dyn Dialect>,
     record_spans: bool,
 ) -> (File<'a>, Vec<(usize, usize)>) {
-    let logical = logical_line_spans(input, dialect.as_ref());
+    let secs = crate::segments::segments(input, dialect.kind());
+    if secs.len() == 1 && secs[0].header.is_none() {
+        return parse_single_section(input, dialect.as_ref(), 0, record_spans);
+    }
+
+    let mut stmts: Vec<Stmt> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for sec in &secs {
+        if let Some(header) = sec.header {
+            let header_dialect = crate::dialect::get_dialect(sec.dialect);
+            stmts.push(parse_logical_line(header, header_dialect.as_ref()));
+            if record_spans {
+                let line = sec.line_offset.saturating_sub(1);
+                spans.push((line, line));
+            }
+        }
+        if sec.body.is_empty() {
+            continue;
+        }
+        let sec_dialect = crate::dialect::get_dialect(sec.dialect);
+        let (mut file, mut sec_spans) = parse_single_section(
+            sec.body,
+            sec_dialect.as_ref(),
+            sec.line_offset,
+            record_spans,
+        );
+        stmts.append(&mut file.stmts);
+        spans.append(&mut sec_spans);
+    }
+    (File::new(stmts), spans)
+}
+
+fn parse_single_section<'a>(
+    input: &'a str,
+    dialect: &dyn Dialect,
+    line_offset: usize,
+    record_spans: bool,
+) -> (File<'a>, Vec<(usize, usize)>) {
+    let logical = logical_line_spans(input, dialect);
     let mut stmts: Vec<Stmt> = Vec::with_capacity(logical.len());
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut stack: Vec<Subckt> = Vec::new();
 
     for (start, end, line) in &logical {
         if record_spans {
-            spans.push((*start, *end));
+            spans.push(if *start == usize::MAX {
+                (*start, *end)
+            } else {
+                (*start + line_offset, *end + line_offset)
+            });
         }
         // Statements borrow their token text from the input. A logical line
         // assembled from continuations is owned by the span table, so a
         // statement parsed from one must be deep-copied to outlive it —
         // cheap, since continuations are rare next to plain lines.
         let stmt = match line {
-            Cow::Borrowed(s) => parse_logical_line(s, dialect.as_ref()),
-            Cow::Owned(s) => parse_logical_line(s, dialect.as_ref()).into_owned(),
+            Cow::Borrowed(s) => parse_logical_line(s, dialect),
+            Cow::Owned(s) => parse_logical_line(s, dialect).into_owned(),
         };
         match stmt {
             Stmt::Subckt(s) => {
@@ -98,56 +139,212 @@ fn parse_str_impl<'a>(
 
 /// Logical lines as `(start_line, end_line_inclusive, text)` spans, 0-based
 /// physical line numbers. Continuation lines merge into the preceding
-/// statement and extend its span. Blank lines are transparent, but a comment
-/// severs attachment: commenting out a statement must not silently re-attach
-/// its continuations to an unrelated element above (data corruption). An
-/// unattached continuation is kept verbatim — it is not a parse error and
-/// the linter flags it (`orphan-continuation`).
+/// statement and extend its span: a leading `+` line attaches to its parent,
+/// and a line ending in `\` joins the following physical line (Spectre's
+/// continuation style). Inline comments are stripped per physical line
+/// before joining, so a comment on the parent line cannot swallow continued
+/// tokens; any comment is carried alongside the joined text.
+///
+/// Blank lines are transparent, but a comment severs attachment: commenting
+/// out a statement must not silently re-attach its continuations to an
+/// unrelated element above (data corruption). An unattached continuation is
+/// kept verbatim — it is not a parse error and the linter flags it
+/// (`orphan-continuation`).
 ///
 /// Span text borrows from `input`; only a line that actually absorbs a
-/// continuation is copied (the rare case), so large decks parse without a
-/// per-line `String` allocation.
+/// continuation or trailing backslash is copied (the rare case), so large
+/// decks parse without a per-line `String` allocation.
 pub fn logical_line_spans<'a>(
     input: &'a str,
     dialect: &dyn Dialect,
 ) -> Vec<(usize, usize, Cow<'a, str>)> {
-    let mut out: Vec<(usize, usize, Cow<'a, str>)> = Vec::new();
+    struct Entry<'a> {
+        start: usize,
+        end: usize,
+        raw: &'a str,
+        code: Cow<'a, str>,
+        comment: Option<Cow<'a, str>>,
+        changed: bool,
+        is_comment: bool,
+    }
+
+    impl<'a> Entry<'a> {
+        fn append_code(&mut self, piece: &str) {
+            let mut joined = self.code.trim_end().to_string();
+            let piece = piece.trim();
+            if !piece.is_empty() {
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                joined.push_str(piece);
+            }
+            self.code = Cow::Owned(joined);
+            self.changed = true;
+        }
+    }
+
+    fn strip_trailing_backslash(code: &str) -> Option<&str> {
+        let trimmed = code.trim_end();
+        let without = trimmed.strip_suffix('\\')?;
+        Some(without.trim_end())
+    }
+
     let cont = dialect.continuation_char();
+    let mut out: Vec<Entry<'a>> = Vec::new();
+    let mut pending_backslash: Option<usize> = None;
+
     for (lineno, line) in physical_lines(input).enumerate() {
         let raw = line.trim_end_matches(LINE_ENDINGS);
         let trimmed = raw.trim_start();
-        if trimmed.starts_with(cont) && !dialect.is_comment_line(trimmed) {
-            let rest = trimmed[1..].trim();
+        let comment_line = dialect.is_comment_line(trimmed);
+        let (code_raw, comment): (&str, Option<Cow<'_, str>>) =
+            if comment_line || trimmed.is_empty() {
+                (raw, None)
+            } else {
+                match inline_comment_start(raw, dialect) {
+                    Some(i) => (&raw[..i], Some(Cow::Borrowed(raw[i..].trim()))),
+                    None => (raw, None),
+                }
+            };
+        let code_trimmed = code_raw.trim();
+        let comment_only = !comment_line && comment.is_some() && code_trimmed.is_empty();
+        let is_comment = comment_line || comment_only;
+
+        // The previous physical line ended with a backslash: append this
+        // line's code (comment already stripped) to that logical line.
+        if let Some(idx) = pending_backslash.take() {
+            let entry = &mut out[idx];
+            let piece = if is_comment {
+                ""
+            } else {
+                code_trimmed
+                    .strip_prefix(cont)
+                    .map_or(code_trimmed, str::trim_start)
+            };
+            let (piece, continues) = match strip_trailing_backslash(piece) {
+                Some(before) => (before, true),
+                None => (piece, false),
+            };
+            entry.append_code(piece);
+            entry.end = lineno;
+            if entry.comment.is_none() {
+                entry.comment = comment;
+            }
+            if continues {
+                pending_backslash = Some(idx);
+            }
+            continue;
+        }
+
+        if is_comment {
+            out.push(Entry {
+                start: lineno,
+                end: lineno,
+                raw,
+                code: Cow::Borrowed(""),
+                comment: None,
+                changed: false,
+                is_comment: true,
+            });
+            continue;
+        }
+
+        if trimmed.starts_with(cont) {
+            // Attachment uses the comment-stripped code of this line so a
+            // `//` comment on a continuation line cannot hide its tokens.
+            let rest = code_raw
+                .trim_start()
+                .strip_prefix(cont)
+                .map_or("", str::trim_start);
             // Attach to the most recent non-blank, non-comment logical line;
             // a comment between parent and continuation breaks the chain so
             // the continuation lands as an orphan rather than merging with an
             // unrelated statement above.
-            let mut attached = false;
+            let mut target = None;
             for idx in (0..out.len()).rev() {
-                let candidate = out[idx].2.trim();
-                if candidate.is_empty() {
-                    continue;
-                }
-                if dialect.is_comment_line(candidate) {
+                let candidate = &out[idx];
+                if candidate.is_comment {
                     break;
                 }
-                if !rest.is_empty() {
-                    let parent = out[idx].2.to_mut();
-                    parent.push(' ');
-                    parent.push_str(rest);
+                if candidate.code.trim().is_empty() && !candidate.changed {
+                    continue;
                 }
-                out[idx].1 = lineno;
-                attached = true;
+                target = Some(idx);
                 break;
             }
-            if !attached {
-                out.push((lineno, lineno, Cow::Borrowed(raw)));
+            if let Some(idx) = target {
+                let (piece, continues) = match strip_trailing_backslash(rest) {
+                    Some(before) => (before, true),
+                    None => (rest, false),
+                };
+                let entry = &mut out[idx];
+                entry.append_code(piece);
+                entry.end = lineno;
+                if entry.comment.is_none() {
+                    entry.comment = comment;
+                }
+                if continues {
+                    pending_backslash = Some(idx);
+                }
+            } else {
+                out.push(Entry {
+                    start: lineno,
+                    end: lineno,
+                    raw,
+                    code: Cow::Borrowed(code_raw),
+                    comment,
+                    changed: false,
+                    is_comment: false,
+                });
             }
-        } else {
-            out.push((lineno, lineno, Cow::Borrowed(raw)));
+            continue;
         }
+
+        if let Some(before) = strip_trailing_backslash(code_raw) {
+            out.push(Entry {
+                start: lineno,
+                end: lineno,
+                raw,
+                code: Cow::Borrowed(before),
+                comment,
+                changed: true,
+                is_comment: false,
+            });
+            pending_backslash = Some(out.len() - 1);
+            continue;
+        }
+
+        out.push(Entry {
+            start: lineno,
+            end: lineno,
+            raw,
+            code: Cow::Borrowed(code_raw),
+            comment,
+            changed: false,
+            is_comment: false,
+        });
     }
-    out
+
+    out.into_iter()
+        .map(|entry| {
+            let text = if entry.changed {
+                let mut joined = entry.code.trim_end().to_string();
+                if let Some(comment) = entry.comment {
+                    let comment = comment.trim();
+                    if !comment.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        joined.push_str(comment);
+                    }
+                }
+                Cow::Owned(joined)
+            } else {
+                Cow::Borrowed(entry.raw)
+            };
+            (entry.start, entry.end, text)
+        })
+        .collect()
 }
 
 const LINE_ENDINGS: [char; 10] = [
@@ -172,16 +369,77 @@ pub fn physical_lines(mut input: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// All `.subckt NAME` definitions in the file as `(name, 0-based start line)`.
+fn strip_keyword_ci<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
+    if s.len() < keyword.len()
+        || !s.as_bytes()[..keyword.len()].eq_ignore_ascii_case(keyword.as_bytes())
+    {
+        return None;
+    }
+    let rest = &s[keyword.len()..];
+    if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Remainder after a `.subckt`, `subckt`, or `inline subckt` header keyword.
+fn subckt_header_rest(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('.') {
+        return strip_keyword_ci(rest, "subckt");
+    }
+    if let Some(after_inline) = strip_keyword_ci(line, "inline")
+        && let Some(after_subckt) = strip_keyword_ci(after_inline, "subckt")
+    {
+        return Some(after_subckt);
+    }
+    strip_keyword_ci(line, "subckt")
+}
+
+/// Remainder after a `.ends` or bare `ends` keyword.
+fn ends_rest(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('.') {
+        return strip_keyword_ci(rest, "ends");
+    }
+    strip_keyword_ci(line, "ends")
+}
+
+/// Strip one enclosing pair of Spectre port-list parentheses:
+/// `(A Y VDD VSS)` tokenizes as `(A`, `Y`, `VDD`, `VSS)`, and
+/// `( A Y VDD VSS )` leaves bare `(`/`)` tokens.
+fn clean_port_tokens<'a>(tokens: &[&'a str]) -> Vec<Cow<'a, str>> {
+    let mut slices: Vec<&'a str> = tokens.to_vec();
+    if let Some(first) = slices.iter().position(|tok| tok.starts_with('(')) {
+        if let Some(stripped) = slices[first].strip_prefix('(') {
+            slices[first] = stripped;
+        }
+        if let Some(last) = (first..slices.len()).find(|&i| slices[i].ends_with(')'))
+            && let Some(stripped) = slices[last].strip_suffix(')')
+        {
+            slices[last] = stripped;
+        }
+        slices.retain(|tok| !tok.is_empty());
+    }
+    slices.into_iter().map(Cow::Borrowed).collect()
+}
+
+/// All `.subckt`/`subckt`/`inline subckt` definitions in the file as
+/// `(name, 0-based start line)`.
 pub fn subckt_definitions(input: &str, dialect: &dyn Dialect) -> Vec<(String, usize)> {
     let mut defs = Vec::new();
     for (start, _, line) in logical_line_spans(input, dialect) {
         let trimmed = line.trim();
-        if starts_with_ci(trimmed, ".subckt") {
-            let tokens = tokenize(&trimmed[1 + 6..]);
-            if let Some(name) = tokens.first() {
-                defs.push((name.to_string(), start));
-            }
+        if trimmed.is_empty() || dialect.is_comment_line(trimmed) {
+            continue;
+        }
+        let Some(rest) = subckt_header_rest(trimmed) else {
+            continue;
+        };
+        let tokens = tokenize(rest);
+        if let Some(name) = tokens.first() {
+            defs.push((name.to_string(), start));
         }
     }
     defs
@@ -243,10 +501,10 @@ pub fn include_paths(input: &str, dialect: &dyn Dialect) -> Vec<String> {
     out
 }
 
-/// One pass collecting both `.subckt` definitions (lowercased name, port
-/// count) and `.include`/`.inc`/`.lib` paths, fully parsing only candidate
-/// lines. Cheaper than `subckt_definitions` + `include_paths` when both are
-/// needed (the linter's include walk).
+/// One pass collecting both `.subckt`/`subckt` definitions (lowercased name,
+/// port count) and `.include`/`.inc`/`.lib` paths, fully parsing only
+/// candidate lines. Cheaper than `subckt_definitions` + `include_paths` when
+/// both are needed (the linter's include walk).
 pub fn scan_subckt_defs_and_includes(
     input: &str,
     dialect: &dyn Dialect,
@@ -255,6 +513,17 @@ pub fn scan_subckt_defs_and_includes(
     let mut incs = Vec::new();
     for (_, _, line) in logical_line_spans(input, dialect) {
         let trimmed = line.trim();
+        if trimmed.is_empty() || dialect.is_comment_line(trimmed) {
+            continue;
+        }
+        if subckt_header_rest(trimmed).is_some() {
+            if let Stmt::Subckt(s) = parse_logical_line(trimmed, dialect)
+                && !s.name.is_empty()
+            {
+                defs.push((s.name.to_ascii_lowercase(), s.ports.len()));
+            }
+            continue;
+        }
         let Some(rest) = trimmed.strip_prefix(dialect.directive_prefix()) else {
             continue;
         };
@@ -262,32 +531,23 @@ pub fn scan_subckt_defs_and_includes(
             .split(|c: char| !c.is_ascii_alphanumeric())
             .next()
             .unwrap_or("");
-        let is_subckt = word.eq_ignore_ascii_case("subckt");
         let is_include = word.eq_ignore_ascii_case("include")
             || word.eq_ignore_ascii_case("inc")
             || word.eq_ignore_ascii_case("lib");
-        if !is_subckt && !is_include {
+        if !is_include {
             continue;
         }
-        match parse_logical_line(trimmed, dialect) {
-            Stmt::Subckt(s) if is_subckt && !s.name.is_empty() => {
-                defs.push((s.name.to_ascii_lowercase(), s.ports.len()));
+        if let Stmt::Directive(d) = parse_logical_line(trimmed, dialect)
+            && matches!(
+                d.name.to_ascii_lowercase().as_str(),
+                "include" | "inc" | "lib"
+            )
+            && let Some(first) = d.args.first()
+        {
+            let p = first.trim_matches(['"', '\'']);
+            if !p.is_empty() {
+                incs.push(p.to_string());
             }
-            Stmt::Directive(d)
-                if is_include
-                    && matches!(
-                        d.name.to_ascii_lowercase().as_str(),
-                        "include" | "inc" | "lib"
-                    ) =>
-            {
-                if let Some(first) = d.args.first() {
-                    let p = first.trim_matches(['"', '\'']);
-                    if !p.is_empty() {
-                        incs.push(p.to_string());
-                    }
-                }
-            }
-            _ => {}
         }
     }
     (defs, incs)
@@ -315,22 +575,19 @@ pub fn parse_logical_line<'a>(line: &'a str, dialect: &dyn Dialect) -> Stmt<'a> 
         return Stmt::Blank;
     }
 
+    if subckt_header_rest(code_trim).is_some() {
+        return parse_subckt(code_trim, inline_comment);
+    }
+    if let Some(rest) = ends_rest(code_trim) {
+        let args = tokenize(rest).into_iter().map(Cow::Borrowed).collect();
+        return Stmt::Directive(Directive {
+            name: Cow::Borrowed("ends"),
+            args,
+            params: Vec::new(),
+            inline_comment,
+        });
+    }
     if code_trim.starts_with('.') {
-        if starts_with_ci(code_trim, ".subckt") {
-            return parse_subckt(code_trim, inline_comment);
-        }
-        if starts_with_ci(code_trim, ".ends") {
-            let args = tokenize(&code_trim[5..])
-                .into_iter()
-                .map(Cow::Borrowed)
-                .collect();
-            return Stmt::Directive(Directive {
-                name: Cow::Borrowed("ends"),
-                args,
-                params: Vec::new(),
-                inline_comment,
-            });
-        }
         return parse_directive(code_trim, inline_comment);
     }
 
@@ -338,11 +595,14 @@ pub fn parse_logical_line<'a>(line: &'a str, dialect: &dyn Dialect) -> Stmt<'a> 
 }
 
 /// Byte offset where the inline comment starts, if the line has one.
+///
+/// `//` is accepted under every dialect (Spectre's comment marker, also
+/// tolerated by SPICE decks that embed Spectre snippets); the dialect's own
+/// delimiter keeps its existing quoting/adjacency rules.
 pub fn inline_comment_start(line: &str, dialect: &dyn Dialect) -> Option<usize> {
-    let delim = dialect.inline_comment_delim()?;
-    // SIMD fast reject: a line without the delimiter byte can never match
-    // (`str::contains(char)` lowers to memchr).
-    if !line.contains(delim) {
+    let delim = dialect.inline_comment_delim();
+    let has_any = line.contains("//") || delim.is_some_and(|d| line.contains(d));
+    if !has_any {
         return None;
     }
 
@@ -356,23 +616,26 @@ pub fn inline_comment_start(line: &str, dialect: &dyn Dialect) -> Option<usize> 
         } else if ch == '"' && !in_single {
             in_double = !in_double;
         }
-        if !in_single && !in_double && ch == delim {
-            // `$` (HSPICE) and `;` (ngspice/LTspice) only start a comment when
-            // preceded by whitespace/`=`/`,`/start-of-line or followed by
-            // whitespace/end-of-line — otherwise they are inside a node name
-            // like `net;1` or a value like `a;b`.
-            let prev_ok = i == 0
-                || matches!(bytes[i - 1] as char, c if c.is_whitespace() || c == '=' || c == ',');
-            let next_ok = i + 1 >= bytes.len() || (bytes[i + 1] as char).is_whitespace();
-            if !(prev_ok || next_ok) {
-                continue;
-            }
-            if delim == '/' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    return Some(i);
-                }
-                continue;
-            }
+        if in_single || in_double {
+            continue;
+        }
+        let prev_ok = i == 0
+            || matches!(bytes[i - 1] as char, c if c.is_whitespace() || c == '=' || c == ',');
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') && prev_ok {
+            return Some(i);
+        }
+        let Some(delim) = delim else {
+            continue;
+        };
+        if b != delim as u8 || delim == '/' {
+            continue;
+        }
+        // `$` (HSPICE) and `;` (ngspice/LTspice) only start a comment when
+        // preceded by whitespace/`=`/`,`/start-of-line or followed by
+        // whitespace/end-of-line — otherwise they are inside a node name
+        // like `net;1` or a value like `a;b`.
+        let next_ok = i + 1 >= bytes.len() || (bytes[i + 1] as char).is_whitespace();
+        if prev_ok || next_ok {
             return Some(i);
         }
     }
@@ -401,11 +664,16 @@ fn parse_directive<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> S
 }
 
 fn parse_subckt<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> Stmt<'a> {
-    let inner = if starts_with_ci(line[1..].trim(), "subckt") {
-        line[1 + 6..].trim()
+    let trimmed = line.trim();
+    let syntax = if trimmed.starts_with('.') {
+        SubcktSyntax::Spice
     } else {
-        line.trim()
+        SubcktSyntax::Spectre
     };
+    let inline = syntax == SubcktSyntax::Spectre
+        && strip_keyword_ci(trimmed, "inline")
+            .is_some_and(|rest| strip_keyword_ci(rest, "subckt").is_some());
+    let inner = subckt_header_rest(trimmed).unwrap_or(trimmed);
     let mut tokens = tokenize(inner);
     if tokens.is_empty() {
         return Stmt::Subckt(Subckt {
@@ -416,23 +684,17 @@ fn parse_subckt<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> Stmt
             inline_comment,
             ends_name: None,
             ends_raw: None,
+            syntax,
+            inline,
+            parenthesized_ports: false,
         });
     }
     let name = tokens.remove(0);
-    let mut ports = Vec::new();
-    let mut param_tokens = Vec::new();
-    let mut in_params = false;
-    for tok in tokens {
-        if !in_params && tok.contains('=') {
-            in_params = true;
-        }
-        if in_params {
-            param_tokens.push(tok);
-        } else {
-            ports.push(Cow::Borrowed(tok));
-        }
-    }
-    let (_, params) = split_args_params(param_tokens);
+    let param_start = find_param_start(&tokens).unwrap_or(tokens.len());
+    let port_tokens = &tokens[..param_start];
+    let parenthesized_ports = port_tokens.first().is_some_and(|tok| tok.starts_with('('));
+    let ports = clean_port_tokens(port_tokens);
+    let (_, params) = split_args_params(tokens[param_start..].to_vec());
     Stmt::Subckt(Subckt {
         name: Cow::Borrowed(name),
         ports,
@@ -441,6 +703,9 @@ fn parse_subckt<'a>(line: &'a str, inline_comment: Option<Cow<'a, str>>) -> Stmt
         inline_comment,
         ends_name: None,
         ends_raw: None,
+        syntax,
+        inline,
+        parenthesized_ports,
     })
 }
 
@@ -921,5 +1186,79 @@ X1 a b inv\n\
             ["d", "g", "s", "b"]
         );
         assert_eq!(inst.model_or_value.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn joins_spectre_subckt_with_backslash_continuation() {
+        let d = get_dialect(DialectKind::Spectre);
+        let input = "subckt INV A Y \\\n  VDD VSS\nends INV\n";
+        let file = parse_str(input, d);
+        assert_eq!(file.stmts.len(), 1);
+        let Stmt::Subckt(sub) = &file.stmts[0] else {
+            panic!("expected a subckt, got {:?}", file.stmts);
+        };
+        assert_eq!(sub.name, "INV");
+        assert_eq!(
+            sub.ports.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ["A", "Y", "VDD", "VSS"]
+        );
+        assert_eq!(sub.body.len(), 0);
+    }
+
+    #[test]
+    fn strips_inline_comment_before_joining_continuation() {
+        let d = get_dialect(DialectKind::Spectre);
+        let input = "subckt INV A Y // comment\n+ VDD VSS\nends INV\n";
+        let spans = logical_line_spans(input, d.as_ref());
+        assert_eq!(spans.len(), 2);
+        let file = parse_str(input, d);
+        let Stmt::Subckt(sub) = &file.stmts[0] else {
+            panic!("expected a subckt, got {:?}", file.stmts);
+        };
+        assert_eq!(sub.name, "INV");
+        assert_eq!(
+            sub.ports.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ["A", "Y", "VDD", "VSS"]
+        );
+    }
+
+    #[test]
+    fn parses_spectre_paren_ports_header_params_inline_and_mixed_sections() {
+        let d = get_dialect(DialectKind::Spectre);
+        let input = "inline subckt INV (A Y VDD VSS) w=1u\nends INV\n";
+        let file = parse_str(input, d.clone());
+        let Stmt::Subckt(sub) = &file.stmts[0] else {
+            panic!("expected a subckt, got {:?}", file.stmts);
+        };
+        assert_eq!(sub.name, "INV");
+        assert_eq!(
+            sub.ports.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ["A", "Y", "VDD", "VSS"]
+        );
+        assert_eq!(
+            sub.params
+                .iter()
+                .map(|p| (p.key.as_ref(), p.value.as_ref()))
+                .collect::<Vec<_>>(),
+            [("w", "1u")]
+        );
+
+        let mixed = "simulator lang=spice\n\
+.subckt INV A Y\n\
++ VDD VSS\n\
+.ends INV\n\
+simulator lang=spectre\n\
+subckt BUF A Y VDD VSS\n\
+ends BUF\n";
+        let file = parse_str(mixed, hspice());
+        let names: Vec<_> = file
+            .stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Subckt(sub) => Some(sub.name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["INV", "BUF"]);
     }
 }

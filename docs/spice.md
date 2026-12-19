@@ -1,11 +1,12 @@
 # SPICE Tools (`spice_tools` / `spice-tools`)
 
 `spice_tools` reads one plain or gzipped SPICE-family netlist
-(`.sp`, `.cdl`, `.net`, `.cir`, `.dspf`) into a small structural model: title,
-dialect, subcircuits with ports and default parameters, top-level
-instances, and directives. This is a deliberately small placeholder
-slice — enough to answer "what subcircuits and instances are in this
-file?" and no more.
+(`.sp`, `.cdl`, `.net`, `.cir`, `.dspf`, `.scs`) into a small structural model:
+title, dialect, subcircuits with ports and default parameters, top-level
+instances, and directives. It accepts both SPICE dot-card subcircuits
+(`.subckt` / `.ends`) and Spectre keyword subcircuits (`[inline] subckt` /
+`ends`). This is a deliberately small placeholder slice — enough to answer
+"what subcircuits and instances are in this file?" and no more.
 
 Tokenizing, continuations, comments, and dialect detection live in the
 canonical `spice-netlist-syntax` crate at `crates/spice-netlist-syntax`
@@ -60,18 +61,50 @@ The plain-Rust API is `open_eda_file_tools_core::spice` with
 
 SPICE treats the first line as a title, and so does this reader. The
 first content statement is consumed as the title unless its first
-physical line starts with `.`, `*`, `//`, `+`, or `simulator lang=`.
+physical line starts with `.`, `*`, `//`, `+`, `simulator lang=`,
+`subckt`, `inline subckt`, or `parameters`.
 Blank lines and comments before it are skipped for the decision and stay
 comments. A continuation (`+` line) of the title stays with the title.
 
-So a CDL file starting with `.SUBCKT` has no title, and a flat deck
-whose first line is `R1 a b 1k` reads that card as its title — which is
-what a simulator does. This surprises readers who expect every first
+So a CDL file starting with `.SUBCKT` (or a Spectre file starting with
+`subckt`/`inline subckt`) has no title, and a flat deck whose first line
+is `R1 a b 1k` reads that card as its title — which is what a simulator
+does. This surprises readers who expect every first
 line to be code, so it is called out here rather than hidden.
 
 `//` comment lines and orphan `+` continuations produce no records in
 any dialect, and a `simulator lang=` header line (either spacing) is
 likewise not an instance.
+
+## Spectre subcircuits, continuations, and mixed sections
+
+Spectre-syntax definitions are recognized directly, with or without a
+`simulator lang=spectre` header:
+
+```spectre
+subckt INV (A Y VDD VSS) w=1u
+  parameters w=1u l=0.1u
+  M1 (Y A VSS VSS) nch w=1u
+ends INV
+```
+
+- `[inline] subckt NAME` opens a subcircuit and `ends [NAME]` closes it.
+  A mismatching `ends NAME` is reported through `ends_name` exactly like a
+  mismatching `.ends NAME`. Parenthesized port lists are stripped of their
+  `(` / `)` tokens; header `name=value` tokens are parameters, not ports.
+- `parameters name=value ...` inside a subcircuit body appends its values to
+  `Subckt.params` in source order (the same list as `.subckt` header
+  defaults) and does not produce an instance or directive record.
+- A line ending in `\` continues onto the next physical line; leading `+`
+  continuations keep working in every dialect. Inline comments (`//` under
+  Spectre, plus the dialect's own marker) are stripped from each physical
+  line **before** continuations are joined, so a comment on the first line
+  cannot swallow tokens from a continued line.
+- `simulator lang=spice` and `simulator lang=spectre` switch the dialect per
+  section, so a `.scs`/`.sp` file can mix dot-card and Spectre subcircuit
+  syntax mid-file. The `--dialect` option selects the fallback dialect for
+  the implicit pre-switch section only; `simulator lang=` header lines are
+  not records.
 
 ## Directives and ownership
 
@@ -152,9 +185,11 @@ these into a one-line `Error:` message with exit code 1.
 No simulation or device-model semantics, no parameter expression
 evaluation, no `.include`/`.lib` following, no `X`-instance resolution
 or port/arity checking, no hierarchy, no net connectivity or terminal
-roles, no linting/formatting/source rewriting, no `.if` evaluation, no
-`.scs` section routing or native Spectre language, and no numeric
-suffix parsing (a value is the token the file contains). Hierarchy,
+roles, no linting/formatting/source rewriting, no `.if` evaluation, and
+no numeric suffix parsing (a value is the token the file contains).
+Spectre support covers keyword subcircuits, backslash continuations,
+`//` comments, and `parameters` lines; other Spectre-specific statements
+remain ordinary instance/directive records. Hierarchy,
 connectivity, include following, and expression evaluation are natural
 later steps, added only when a consumer exists — each building on the
 shared parser rather than adding grammar here.

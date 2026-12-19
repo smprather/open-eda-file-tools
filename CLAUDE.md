@@ -731,12 +731,24 @@ docs/spice/          reference notes (sources referenced, not copied)
   params, top-level instances, directives. No hierarchy resolution,
   `.include` following, expression evaluation, connectivity, linting,
   or formatting. Values stay exactly as written.
+- **Spectre keyword subckts use the same parser model.** The syntax crate
+  parses `[inline] subckt NAME [(ports)] params` / `ends [NAME]` alongside
+  `.subckt`/`.ends` (works under any dialect override), cleans wrapper parens
+  from ports, splits header params with `find_param_start`, and preserves
+  style fields on `Subckt` for the formatter. Backslash line continuation and
+  leading `+` join through `logical_line_spans`; inline comments are stripped
+  per physical line before joining so comments never swallow continued
+  tokens. `simulator lang=spice`/`spectre` headers switch dialect per section
+  in `parse_str` (mixed files work; `--dialect` is the pre-switch fallback).
+  A Spectre `parameters ...` line in a subckt body is folded into
+  `SubcktData.params` in source order and yields no instance/directive.
 - **The wrapper owns the title rule.** The first content statement is
   the title unless its first physical line starts with `.`, `*`, `//`,
-  `+`, or `simulator lang=` (a flat deck's first card is its title, as
-  in a simulator). `.control`/`.endc` and `.protect`/`.unprotect`
-  interiors are skipped (boundaries kept as directives); a top-level
-  `.end` is kept and stops the file.
+  `+`, `simulator lang=`, `subckt`, `inline subckt`, or `parameters` (a
+  flat deck's first card is its title, as in a simulator).
+  `.control`/`.endc` and `.protect`/`.unprotect` interiors are skipped
+  (boundaries kept as directives); a top-level `.end` is kept and stops
+  the file.
 - **Top-level lists are top-level only.** `SpiceFile.instances()` /
   `directives()` never flatten subckt bodies; nested directives belong
   to their subckt. A nested `.subckt` inside a body is an error naming
@@ -751,7 +763,9 @@ docs/spice/          reference notes (sources referenced, not copied)
   parenthesized node lists are stripped of their listing parens. Directive
   names are lowercased during conversion; `//` lines, orphan `+`
   continuations, and `simulator lang` headers are not records; an
-  unterminated `.control`/`.protect` block is an error.
+  unterminated `.control`/`.protect` block is an error. Spectre `parameters`
+  body lines contribute to `Subckt.params`, leaving `instances()` /
+  `statements()` free of a `parameters` pseudo-instance.
 
 ## Waveform package (`waveform_tools/`)
 

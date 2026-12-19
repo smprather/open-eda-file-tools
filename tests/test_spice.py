@@ -454,3 +454,94 @@ def test_unterminated_source_spans_to_eof_and_survives_parent(tmp_path):
     instance, = sub.instances()
     assert instance.source == "R1 a b 1k\u2028"
     assert (instance.line, instance.end_line) == (2, 2)
+
+
+SPECTRE_BASIC = """// x
+simulator lang=spectre
+subckt INV A Y VDD VSS
+  M1 (Y A VSS VSS) nch w=1u
+ends INV
+"""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        SPECTRE_BASIC,
+        "subckt INV A Y \\\n  VDD VSS\nends INV\n",
+        "subckt INV (A Y VDD VSS) w=1u\nends INV\n",
+        "subckt INV A Y // comment\n+ VDD VSS\nends INV\n",
+        "subckt INV A Y \\ // comment\n  VDD VSS\nends INV\n",
+        "inline subckt INV A Y VDD VSS\nends INV\n",
+    ],
+)
+def test_spectre_subckt_header_forms(tmp_path, text):
+    path = _write(tmp_path, "cell.scs", text)
+    netlist = spice_tools.parse(path, dialect="spectre")
+    sub = netlist.subckt("INV")
+    assert sub.ports == ["A", "Y", "VDD", "VSS"]
+
+
+@pytest.mark.parametrize("dialect", ["auto", "spectre", "hspice", "ngspice", "ltspice"])
+def test_spectre_subckt_forms_under_any_dialect(tmp_path, dialect):
+    path = _write(tmp_path, "cell.scs", SPECTRE_BASIC)
+    netlist = spice_tools.parse(path, dialect=dialect)
+    sub = netlist.subckt("INV")
+    assert sub.ports == ["A", "Y", "VDD", "VSS"]
+    device, = sub.instances()
+    assert device.name == "M1"
+    assert device.nodes == ["Y", "A", "VSS", "VSS"]
+    assert [(p.name, p.value) for p in device.params] == [("w", "1u")]
+
+
+def test_spectre_subckt_parameters_line_and_spans(tmp_path):
+    text = (
+        "// x\n"
+        "simulator lang=spectre\n"
+        "subckt INV (A Y VDD VSS)\n"
+        "parameters w=1u l = 0.1u\n"
+        "  M1 (Y A VSS VSS) nch w=1u\n"
+        "ends INV\n"
+    )
+    path = _write(tmp_path, "cell.scs", text)
+    netlist = spice_tools.parse(path, dialect="spectre")
+    assert netlist.title is None
+    sub = netlist.subckt("INV")
+    assert sub.ports == ["A", "Y", "VDD", "VSS"]
+    assert [(p.name, p.value) for p in sub.params] == [("w", "1u"), ("l", "0.1u")]
+    assert [inst.name for inst in sub.instances()] == ["M1"]
+    assert (sub.line, sub.end_line, sub.ends_line) == (3, 6, 6)
+    assert sub.ends_name is None
+    lines = netlist.source.splitlines(keepends=True)
+    assert sub.source == "".join(lines[2:6])
+    assert (sub.instances()[0].line, sub.instances()[0].end_line) == (5, 5)
+
+
+def test_spectre_parenthesized_ports_with_params_on_header(tmp_path):
+    path = _write(tmp_path, "cell.scs", "subckt INV (A Y VDD VSS) w=1u\nends INV\n")
+    sub = spice_tools.parse(path, dialect="spectre").subckt("INV")
+    assert sub.ports == ["A", "Y", "VDD", "VSS"]
+    assert [(p.name, p.value) for p in sub.params] == [("w", "1u")]
+
+
+def test_mixed_simulator_lang_sections_parse_both_subckt_syntaxes(tmp_path):
+    text = (
+        "simulator lang=spice\n"
+        ".subckt INV A Y\n"
+        "+ VDD VSS\n"
+        ".ends INV\n"
+        "simulator lang=spectre\n"
+        "subckt BUF (A Y VDD VSS) w=2u\n"
+        "ends BUF\n"
+        "simulator lang=spice\n"
+        ".subckt INV2 A Y VDD VSS\n"
+        ".ends INV2\n"
+    )
+    path = _write(tmp_path, "mixed.scs", text)
+    netlist = spice_tools.parse(path)
+    assert [(sub.name, sub.ports) for sub in netlist.subckts()] == [
+        ("INV", ["A", "Y", "VDD", "VSS"]),
+        ("BUF", ["A", "Y", "VDD", "VSS"]),
+        ("INV2", ["A", "Y", "VDD", "VSS"]),
+    ]
+    assert [(p.name, p.value) for p in netlist.subckt("BUF").params] == [("w","2u")]

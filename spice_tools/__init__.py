@@ -2,11 +2,15 @@
 
 Reads one plain or gzipped SPICE-family file into title, dialect,
 subcircuits (ports and default parameters), top-level instances, and
-directives. This is a view over the local ``spice-netlist-syntax``
-parser in ``crates/spice-netlist-syntax``, not an interpretation layer:
-there is no hierarchy resolution, ``.include`` following, expression
-evaluation, connectivity, linting, or formatting. The grammar itself
-lives in that crate, not in this package.
+directives. Both SPICE dot-card subcircuits (``.subckt`` / ``.ends``) and
+Spectre keyword subcircuits (``[inline] subckt`` / ``ends``, including
+parenthesized ports, backslash continuations, and ``parameters`` lines) are
+recognized, and ``simulator lang=spice`` / ``simulator lang=spectre`` lines
+switch the dialect per section. This is a view over the local
+``spice-netlist-syntax`` parser in ``crates/spice-netlist-syntax``, not an
+interpretation layer: there is no hierarchy resolution, ``.include``
+following, expression evaluation, connectivity, linting, or formatting. The
+grammar itself lives in that crate, not in this package.
 """
 
 from __future__ import annotations
@@ -159,7 +163,7 @@ class Directive:
 
 
 class Subckt:
-    """One ``.subckt`` declaration and its body statements."""
+    """One ``.subckt``/Spectre ``subckt`` declaration and its body statements."""
 
     __slots__ = ("_native",)
 
@@ -176,22 +180,22 @@ class Subckt:
 
     @property
     def params(self) -> list[Param]:
-        """Default parameters from the ``.subckt`` header."""
+        """Default parameters from the header or Spectre ``parameters`` lines."""
         return [Param(param) for param in self._native.params()]
 
     @property
     def ends_name(self) -> str | None:
-        """Name on a mismatching ``.ends <name>`` line, when present."""
+        """Name on a mismatching ``ends <name>`` line, when present."""
         return self._native.ends_name
 
     @property
     def ends_line(self) -> int | None:
-        """1-based first line of the closing ``.ends`` card, if present."""
+        """1-based first line of the closing ``.ends``/``ends`` card, if present."""
         return self._native.ends_line
 
     @property
     def line(self) -> int:
-        """1-based line of the ``.subckt`` header."""
+        """1-based line of the ``.subckt``/``subckt`` header."""
         return self._native.line
 
     @property
@@ -251,7 +255,7 @@ class SpiceFile:
         return self._native.dialect
 
     def subckts(self) -> list[Subckt]:
-        """Every ``.subckt`` declaration, in file order (duplicates kept)."""
+        """Every ``.subckt``/``subckt`` declaration, in file order (duplicates kept)."""
         return [Subckt(sub) for sub in self._native.subckts()]
 
     def subckt(self, name: str) -> Subckt:
@@ -284,16 +288,20 @@ def parse(path: _StrPath, dialect: str = "auto") -> SpiceFile:
     """Parse a plain or gzipped SPICE-family netlist file.
 
     Args:
-        path: Path to ``.sp``, ``.cdl``, ``.net``, ``.cir``, or ``.dspf`` (plain/gzip).
+        path: Path to ``.sp``, ``.cdl``, ``.net``, ``.cir``, ``.dspf``, or
+            ``.scs`` (plain/gzip).
         dialect: ``"auto"`` (detect), ``"hspice"``, ``"ngspice"``,
             ``"spectre"``, or ``"ltspice"``.
 
     The first content statement is the title unless its first physical
-    line starts with ``.``, ``*``, ``//``, ``+``, or ``simulator lang=``;
+    line starts with ``.``, ``*``, ``//``, ``+``, ``simulator lang=``,
+    ``subckt``, ``inline subckt``, or ``parameters``;
     ``.control``/``.endc`` and ``.protect``/``.unprotect`` interiors are
-    skipped, and a top-level ``.end`` stops the file. Raises ``OSError``
-    for an unreadable file and ``ValueError`` for an unknown dialect.
-    Input is decoded as UTF-8, or entirely as Latin-1 if UTF-8 decoding fails.
+    skipped, and a top-level ``.end`` stops the file. ``simulator
+    lang=spice``/``spectre`` headers switch dialect per section. Raises
+    ``OSError`` for an unreadable file and ``ValueError`` for an unknown
+    dialect. Input is decoded as UTF-8, or entirely as Latin-1 if UTF-8
+    decoding fails.
     """
     native_dialect = None if _ascii_lower(dialect) == "auto" else dialect
     return SpiceFile(_parse_spice(path, native_dialect))

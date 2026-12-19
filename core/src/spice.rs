@@ -324,6 +324,18 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+fn starts_with_keyword_ci(s: &str, keyword: &str) -> bool {
+    starts_with_ci(s, keyword)
+        && s[keyword.len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+}
+
+fn starts_with_inline_subckt_ci(s: &str) -> bool {
+    starts_with_keyword_ci(s, "inline") && starts_with_keyword_ci(s[6..].trim_start(), "subckt")
+}
+
 /// Consume the spans of a statement inside a skipped `.control` or
 /// `.protect` block, recursing into subckt bodies so the cursor stays
 /// aligned with the emission order.
@@ -379,7 +391,10 @@ impl Converter<'_> {
             || trimmed.starts_with('*')
             || trimmed.starts_with("//")
             || trimmed.starts_with('+')
-            || starts_with_ci(trimmed, "simulator lang");
+            || starts_with_ci(trimmed, "simulator lang")
+            || starts_with_keyword_ci(trimmed, "subckt")
+            || starts_with_inline_subckt_ci(trimmed)
+            || starts_with_keyword_ci(trimmed, "parameters");
         if is_code {
             return false;
         }
@@ -398,6 +413,15 @@ impl Converter<'_> {
     }
 
     fn convert_body(&mut self, stmts: &[Stmt<'_>], top_level: bool) -> Result<Converted, Error> {
+        self.convert_body_with_params(stmts, top_level, None)
+    }
+
+    fn convert_body_with_params(
+        &mut self,
+        stmts: &[Stmt<'_>],
+        top_level: bool,
+        mut body_params: Option<&mut Vec<ParamData>>,
+    ) -> Result<Converted, Error> {
         let mut out = Converted::default();
         let mut skip_until: Option<&'static str> = None;
         for stmt in stmts {
@@ -426,6 +450,12 @@ impl Converter<'_> {
                         continue;
                     }
                     let (start, end) = self.cursor.next().unwrap();
+                    if let Some(params_out) = body_params.as_deref_mut()
+                        && inst.name.eq_ignore_ascii_case("parameters")
+                    {
+                        params_out.extend(convert_params(&inst.params));
+                        continue;
+                    }
                     if !is_non_record_instance(inst) {
                         out.instances.push(convert_instance(
                             inst,
@@ -528,7 +558,8 @@ impl Converter<'_> {
         if sub.name.is_empty() {
             return Err(Error::Message(format!("empty .subckt name at line {line}")));
         }
-        let body = self.convert_body(&sub.body, false)?;
+        let mut params = convert_params(&sub.params);
+        let body = self.convert_body_with_params(&sub.body, false, Some(&mut params))?;
         let (start, end) = self.cursor.next().unwrap();
         let (ends_line, end_line) = if start == usize::MAX {
             (None, self.offsets.len() - 1)
@@ -538,7 +569,7 @@ impl Converter<'_> {
         Ok(SubcktData {
             name: sub.name.to_string(),
             ports: sub.ports.iter().map(|port| port.to_string()).collect(),
-            params: convert_params(&sub.params),
+            params,
             instances: body.instances,
             directives: body.directives,
             ends_name: sub.ends_name.as_ref().map(|name| name.to_string()),
