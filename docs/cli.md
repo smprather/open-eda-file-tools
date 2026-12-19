@@ -230,7 +230,7 @@ released separately via `spice-netlist-ls-v*` tags (GitHub Releases tarballs
 and the `spice-netlist-ls` PyPI wrapper) and are **not** bundled in the
 `open-eda-file-tools` wheel. Build from source offline/semi-online with
 `cd spice-netlist-ls && cargo build --release --offline --locked`. See
-[`spice-netlist-ls/README.md`](../spice-netlist-ls/README.md).
+[`spice-netlist-ls/README.md`](https://github.com/smprather/open-eda-file-tools/blob/main/spice-netlist-ls/README.md).
 
 ---
 

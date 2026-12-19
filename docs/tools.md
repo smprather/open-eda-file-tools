@@ -13,7 +13,7 @@ command-line front ends:
 | SDC (`.sdc`, `.sdc.gz`) | `sdc_tools` | `sdc-tools` | [`docs/sdc.md`](sdc.md) |
 | SPEF / DSPF (`.spef`, `.dspf`, `.gz`) | `pex_tools` | `pex-tools` | [`docs/pex.md`](pex.md) |
 | SPICE netlists (`.sp`, `.cdl`, `.net`, `.cir`, `.gz`) | `spice_tools` | `spice-tools` | [`docs/spice.md`](spice.md) |
-| SPICE formatter / linter / LSP (separate release in `spice-netlist-ls/`, not in root wheel) | `spice-netlist-ls` (standalone PyPI wrapper) | `spicefmt`, `spice-netlist-ls` | [`spice-netlist-ls/README.md`](../spice-netlist-ls/README.md) |
+| SPICE formatter / linter / LSP (separate release in `spice-netlist-ls/`, not in root wheel) | `spice-netlist-ls` (standalone PyPI wrapper) | `spicefmt`, `spice-netlist-ls` | [`spice-netlist-ls/README.md`](https://github.com/smprather/open-eda-file-tools/blob/main/spice-netlist-ls/README.md) |
 
 Text readers recognize gzip by its signature and read concatenated gzip
 members as one stream. Extension-based commands still use the filename to
