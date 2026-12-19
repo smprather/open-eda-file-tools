@@ -71,8 +71,8 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-latest }
-          - { target: x86_64-apple-darwin, runner: macos-14 }
-          - { target: aarch64-apple-darwin, runner: macos-14 }
+          - { target: x86_64-apple-darwin, runner: macos-latest }
+          - { target: aarch64-apple-darwin, runner: macos-latest }
           - { target: x86_64-pc-windows-msvc, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -90,6 +90,9 @@ jobs:
         shell: pwsh
         run: |
           Invoke-RestMethod https://github.com/axodotdev/cargo-dist/releases/download/v0.28.0/cargo-dist-installer.ps1 | Invoke-Expression
+      - name: Add Rust target (macOS cross-arch)
+        if: runner.os == 'macOS'
+        run: rustup target add ${{ matrix.target }}
       - name: Install cross tools (aarch64-musl on x64 Linux)
         if: matrix.target == 'aarch64-unknown-linux-musl'
         working-directory: /tmp
