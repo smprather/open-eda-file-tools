@@ -2,7 +2,7 @@
 
 [package]
 name = "spice-netlist-ls"
-version = "2026.8.0"
+version = "2026.8.1"
 edition = "2024"
 description = "Highly opinionated SPICE formatter and language server — HSPICE golden reference, dialect-extensible"
 license = "MIT"

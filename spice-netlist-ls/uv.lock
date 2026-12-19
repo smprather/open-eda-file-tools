@@ -470,7 +470,7 @@ wheels = [
 
 [[package]]
 name = "spice-netlist-ls"
-version = "2026.8.0"
+version = "2026.8.1"
 source = { editable = "." }
 dependencies = [
     { name = "rich-click" },

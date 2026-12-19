@@ -1,6 +1,6 @@
 [project]
 name = "spice-netlist-ls"
-version = "2026.8.0"
+version = "2026.8.1"
 description = "Python wrapper exposing the Rust spicefmt formatter and SPICE netlist language server"
 readme = "README.md"
 authors = [{ name = "Myles Prather", email = "smprather@gmail.com" }]
