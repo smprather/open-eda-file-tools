@@ -20,6 +20,11 @@ use std::sync::Arc;
 
 use crate::Error;
 
+mod references;
+mod scan;
+pub use references::{FileReference, ReferenceKind};
+pub use scan::{DependencyScan, hash_bytes, hash_file, scan_dependencies};
+
 /// SPICE dialect of a netlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -27,7 +32,7 @@ pub enum Dialect {
     Hspice,
     /// ngspice syntax.
     Ngspice,
-    /// Spectre SPICE syntax.
+    /// Native Spectre syntax.
     Spectre,
     /// LTspice syntax.
     Ltspice,
@@ -139,9 +144,11 @@ pub struct InstanceData {
     source: SourceSlice,
 }
 
-/// One dot-card directive (`.model`, `.param`, `.include`, ...).
+/// One native Spectre statement or dot-card directive (`.model`, `.param`, `.include`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectiveData {
+    /// Case-preserving label of a named Spectre statement (e.g. a tran analysis).
+    pub label: Option<String>,
     /// Directive name without the dot, lowercased during conversion
     /// (the shared parser keeps the written case).
     pub name: String,
@@ -230,14 +237,33 @@ pub fn parse(path: &Path, dialect: Option<Dialect>) -> Result<SpiceFile, Error> 
     reader.read_to_end(&mut bytes)?;
     let text = String::from_utf8(bytes)
         .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect());
+    let dialect = path_dialect(path, dialect);
     let mut file = parse_owned(text, dialect)?;
     file.digest = Some(input.finish()?);
     Ok(file)
 }
 
+fn path_dialect(path: &Path, dialect: Option<Dialect>) -> Option<Dialect> {
+    // Native .scs decks can start directly with an arbitrary instance.
+    let stem = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+    {
+        path.file_stem().map(Path::new).unwrap_or(path)
+    } else {
+        path
+    };
+    dialect.or_else(|| {
+        stem.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("scs"))
+            .then_some(Dialect::Spectre)
+    })
+}
+
 /// Parse SPICE-family text into the structural model.
 ///
-/// The first content statement is treated as the title (as a simulator
+/// Native Spectre decks can start with code. For SPICE, the first
+/// content statement is treated as the title (as a simulator
 /// treats line 1) unless its first physical line starts with `.`, `*`,
 /// `//`, `+`, or `simulator lang`. `.control`/`.endc` and
 /// `.protect`/`.unprotect` interiors are skipped (the boundary cards are
@@ -262,7 +288,7 @@ fn parse_owned(text: String, dialect: Option<Dialect>) -> Result<SpiceFile, Erro
         },
         text: Arc::clone(&text),
         offsets,
-        title_decided: false,
+        title_decided: dialect == Some(Dialect::Spectre),
         title: None,
     };
     let body = converter.convert_body(&file.stmts, true)?;
@@ -446,6 +472,9 @@ impl Converter<'_> {
                     self.cursor.next();
                 }
                 Stmt::Instance(inst) => {
+                    if top_level && inst.parenthesized_nodes {
+                        self.title_decided = true;
+                    }
                     if top_level && self.try_take_title() {
                         continue;
                     }
@@ -466,7 +495,18 @@ impl Converter<'_> {
                     }
                 }
                 Stmt::Directive(dir) => {
+                    if top_level && dir.spectre_source.is_some() {
+                        self.title_decided = true;
+                    }
                     if top_level && self.try_take_title() {
+                        continue;
+                    }
+                    if dir.spectre_source.is_some()
+                        && dir.name == "parameters"
+                        && let Some(params) = body_params.as_deref_mut()
+                    {
+                        params.extend(convert_params(&dir.params));
+                        self.cursor.next();
                         continue;
                     }
                     out.directives.push(self.take_directive(dir));
@@ -583,6 +623,7 @@ impl Converter<'_> {
     fn take_directive(&mut self, dir: &Directive<'_>) -> DirectiveData {
         let (start, end) = self.cursor.next().unwrap();
         DirectiveData {
+            label: dir.label.as_deref().map(str::to_owned),
             name: dir.name.to_ascii_lowercase(),
             args: dir.args.iter().map(|arg| arg.to_string()).collect(),
             params: convert_params(&dir.params),
