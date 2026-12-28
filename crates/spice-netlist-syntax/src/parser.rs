@@ -465,10 +465,19 @@ pub fn dependency_candidate(line: &str, dialect: &dyn Dialect) -> bool {
     if line.starts_with('.') {
         return true;
     }
-    if !dialect.is_spectre() || dialect.is_comment_line(line) {
+    if dialect.is_comment_line(line) {
         return false;
     }
     let first = line.split_ascii_whitespace().next().unwrap_or("");
+    if !dialect.is_spectre() {
+        let end = [first.find("//"), first.find(';')]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(first.len());
+        let command = &first[..end];
+        return command.eq_ignore_ascii_case("pre_osdi") || command.eq_ignore_ascii_case("endc");
+    }
     crate::spectre::file_keyword(first)
         || matches!(first, "section" | "endsection")
         || (line.contains('=')

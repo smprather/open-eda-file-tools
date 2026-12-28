@@ -1,7 +1,12 @@
 //! Direct file dependencies. Classification follows the referring statement,
 //! independent of the filename extension or the existence of the target.
 use super::{Dialect, ParamData, SpiceFile};
-use spice_netlist_syntax::segments::segments;
+use spice_netlist_syntax::dialect::{Dialect as GrammarDialect, get_dialect};
+use spice_netlist_syntax::ir::Stmt;
+use spice_netlist_syntax::parser::{
+    dependency_candidate, inline_comment_start, logical_line_spans, parse_logical_line, tokenize,
+};
+use spice_netlist_syntax::segments::{Section, segments};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceKind {
@@ -46,6 +51,47 @@ fn unquote(value: &str) -> &str {
     value
 }
 
+fn strip_inline_comment<'a>(code: &'a str, grammar: &dyn GrammarDialect) -> &'a str {
+    inline_comment_start(code, grammar).map_or(code, |start| &code[..start])
+}
+
+/// Path arguments of a control-block `pre_osdi` command, after stripping any
+/// inline comment. Returns `None` when the line is not a `pre_osdi` command.
+pub(super) fn parse_control_pre_osdi(
+    code: &str,
+    grammar: &dyn GrammarDialect,
+) -> Option<Vec<String>> {
+    let code = strip_inline_comment(code, grammar);
+    let tokens = tokenize(code);
+    let (name, args) = tokens.split_first()?;
+    let name = name.strip_prefix('.').unwrap_or(name);
+    if !name.eq_ignore_ascii_case("pre_osdi") {
+        return None;
+    }
+    Some(args.iter().map(|arg| (*arg).to_owned()).collect())
+}
+
+/// Whether the line is the bare ngspice control-block closer `endc`
+/// (optionally with an inline comment), not `.endc` and not an argument card.
+pub(super) fn is_bare_endc(code: &str, grammar: &dyn GrammarDialect) -> bool {
+    let code = strip_inline_comment(code, grammar);
+    let tokens = tokenize(code);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let Some(head) = first.get(..4) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("endc") {
+        return false;
+    }
+    let rest = &first[4..];
+    if rest.is_empty() {
+        return tokens.len() == 1;
+    }
+    rest.starts_with("//") || rest.starts_with(';')
+}
+
 impl SpiceFile {
     /// Collect direct references, including those inside subcircuits. Does
     /// not expand paths, choose a corner, evaluate conditions or open inputs.
@@ -85,8 +131,61 @@ impl SpiceFile {
                 &mut refs,
             );
         }
+        if self
+            .directives
+            .iter()
+            .chain(self.subckts.iter().flat_map(|s| &s.directives))
+            .any(|d| d.name == "control")
+        {
+            control_references(&sections, &mut refs);
+        }
         refs.sort_by_key(|item| item.line);
         refs
+    }
+}
+
+fn control_references(sections: &[Section<'_>], out: &mut Vec<FileReference>) {
+    let mut skip: Option<&'static str> = None;
+    'sections: for part in sections {
+        let grammar = get_dialect(part.dialect);
+        let active = Dialect::from_kind(part.dialect);
+        for (start, _, code) in logical_line_spans(part.body, grammar.as_ref()) {
+            let code = code.trim();
+            if !dependency_candidate(code, grammar.as_ref()) {
+                continue;
+            }
+            let line = part.line_offset + start + 1;
+            if skip == Some("endc") {
+                if is_bare_endc(code, grammar.as_ref()) {
+                    skip = None;
+                    continue;
+                }
+                if active == Dialect::Ngspice {
+                    if let Some(args) = parse_control_pre_osdi(code, grammar.as_ref()) {
+                        if !args.is_empty() {
+                            directive_references(line, active, "pre_osdi", &args, &[], out);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Stmt::Directive(dir) = parse_logical_line(code, grammar.as_ref()) else {
+                continue;
+            };
+            let name = dir.name.to_ascii_lowercase();
+            if let Some(closer) = skip {
+                if name == closer {
+                    skip = None;
+                }
+                continue;
+            }
+            match name.as_str() {
+                "end" => break 'sections,
+                "control" => skip = Some("endc"),
+                "protect" => skip = Some("unprotect"),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -154,6 +253,11 @@ pub(super) fn directive_references(
                 if key.eq_ignore_ascii_case(file_key) {
                     push(Leaf, param.value.trim_end_matches(')'), None);
                 }
+            }
+        }
+        (Dialect::Ngspice, "pre_osdi") => {
+            for path in args {
+                push(Leaf, path, None);
             }
         }
         (Dialect::Hspice, "option" | "options") => {

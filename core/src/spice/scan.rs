@@ -1,6 +1,8 @@
 //! Dependency-only pass. Keep the normal parser's logical lines, statement
 //! grammar and input digest, without retaining devices or source spans.
-use super::references::{directive_references, instance_references};
+use super::references::{
+    directive_references, instance_references, is_bare_endc, parse_control_pre_osdi,
+};
 use super::{Dialect, FileReference, convert_params, path_dialect};
 use crate::{Error, input};
 use spice_netlist_syntax::detect::detect_dialect;
@@ -59,6 +61,30 @@ pub fn scan_dependencies(
                 continue;
             }
             let line = part.line_offset + start + 1;
+            if skip == Some("endc") {
+                if is_bare_endc(code, grammar.as_ref()) {
+                    skip = None;
+                    continue;
+                }
+                if active == Dialect::Ngspice {
+                    if let Some(args) = parse_control_pre_osdi(code, grammar.as_ref()) {
+                        if args.is_empty() {
+                            return Err(Error::Message(format!(
+                                "missing pre_osdi path at line {line}"
+                            )));
+                        }
+                        directive_references(
+                            line,
+                            active,
+                            "pre_osdi",
+                            &args,
+                            &[],
+                            &mut scan.references,
+                        );
+                        continue;
+                    }
+                }
+            }
             match parse_logical_line(code, grammar.as_ref()) {
                 Stmt::Directive(dir) => {
                     let name = dir.name.to_ascii_lowercase();

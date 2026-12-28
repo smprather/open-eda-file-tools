@@ -116,7 +116,7 @@ The example above yields `process models.scs` with section `tt`, then
 | Kind | Recognized sources |
 | --- | --- |
 | `netlist` | Spectre `include` with optional section, SPICE `.include`, `.inc` and external `.lib FILE CORNER` |
-| `leaf` | Spectre `vec_include`, `dspf_include`, `file` on vsource/isource/nport, `readic` and `readns` on tran/dc/options, HSPICE `.vec` and ngspice `filesource`, `d_source` and `d_state` inputs |
+| `leaf` | Spectre `vec_include`, `dspf_include`, `file` on vsource/isource/nport, `readic` and `readns` on tran/dc/options, HSPICE `.vec`, and ngspice `pre_osdi` (in `.control` blocks), `filesource`, `d_source` and `d_state` inputs |
 | `verilog` | Spectre `ahdl_include` and `vlog_include`, HSPICE `.hdl`. These inputs can have preprocessor includes. |
 | `search` | HSPICE `.option search=...` directories |
 
@@ -174,9 +174,10 @@ way. Tokens the parser leaves valueless (flags) appear with an empty
 
 ## Control blocks, protected blocks, and `.end`
 
-- `.control` … `.endc` interiors are simulator command language, not
+- `.control` … `.endc` (or bare `endc`) interiors are simulator command language, not
   netlist cards. They are skipped; the boundary cards are kept as
-  directives. A `.control`/`.protect` block with no closing card is an
+  directives, while ngspice `pre_osdi` loads inside `.control` are collected
+  as `leaf` references. A `.control`/`.protect` block with no closing card is an
   error rather than a silent truncation; if the closer appears inside
   an unterminated `.subckt` in the block, parsing recovers after it.
 - `.protect` … `.unprotect` interiors are skipped the same way.
@@ -273,7 +274,9 @@ new files earlier on the search path.
 
 - The top deck and command arguments resolve against `cwd`, which defaults
   to the current directory. Relative references try the referring file's
-  directory, ordered search directories, then `cwd`. Supply search directories
+  logical parent directory (keeping a symlink's parent directory for relative
+  lookup while using the resolved target path for content identity and
+  deduplication), ordered search directories, then `cwd`. Supply search directories
   with `search_paths=` or `-I`. The walker also recognizes simulator search
   flags, HSPICE `.option search` and ngspice `NGSPICE_INPUT_DIR`.
 - Native Spectre `include ... section=tt` and SPICE `.lib FILE TT` select
@@ -296,6 +299,12 @@ new files earlier on the search path.
   dialect and working directory. `simulator_version=` adds a specific build
   identifier. Command input files enter the graph. Output contents are ignored.
   The parser never runs the simulator.
+- Pass `path_aliases={prefix: token}` (or repeatable `--path-alias PREFIX=TOKEN`
+  on the CLI) to rewrite directory or file prefixes—longest prefix first—to
+  logical tokens across `files`, `references`, `search_paths`,
+  `working_directory`, tracked `environment` values, and command tokens before
+  hashing, so callers can reuse the top-level `fingerprint` digest as a
+  portable cross-run cache key.
 
 This is static discovery. It conservatively scans both sides of unevaluated
 conditions. Computed filenames, implicit startup scripts, runtime script I/O
@@ -309,6 +318,7 @@ spice-tools command -- spectre top.scs +mt=8 -raw run.raw
 spice-tools references FILE
 spice-tools fingerprint top.scs --mode metadata --cache stack.sqlite
 spice-tools fingerprint top.scs --command "spectre top.scs +mt=8" --env CORNER --manifest
+spice-tools fingerprint top.cir --path-alias /path/to/run=<run> --path-alias /path/to/pdk=<pdk>
 spice-tools summary FILE
 spice-tools subckts FILE [--output PATH]
 spice-tools instances FILE [--subckt NAME] [--output PATH]

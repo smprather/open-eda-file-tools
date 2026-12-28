@@ -97,6 +97,12 @@ def command(argv: tuple[str, ...]) -> None:
 )
 @click.option("--command", "invocation", help="Quoted simulator command line.")
 @click.option(
+    "--path-alias",
+    "path_aliases",
+    multiple=True,
+    help="Map a path prefix to a logical token (PREFIX=TOKEN) before hashing.",
+)
+@click.option(
     "--manifest", is_flag=True, help="Print JSON with file identities and references."
 )
 def fingerprint(
@@ -109,6 +115,7 @@ def fingerprint(
     cwd: Path | None,
     simulator_version: str | None,
     invocation: str | None,
+    path_aliases: tuple[str, ...],
     manifest: bool,
 ) -> None:
     """Fingerprint a top deck and its resolved inputs."""
@@ -121,6 +128,14 @@ def fingerprint(
         names.append(name)
         if sep:
             environment[name] = value
+    aliases: dict[str, str] = {}
+    for entry in path_aliases:
+        prefix, sep, token = entry.partition("=")
+        if not sep or not prefix or not token:
+            raise click.BadParameter(
+                "expected PREFIX=TOKEN", param_hint="--path-alias"
+            )
+        aliases[prefix] = token
     try:
         data = fingerprint_manifest(
             file,
@@ -133,6 +148,7 @@ def fingerprint(
             search_paths=search_path,
             env=environment,
             env_vars=names,
+            path_aliases=aliases or None,
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc

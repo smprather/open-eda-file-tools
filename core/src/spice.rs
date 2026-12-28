@@ -362,6 +362,24 @@ fn starts_with_inline_subckt_ci(s: &str) -> bool {
     starts_with_keyword_ci(s, "inline") && starts_with_keyword_ci(s[6..].trim_start(), "subckt")
 }
 
+/// A bare `endc` card (no positional or parameter arguments). Inline
+/// comments normally stripped by the grammar are already gone; a `;` or `//`
+/// attached directly to the keyword is treated as comment text too.
+fn is_bare_endc_instance(inst: &Instance<'_>) -> bool {
+    let name = inst.name.as_ref();
+    let Some(head) = name.get(..4) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("endc") {
+        return false;
+    }
+    let rest = &name[4..];
+    if rest.is_empty() {
+        return inst.positional.is_empty() && inst.params.is_empty();
+    }
+    rest.starts_with("//") || rest.starts_with(';')
+}
+
 /// Consume the spans of a statement inside a skipped `.control` or
 /// `.protect` block, recursing into subckt bodies so the cursor stays
 /// aligned with the emission order.
@@ -455,8 +473,14 @@ impl Converter<'_> {
             if let Some(end_name) = skip_until {
                 let closes =
                     matches!(stmt, Stmt::Directive(d) if d.name.eq_ignore_ascii_case(end_name));
+                let closes_bare_endc = end_name == "endc"
+                    && matches!(stmt, Stmt::Instance(inst) if is_bare_endc_instance(inst));
                 if closes {
                     skip_until = None;
+                } else if closes_bare_endc {
+                    skip_until = None;
+                    out.directives.push(self.take_bare_endc());
+                    continue;
                 } else if let Stmt::Subckt(sub) = stmt {
                     if self.skip_subckt_body(sub, end_name, top_level, &mut out)? {
                         skip_until = None;
@@ -580,6 +604,10 @@ impl Converter<'_> {
                     out.directives.push(self.take_directive(dir));
                     closed = true;
                 }
+                Stmt::Instance(inst) if end_name == "endc" && is_bare_endc_instance(inst) => {
+                    out.directives.push(self.take_bare_endc());
+                    closed = true;
+                }
                 Stmt::Subckt(inner) => {
                     if self.skip_subckt_body(inner, end_name, top_level, out)? {
                         closed = true;
@@ -630,6 +658,20 @@ impl Converter<'_> {
             line: start + 1,
             end_line: end + 1,
             source: self.source(start, end),
+        }
+    }
+
+    fn take_bare_endc(&mut self) -> DirectiveData {
+        let (start, end) = self.cursor.next().unwrap();
+        let source = self.source(start, end);
+        DirectiveData {
+            label: None,
+            name: "endc".to_string(),
+            args: Vec::new(),
+            params: Vec::new(),
+            line: start + 1,
+            end_line: end + 1,
+            source,
         }
     }
 }

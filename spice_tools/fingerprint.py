@@ -164,8 +164,83 @@ class _Request:
     path: str
     kind: str
     parent: str | None = None
+    parent_dir: str | None = None
     line: int | None = None
     section: str | None = None
+
+
+class _PathAliaser:
+    """Rewrite configured directory or file prefixes to portable logical tokens."""
+
+    def __init__[P: PathArg](self, aliases: Mapping[P, str], cwd: str) -> None:
+        explicit: dict[str, str] = {}
+        derived: dict[str, str] = {}
+        for raw_prefix, raw_token in aliases.items():
+            prefix_text = (
+                raw_prefix if isinstance(raw_prefix, str) else os.fspath(raw_prefix)
+            )
+            if not prefix_text:
+                raise ValueError("path alias prefix must not be empty")
+            if not raw_token:
+                raise ValueError("path alias token must not be empty")
+            token = raw_token.rstrip("/\\") or raw_token
+            normalized = os.path.normpath(os.path.join(cwd, prefix_text))
+            explicit[normalized] = token
+            real = os.path.realpath(normalized)
+            if real != normalized:
+                derived.setdefault(real, token)
+        combined = {**derived, **explicit}
+        self._rules: list[tuple[str, str]] = sorted(
+            combined.items(), key=lambda item: len(item[0]), reverse=True
+        )
+
+    def _match(self, candidate: str) -> str | None:
+        for prefix, token in self._rules:
+            if candidate == prefix:
+                return token
+            if prefix == os.sep:
+                if candidate.startswith(os.sep):
+                    rel = candidate[len(os.sep) :]
+                    return f"{token}/{rel.replace(os.sep, '/')}"
+                continue
+            if candidate.startswith(prefix + os.sep):
+                rel = candidate[len(prefix) + len(os.sep) :]
+                return f"{token}/{rel.replace(os.sep, '/')}"
+        return None
+
+    def alias_path(self, value: str) -> str:
+        matched = self._match(value)
+        if matched is not None:
+            return matched
+        if os.path.isabs(value):
+            normalized = os.path.normpath(value)
+            if normalized != value:
+                matched = self._match(normalized)
+                if matched is not None:
+                    return matched
+            real = os.path.realpath(normalized)
+            if real != normalized:
+                matched = self._match(real)
+                if matched is not None:
+                    return matched
+        return value
+
+    def alias_token(self, token: str) -> str:
+        aliased = self.alias_path(token)
+        if aliased != token:
+            return aliased
+        eq = token.find("=", 1)
+        if eq > 0:
+            rhs = token[eq + 1 :]
+            aliased_rhs = self.alias_path(rhs)
+            if aliased_rhs != rhs:
+                return f"{token[: eq + 1]}{aliased_rhs}"
+        if token.startswith("-") and not token.startswith("--") and len(token) > 2:
+            tail = token[2:]
+            aliased_tail = self.alias_path(tail)
+            if aliased_tail != tail:
+                return f"{token[:2]}{aliased_tail}"
+        return token
 
 
 def _selected(scan: _Scan, section: str | None) -> Iterable[Reference]:
@@ -191,8 +266,8 @@ class _Walk:
         self.used: dict[str, str | None] = {}
         self.search: list[str] = []
         self.edges: list[dict[str, Any]] = []
-        self.seen: set[tuple[str, str, str | None]] = set()
-        self.resolved: dict[str, str] = {}
+        self.seen: set[tuple[str, str, str, str | None]] = set()
+        self.resolved: dict[str, tuple[str, str]] = {}
         self.dialect = "auto"
 
     def variable(self, name: str) -> str:
@@ -217,7 +292,11 @@ class _Walk:
             return name
         if request.parent is None:
             return os.path.join(self.cwd, name)
-        base = os.path.dirname(request.parent)
+        base = (
+            request.parent_dir
+            if request.parent_dir is not None
+            else os.path.dirname(request.parent)
+        )
         for directory in (base, *self.search, self.cwd):
             candidate = os.path.join(directory, name)
             if os.path.isfile(candidate):
@@ -237,15 +316,25 @@ class _Walk:
             try:
                 if request.kind == "search":
                     base = (
-                        os.path.dirname(request.parent) if request.parent else self.cwd
+                        request.parent_dir
+                        if request.parent_dir is not None
+                        else (
+                            os.path.dirname(request.parent)
+                            if request.parent
+                            else self.cwd
+                        )
                     )
                     directory = os.path.join(base, self.expand(request.path))
                     self.search.append(directory)
                     continue
                 resolved = self.resolve(request)
                 if resolved not in self.resolved:
-                    self.resolved[resolved] = os.path.realpath(resolved, strict=True)
-                path = self.resolved[resolved]
+                    real = os.path.realpath(resolved, strict=True)
+                    logical_dir = os.path.realpath(
+                        os.path.dirname(resolved), strict=True
+                    )
+                    self.resolved[resolved] = (real, logical_dir)
+                path, logical_dir = self.resolved[resolved]
                 section = self.expand(request.section) if request.section else None
                 self.edges.append(
                     {
@@ -256,7 +345,7 @@ class _Walk:
                         "section": section,
                     }
                 )
-                key = (path, request.kind, section)
+                key = (path, logical_dir, request.kind, section)
                 if key in self.seen:
                     continue
                 self.seen.add(key)
@@ -271,7 +360,7 @@ class _Walk:
                         )
                 if scan.references or section is not None:
                     children = [
-                        _Request(child, kind, path, line, corner)
+                        _Request(child, kind, path, logical_dir, line, corner)
                         for line, kind, child, corner in _selected(scan, section)
                     ]
                     pending.extend(reversed(children))
@@ -279,7 +368,7 @@ class _Walk:
                 raise FingerprintError(f"{context} -> {request.path}: {exc}") from exc
 
 
-def fingerprint_manifest(
+def fingerprint_manifest[P: PathArg](
     path: PathArg,
     *,
     dialect: str = "auto",
@@ -291,14 +380,20 @@ def fingerprint_manifest(
     simulator_version: str | None = None,
     cwd: PathArg | None = None,
     cache: PathArg | None = None,
+    path_aliases: Mapping[P, str] | None = None,
 ) -> dict[str, Any]:
     """Resolve direct and nested file references and return a deterministic manifest.
 
     Resolve top-level arguments against cwd, which defaults to the current
-    directory. An explicit environment mapping replaces
-    the process environment. env_vars adds scalar variables to track even
-    if they never occur in a path. The optional SQLite cache stores unresolved
-    references and section boundaries, independent of lookup order.
+    directory. Relative directives inside a file reached through a symlink
+    resolve beside the symlink's parent directory while content identity and
+    deduplication use the resolved target path. An explicit environment mapping
+    replaces the process environment. env_vars adds scalar variables to track
+    even if they never occur in a path. The optional SQLite cache stores
+    unresolved references and section boundaries, independent of lookup order.
+    path_aliases maps directory or file prefixes to logical tokens (longest
+    prefix first) before building the manifest and computing the digest, so
+    cross-run and cross-machine cache keys stay portable.
     """
     if mode not in ("checksum", "metadata"):
         raise ValueError(f"unknown fingerprint mode {mode!r}")
@@ -318,6 +413,7 @@ def fingerprint_manifest(
         dialect = command.simulator
     environment = dict(os.environ if env is None else env)
     cwd = os.path.abspath(cwd) if cwd is not None else os.getcwd()
+    aliaser = _PathAliaser(path_aliases, cwd) if path_aliases else None
     with closing(sqlite3.connect(cache)) if cache is not None else nullcontext() as db:
         inputs = _Inputs(mode, db)
         walk = _Walk(inputs, environment, cwd)
@@ -346,6 +442,49 @@ def fingerprint_manifest(
         profile = command.profile if command else None
         if profile is None and walk.dialect in {"ngspice", "hspice", "spectre"}:
             profile = parse_command([], simulator=walk.dialect).profile
+        if aliaser is None:
+            command_argv = command.argv if command else None
+            working_directory = cwd if command else None
+            used_env = walk.used
+            search_dirs = walk.search
+            files = sorted(inputs.files.values(), key=lambda item: item["path"])
+            references = walk.edges
+        else:
+            command_argv = (
+                tuple(aliaser.alias_token(tok) for tok in command.argv)
+                if command
+                else None
+            )
+            working_directory = aliaser.alias_path(cwd) if command else None
+            used_env = {
+                name: aliaser.alias_path(value) if value is not None else None
+                for name, value in walk.used.items()
+            }
+            search_dirs = [aliaser.alias_path(d) for d in walk.search]
+            files = sorted(
+                (
+                    {**item, "path": aliaser.alias_path(item["path"])}
+                    for item in inputs.files.values()
+                ),
+                key=lambda item: (
+                    item["path"],
+                    item.get("digest", ""),
+                    item.get("size", -1),
+                    item.get("mtime_ns", -1),
+                ),
+            )
+            references = [
+                {
+                    **edge,
+                    "parent": (
+                        aliaser.alias_path(edge["parent"])
+                        if edge["parent"] is not None
+                        else None
+                    ),
+                    "path": aliaser.alias_path(edge["path"]),
+                }
+                for edge in walk.edges
+            ]
         manifest = {
             "schema": _SCHEMA,
             "mode": mode,
@@ -353,12 +492,12 @@ def fingerprint_manifest(
             "fallback": dialect,
             "profile": profile,
             "simulator_version": simulator_version,
-            "command_digest": _hash(command.argv) if command else None,
-            "working_directory": cwd if command else None,
-            "environment": {name: _hash(value) for name, value in walk.used.items()},
-            "search_paths": walk.search,
-            "files": sorted(inputs.files.values(), key=lambda item: item["path"]),
-            "references": walk.edges,
+            "command_digest": _hash(command_argv) if command_argv is not None else None,
+            "working_directory": working_directory,
+            "environment": {name: _hash(value) for name, value in used_env.items()},
+            "search_paths": search_dirs,
+            "files": files,
+            "references": references,
         }
     return {"fingerprint": _hash(manifest), **manifest}
 

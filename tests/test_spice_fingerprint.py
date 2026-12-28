@@ -337,3 +337,304 @@ def test_missing_nested_reference_fails_after_warm_cache(tmp_path):
     leaf.unlink()
     with pytest.raises(spice.FingerprintError, match="test.scs:1.*cell.scs"):
         spice.fingerprint(top, mode="metadata", cache=cache)
+
+
+def test_symlink_deck_resolves_relative_includes_from_symlink_parent(tmp_path):
+    target_deck = put(
+        tmp_path / "assets/real/deck.sp",
+        """symlink test
+.include "models.inc"
+.lib "corners.lib" TT
+.end
+""",
+    )
+    target_decoy = put(tmp_path / "assets/real/models.inc", ".param origin=1\n")
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    staged_deck = staged_dir / "deck.sp"
+    staged_deck.symlink_to(target_deck)
+    staged_models = put(staged_dir / "models.inc", ".param origin=2\n")
+    staged_corners = put(
+        staged_dir / "corners.lib",
+        ".lib TT\n.param corner=1\n.endl TT\n",
+    )
+
+    manifest = spice.fingerprint_manifest(staged_deck, dialect="ngspice")
+    file_paths = {item["path"] for item in manifest["files"]}
+    assert file_paths == {
+        str(target_deck.resolve()),
+        str(staged_models.resolve()),
+        str(staged_corners.resolve()),
+    }
+    before = manifest["fingerprint"]
+    put(target_decoy, ".param origin=999\n")
+    assert spice.fingerprint(staged_deck, dialect="ngspice") == before
+    put(staged_models, ".param origin=3\n")
+    assert spice.fingerprint(staged_deck, dialect="ngspice") != before
+
+
+def test_same_target_via_two_symlink_dirs_expands_both_and_handles_cycles(tmp_path):
+    shared_sub = put(tmp_path / "shared/sub.sp", '.include "local.inc"\n')
+    shared_cycle = put(tmp_path / "shared/cycle.sp", '.include "loop/cycle.sp"\n')
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "sub.sp").symlink_to(shared_sub)
+    (dir_b / "sub.sp").symlink_to(shared_sub)
+    local_a = put(dir_a / "local.inc", ".param x=1\n")
+    local_b = put(dir_b / "local.inc", ".param x=2\n")
+    top = put(
+        tmp_path / "top.sp",
+        'top\n.include "dir_a/sub.sp"\n.include "dir_b/sub.sp"\n.end\n',
+    )
+    manifest = spice.fingerprint_manifest(top, dialect="ngspice")
+    file_paths = {item["path"] for item in manifest["files"]}
+    assert str(local_a.resolve()) in file_paths
+    assert str(local_b.resolve()) in file_paths
+    assert str(shared_sub.resolve()) in file_paths
+
+    cycle_dir = tmp_path / "cycle_dir"
+    cycle_dir.mkdir()
+    (cycle_dir / "cycle.sp").symlink_to(shared_cycle)
+    (cycle_dir / "loop").symlink_to(cycle_dir)
+    cycle_manifest = spice.fingerprint_manifest(
+        cycle_dir / "cycle.sp", dialect="ngspice"
+    )
+    assert [item["path"] for item in cycle_manifest["files"]] == [
+        str(shared_cycle.resolve())
+    ]
+
+
+def test_symlink_hspice_option_search_uses_symlink_parent(tmp_path):
+    target_deck = put(
+        tmp_path / "assets/deck.sp",
+        "title\n.option search='libs'\n.include 'cell.sp'\n.end\n",
+    )
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    staged_deck = staged / "deck.sp"
+    staged_deck.symlink_to(target_deck)
+    cell = put(staged / "libs/cell.sp", ".param v=1\n")
+    manifest = spice.fingerprint_manifest(staged_deck, dialect="hspice")
+    assert str(cell.resolve()) in {item["path"] for item in manifest["files"]}
+
+
+def test_path_aliases_portable_cross_run_cache_key(tmp_path):
+    def make_run(root_name: str, run_name: str, pdk_name: str):
+        root = tmp_path / root_name
+        run_dir = root / "runs" / run_name
+        pdk_dir = root / pdk_name
+        deck = put(
+            run_dir / "top.cir",
+            'demo\n.include "${PDK}/models.lib"\n.include "local.inc"\n.end\n',
+        )
+        put(run_dir / "local.inc", ".param w=1u\n")
+        put(pdk_dir / "models.lib", ".model nch nmos level=1\n")
+        (run_dir / "extra").mkdir(parents=True, exist_ok=True)
+        return run_dir, pdk_dir, deck
+
+    run1, pdk1, deck1 = make_run("machine_a", "2026-01-01-100", "pdk")
+    run2, pdk2, deck2 = make_run("machine_b", "2026-12-28-999", "shared_pdk")
+
+    cmd1 = ["ngspice", "-b", str(deck1), "-o", str(run1 / "sim.log")]
+    cmd2 = ["ngspice", "-b", str(deck2), "-o", str(run2 / "sim.log")]
+    env1 = {"PDK": str(pdk1), "CORNER": "tt"}
+    env2 = {"PDK": str(pdk2), "CORNER": "tt"}
+
+    raw1 = spice.fingerprint(
+        deck1,
+        cwd=run1,
+        command=cmd1,
+        search_paths=[run1 / "extra", pdk1],
+        env=env1,
+        env_vars=["CORNER"],
+    )
+    raw2 = spice.fingerprint(
+        deck2,
+        cwd=run2,
+        command=cmd2,
+        search_paths=[run2 / "extra", pdk2],
+        env=env2,
+        env_vars=["CORNER"],
+    )
+    assert raw1 != raw2
+
+    m1 = spice.fingerprint_manifest(
+        deck1,
+        cwd=run1,
+        command=cmd1,
+        search_paths=[run1 / "extra", pdk1],
+        env=env1,
+        env_vars=["CORNER"],
+        path_aliases={run1: "<run>", pdk1: "<pdk>"},
+    )
+    m2 = spice.fingerprint_manifest(
+        deck2,
+        cwd=run2,
+        command=cmd2,
+        search_paths=[run2 / "extra", pdk2],
+        env=env2,
+        env_vars=["CORNER"],
+        path_aliases={run2: "<run>", pdk2: "<pdk>"},
+    )
+    assert m1 == m2
+    assert m1["working_directory"] == "<run>"
+    assert m1["search_paths"] == ["<run>/extra", "<pdk>"]
+    assert [item["path"] for item in m1["files"]] == [
+        "<pdk>/models.lib",
+        "<run>/local.inc",
+        "<run>/top.cir",
+    ]
+    assert m1["references"][0]["path"] == "<run>/top.cir"
+    assert m1["references"][1]["parent"] == "<run>/top.cir"
+    assert m1["references"][1]["path"] == "<pdk>/models.lib"
+
+    # Content and non-path env changes still invalidate the aliased key.
+    put(run2 / "local.inc", ".param w=2u\n")
+    assert (
+        spice.fingerprint(
+            deck2,
+            cwd=run2,
+            command=cmd2,
+            search_paths=[run2 / "extra", pdk2],
+            env=env2,
+            env_vars=["CORNER"],
+            path_aliases={run2: "<run>", pdk2: "<pdk>"},
+        )
+        != m1["fingerprint"]
+    )
+
+
+def test_path_aliases_longest_prefix_boundary_and_validation(tmp_path):
+    root = tmp_path / "ws"
+    run_dir = root / "runs/r1"
+    sibling_dir = root / "runs/r10"
+    deck = put(
+        run_dir / "top.scs",
+        'include "../r10/sib.scs"\ninclude "local.scs"\n',
+    )
+    put(run_dir / "local.scs", "parameters a=1\n")
+    put(sibling_dir / "sib.scs", "parameters b=2\n")
+
+    # Empty aliases produce the exact same result as None.
+    assert spice.fingerprint(deck) == spice.fingerprint(deck, path_aliases={})
+
+    manifest = spice.fingerprint_manifest(
+        deck,
+        cwd=run_dir,
+        command=[
+            "spectre",
+            f"-I{run_dir}",
+            f"+log={run_dir}/sim.log",
+            str(deck),
+        ],
+        path_aliases={root: "<root>", run_dir: "<run>"},
+    )
+    assert [item["path"] for item in manifest["files"]] == [
+        "<root>/runs/r10/sib.scs",
+        "<run>/local.scs",
+        "<run>/top.scs",
+    ]
+    assert manifest["search_paths"] == ["<run>"]
+
+    with pytest.raises(ValueError, match="prefix"):
+        spice.fingerprint(deck, path_aliases={"": "<x>"})
+    with pytest.raises(ValueError, match="token"):
+        spice.fingerprint(deck, path_aliases={run_dir: ""})
+
+
+def test_cli_fingerprint_path_alias(tmp_path):
+    run1 = tmp_path / "run1"
+    run2 = tmp_path / "run2"
+    d1 = put(run1 / "top.scs", 'include "a.scs"\n')
+    put(run1 / "a.scs", "parameters x=1\n")
+    d2 = put(run2 / "top.scs", 'include "a.scs"\n')
+    put(run2 / "a.scs", "parameters x=1\n")
+
+    runner = CliRunner()
+    r1 = runner.invoke(
+        main,
+        ["fingerprint", str(d1), "--path-alias", f"{run1}=<run>", "--manifest"],
+    )
+    r2 = runner.invoke(
+        main,
+        ["fingerprint", str(d2), "--path-alias", f"{run2}=<run>", "--manifest"],
+    )
+    assert r1.exit_code == 0, r1.output
+    assert r2.exit_code == 0, r2.output
+    assert json.loads(r1.output) == json.loads(r2.output)
+
+    bad = runner.invoke(main, ["fingerprint", str(d1), "--path-alias", "no_equals"])
+    assert bad.exit_code != 0
+    assert "PREFIX=TOKEN" in bad.output
+
+
+def test_ngspice_pre_osdi_in_control_and_bare_endc_fingerprint(tmp_path):
+    osdi_a = tmp_path / "models/my bsim.osdi"
+    osdi_a.parent.mkdir(parents=True, exist_ok=True)
+    osdi_a.write_bytes(b"\x7fELF\x00\x01\x02bsim-v1")
+    osdi_b = tmp_path / "extra.osdi"
+    osdi_b.write_bytes(b"\x7fELF\x00\x01\x02extra-v1")
+
+    deck = put(
+        tmp_path / "top.cir",
+        """ngspice osdi test
+.control
+pre_osdi "models/my bsim.osdi"
+pre_osdi ${EXTRA_OSDI} ; comment
+wrdata nonexistent_output.dat v(out)
+endc
+R1 in out 1k
+.end
+""",
+    )
+    env = {"EXTRA_OSDI": "extra.osdi"}
+    manifest = spice.fingerprint_manifest(deck, env=env)
+    assert manifest["dialect"] == "ngspice"
+    assert names(manifest) == {"top.cir", "my bsim.osdi", "extra.osdi"}
+    leaf_refs = [r for r in manifest["references"] if r["kind"] == "leaf"]
+    assert len(leaf_refs) == 2
+    before = manifest["fingerprint"]
+
+    osdi_a.write_bytes(b"\x7fELF\x00\x01\x02bsim-v2")
+    assert spice.fingerprint(deck, env=env) != before
+
+
+def test_symlink_pre_osdi_and_path_aliases_combined(tmp_path):
+    shared_deck = put(
+        tmp_path / "assets/deck.cir",
+        """combined test
+.control
+pre_osdi "local.osdi"
+endc
+.include "local.inc"
+.end
+""",
+    )
+    manifests = []
+    for name in ("run_one", "run_two"):
+        run_dir = tmp_path / "runs" / name
+        run_dir.mkdir(parents=True)
+        staged = run_dir / "deck.cir"
+        staged.symlink_to(shared_deck)
+        (run_dir / "local.osdi").write_bytes(b"\x7fELFosdi-bytes")
+        put(run_dir / "local.inc", ".param vdd=1.0\n")
+        manifests.append(
+            spice.fingerprint_manifest(
+                staged,
+                cwd=run_dir,
+                command=["ngspice", "-b", str(staged)],
+                path_aliases={
+                    run_dir: "<run>",
+                    tmp_path / "assets": "<assets>",
+                },
+            )
+        )
+    assert manifests[0] == manifests[1]
+    assert [item["path"] for item in manifests[0]["files"]] == [
+        "<assets>/deck.cir",
+        "<run>/local.inc",
+        "<run>/local.osdi",
+    ]

@@ -694,3 +694,28 @@ def test_references_cli_source_order(tmp_path):
     assert json.loads(result.output) == [
         {"line": 1, "kind": "leaf", "path": "part one.vec", "section": None}
     ]
+
+
+def test_ngspice_pre_osdi_in_control_and_bare_endc(tmp_path):
+    deck = _write(
+        tmp_path,
+        "osdi.cir",
+        """osdi demo
+.control
+  pre_osdi "model dir/bsimcmg.osdi"
+  PRE_OSDI 'asmhemt.osdi' extra.osdi ; load models
+  wrdata results.txt v(out)
+endc
+R1 in out 1k
+.end
+""",
+    )
+    netlist = spice_tools.parse(deck)
+    assert netlist.dialect == "ngspice"
+    assert [d.name for d in netlist.directives()] == ["control", "endc", "end"]
+    assert [i.name for i in netlist.instances()] == ["R1"]
+    assert netlist.references() == [
+        (3, "leaf", "model dir/bsimcmg.osdi", None),
+        (4, "leaf", "asmhemt.osdi", None),
+        (4, "leaf", "extra.osdi", None),
+    ]
