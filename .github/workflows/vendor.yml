@@ -53,6 +53,17 @@ jobs:
             cd "$scratch"/source/open_eda_file_tools-*
             export CARGO_HOME="$scratch/cargo" CARGO_NET_OFFLINE=true
             python3 scripts/check_vendored_crates.py
+            # maturin sdist stamps deterministic 2006-07-23 mtimes on every
+            # archive member, so Cargo would treat workspace sources as older
+            # than restored .wheel-target artifacts. Invalidate only workspace
+            # crates while keeping third-party vendored crates cached.
+            find src core crates -type f -exec touch {} +
+            for profile in dev release dist; do
+              cargo clean --offline --locked --profile "$profile" \
+                -p spice-netlist-syntax \
+                -p open-eda-file-tools-core \
+                -p open-eda-file-tools-native
+            done
             cargo check --offline --locked -p open-eda-file-tools-core
             "$scratch/build-env/bin/maturin" build --release --locked \
               --interpreter "$scratch/build-env/bin/python" --out "$scratch/wheel"
@@ -63,7 +74,7 @@ jobs:
           uv pip install --python "$scratch/wheel-env/bin/python" "$scratch"/wheel/*.whl
           "$scratch/wheel-env/bin/python" -c '
           from importlib.resources import files
-          import def_tools, lef_tools, liberty_tools, pex_tools, sdc_tools, viewer
+          import def_tools, lef_tools, liberty_tools, pex_tools, sdc_tools, spice_tools, viewer, waveform_tools
           assert files(viewer).joinpath("static", "app.js").is_file()
           '
           printf 'library (packaged) { cell (BUF) { area : 1; } }\n' > fixture.lib
