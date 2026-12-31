@@ -3,7 +3,7 @@
 This document is the single-page reference for AI coding agents consuming
 `open-eda-file-tools`. It covers all six Python libraries (`liberty_tools`,
 `lef_tools`, `def_tools`, `sdc_tools`, `pex_tools`, `spice_tools`) and all seven
-command-line entry points (`liberty-tools`, `liberty-format`, `liberty-view`,
+command-line entry points (`liberty-tools`,
 `lef-tools`, `def-tools`, `sdc-tools`, `pex-tools`, `spice-tools`).
 
 Text-format readers detect gzip from the file contents. Commands that infer
@@ -31,7 +31,7 @@ framing. Parse filters and thread counts leave these values unchanged.
 | Read memory, state table, modes, test cell, electromigration | `cell.memory()`, `cell.statetable()`, `cell.test_cell()`, `pin.electromigrations()` | `memory_read` / `memory_write` sit on pins, buses and bundles | `lt.Memory` / `lt.StateTable` / `lt.TestCell` / `list[lt.Electromigration]` |
 | Read library wire/voltage groups and scaled cells | `doc.voltage_map(name)`, `doc.wire_load(name)`, `doc.scaled_cell(name, condition)` | Scaled cells stay out of `doc.cells()` and the table exports; filter by base name | `lt.WireLoad` / `lt.Cell` |
 | Compare two Liberty libraries | `liberty_tools.compare(a, b, ...)` | Aligns grids by axis role, never guesses | `Comparison` |
-| Format a Liberty file transparently | `liberty-tools format FILE` (or `liberty-format FILE`) | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
+| Format a Liberty file transparently | `liberty-tools format FILE` | `--in-place`, `--check`, `-o PATH` | Formatted `.lib` |
 | Parse cell LEF macros, pins, ports, rects | `lef_tools.parse_lef(paths, macros=...)` | Coordinates always in **LEF microns** | `LefLibrary` |
 | Read the tech-LEF stack and vias | `lef_tools.parse_lef(paths, macros=[])` → `library.layers()`, `library.layer(name)`, `library.vias()` | Stack in declaration order, dimensions in microns | `LefLayer`, `LefVia` |
 | Query routing-layer spacing and cut counts | `layer.min_spacing(width_um, parallel_run_um)`, `layer.min_cuts(width_um)` | Microns and integer cut counts | `float \| None`, `int` |

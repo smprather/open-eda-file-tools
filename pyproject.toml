@@ -6,16 +6,12 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
   "click>=8.4.1",
-  "fastapi>=0.136.3",
   "polars>=2.1.0",
   "rich-click>=1.9.8",
-  "uvicorn[standard]>=0.48.0",
 ]
 
 [project.scripts]
-liberty-view = "viewer.__main__:main"
 liberty-tools = "liberty_tools.cli:main"
-liberty-format = "liberty_tools.cli:format_main"
 pex-tools = "pex_tools.cli:main"
 lef-tools = "lef_tools.cli:main"
 def-tools = "def_tools.cli:main"
@@ -38,8 +34,6 @@ python-source = "."
 # non-editable wheel install (`uv tool install .` / `uv build --wheel`).
 include = [
   { path = "vendor/cargo/**/*", format = "sdist" },
-  "viewer/**/*.py",
-  "viewer/static/*",
   "liberty_format/**/*.py",
   "lef_tools/*.py",
   "lef_tools/py.typed",

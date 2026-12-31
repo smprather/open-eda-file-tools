@@ -10,7 +10,7 @@ command-line tool for each. One package, one version, one install.
 
 | Format | Python package | Commands | Guide |
 | --- | --- | --- | --- |
-| Liberty `.lib` | `liberty_tools` | `liberty-tools format`, `liberty-format`, `liberty-view` | [docs/liberty.md](docs/liberty.md) |
+| Liberty `.lib` | `liberty_tools` | `liberty-tools format` | [docs/liberty.md](docs/liberty.md) |
 | Cell and technology LEF `.lef` | `lef_tools` | `lef-tools` | [docs/lef.md](docs/lef.md) |
 | DEF `.def` | `def_tools` | `def-tools` | [docs/def.md](docs/def.md) |
 | SDC `.sdc`, `.sdc.gz` | `sdc_tools` | `sdc-tools` | [docs/sdc.md](docs/sdc.md) |
@@ -85,12 +85,15 @@ lt.parse_file(path, max_memory_bytes=4 * 1024**3)  # Linux RSS ceiling -> Memory
 lt.LibraryIndex.open(path).cell("and2_x1")  # index once, parse cells on demand
 ```
 
-Two commands work on Liberty files directly:
+One command works on Liberty files directly:
 
 ```bash
-liberty-view cells.lib          # browse cells, tables, waveforms and logic symbols in a browser
 liberty-tools format cells.lib  # re-indent by brace depth without changing a token
 ```
+
+For interactive browsing, see the standalone companion apps
+[`liberty-view`](https://github.com/smprather/liberty-view) and
+[`def-view`](https://github.com/smprather/def-view).
 
 ### LEF
 

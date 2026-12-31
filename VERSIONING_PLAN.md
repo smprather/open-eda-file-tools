@@ -2,9 +2,9 @@
 
 `open-eda-file-tools` is a single project with one `pyproject.toml`, one
 `Cargo.toml`, and one version. It ships several libraries (`liberty_tools`,
-`lef_tools`, `def_tools`, `sdc_tools`) and command-line tools (`liberty-view`,
-`liberty-tools format`, `lef-tools`, `def-tools`, `sdc-tools`) from the same
-source tree, the same release, and the same version number.
+`lef_tools`, `def_tools`, `sdc_tools`) and command-line tools (`liberty-tools
+format`, `lef-tools`, `def-tools`, `sdc-tools`) from the same source tree, the
+same release, and the same version number.
 
 | File | Role |
 | --- | --- |

@@ -1,10 +1,11 @@
-# Liberty Tools (`liberty_tools` / `liberty-tools` / `liberty-view`)
+# Liberty Tools (`liberty_tools` / `liberty-tools`)
 
 The `liberty_tools` library parses Liberty `.lib` / `.lib.gz` files in Rust and
 exposes cells, pins, timing arcs, tables, power and CCS/CCSN data to Python.
 This guide covers the behavior behind the API; the typed signatures are in
 [`ai-api.md`](ai-api.md) and the command-line options for `liberty-tools format`
-and `liberty-view` are in [`cli.md`](cli.md).
+are in [`cli.md`](cli.md). Interactive browsing lives in the standalone
+[`liberty-view`](https://github.com/smprather/liberty-view) repository.
 
 ## Basic Usage
 

@@ -313,47 +313,6 @@ def combo_case(tmp: Path, path: Path, data: bytes, iterations: int) -> dict:
     }
 
 
-def annotation_cases(iterations: int) -> list[dict]:
-    javascript = r"""
-    const fs = require("node:fs");
-    const vm = require("node:vm");
-    const crypto = require("node:crypto");
-    const source = fs.readFileSync(process.argv[1], "utf8")
-      .split('document.addEventListener("keydown", _treeKey);')[0];
-    const annotate = vm.runInNewContext(source + "\n_annotateIndices");
-    const results = [];
-    for (const count of [2000, 4000, 8000]) {
-      const text = 'vector (t) {\n  index_1 ("1");\n  values ("2");\n}\n'.repeat(count);
-      const expected = annotate(text, {t: ["slew"]});
-      const samples = [];
-      for (let i = 0; i < Number(process.argv[2]); i++) {
-        const start = performance.now();
-        const result = annotate(text, {t: ["slew"]});
-        samples.push(performance.now() - start);
-        if (result !== expected) throw new Error("annotation output changed");
-      }
-      const ordered = samples.slice().sort((a, b) => a - b);
-      const median = (ordered[Math.floor((ordered.length - 1) / 2)] +
-        ordered[Math.floor(ordered.length / 2)]) / 2;
-      results.push({vectors: count, input_bytes: text.length, median_ms: median, samples_ms: samples,
-        output_sha256: crypto.createHash("sha256").update(expected).digest("hex")});
-    }
-    console.log(JSON.stringify(results));
-    """
-    return json.loads(
-        subprocess.check_output(
-            [
-                "node",
-                "-e",
-                javascript,
-                str(RUNTIME_ROOT / "viewer/static/app.js"),
-                str(iterations),
-            ],
-            text=True,
-        )
-    )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -366,12 +325,10 @@ def main() -> None:
             "traverse",
             "frame",
             "format",
-            "viewer",
             "compare",
             "writer",
             "boolean",
             "combo",
-            "annotation",
             "_frame_memory",
             "_format_memory",
             "_writer_memory",
@@ -427,7 +384,6 @@ def main() -> None:
             "frame": [2000],
             "format": [100000],
             "writer": [500, 1000, 2000, 4000],
-            "viewer": [16000],
         }
         if not args.input:
             for size in sizes.get(args.workload, []):
@@ -452,9 +408,6 @@ def main() -> None:
             memories = {}
         if args.workload == "boolean":
             cases.extend(boolean_scaling(tmp, args.iterations))
-            paths = []
-        if args.workload == "annotation":
-            cases.extend(annotation_cases(args.iterations))
             paths = []
         for path in paths:
             if args.workload == "storage":
@@ -579,18 +532,6 @@ def run_case(workload: str, path: Path, iterations: int, data: bytes) -> list[di
             base
             | {"phase": "structural sequential flags"}
             | measure(lambda: _sequential_flags(path), iterations),
-        ]
-    if workload == "viewer":
-        from viewer.data import LibertyData
-
-        viewer = LibertyData.load(str(path))
-        return [
-            base | {"cell": name} | measure(lambda: viewer.cell_tree(name), iterations)
-            for name in names[:2]
-        ] + [
-            base
-            | {"phase": "filtered page"}
-            | measure(lambda: viewer.cell_names("0", 100, 100), iterations)
         ]
     doc = lt.parse_file(path, skip_tables=workload == "traverse")
     if workload == "traverse":

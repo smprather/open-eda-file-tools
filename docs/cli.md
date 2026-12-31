@@ -5,8 +5,7 @@ package and version:
 
 | Command | Purpose |
 | --- | --- |
-| `liberty-tools format` (`liberty-format`) | Reformat a Liberty (`.lib` / `.lib.gz`) file by brace depth, provably without changing its token stream. |
-| `liberty-view` | Serve the local browser viewer (and HTTP JSON API) for a Liberty library. |
+| `liberty-tools format` | Reformat a Liberty (`.lib` / `.lib.gz`) file by brace depth, provably without changing its token stream. |
 | `lef-tools` | Query cell LEF macro dimensions, pins, ports, rectangles, and polygons (in microns). |
 | `def-tools` | Dump placed instance bboxes (CSV/Parquet/table in microns), query routed net shapes, build binary DEF caches, and benchmark storage IO. |
 | `sta-tools` | Report timing-data roles and domains or export OTD windows. |
@@ -20,11 +19,10 @@ Every command supports `-h` / `--help` and `--version`.
 
 ---
 
-## `liberty-tools format` (and `liberty-format`)
+## `liberty-tools format`
 
 ```text
 Usage: liberty-tools format [OPTIONS] FILE
-       liberty-format [OPTIONS] FILE
 ```
 
 | Option | Default | Meaning |
@@ -41,38 +39,8 @@ The formatter detects gzip by its signature and compares tokens with the
 decompressed input. It preserves literal line endings inside quoted values.
 An output path receives plain UTF-8 text even if it ends in `.gz`.
 
----
-
-## `liberty-view`
-
-```text
-Usage: liberty-view [OPTIONS] [LIBERTY_FILE]
-```
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `-p, --port INTEGER` | `8000` | First TCP port to try; scans forward if busy. |
-| `--host TEXT` | `127.0.0.1` | Bind address. |
-| `--open-browser / --no-open-browser` | `--open-browser` | Open a browser tab when ready. |
-| `--exit-on-close / --no-exit-on-close` | `--exit-on-close` | Exit shortly after the browser tab closes. |
-
-The viewer opens one index per process and reuses the most recently parsed
-cell across tree and table requests. Use **Load more cells** to continue past
-the first page of a filtered or unfiltered list. Plots show native Liberty
-values with the declared unit multiplier in the axis label.
-
-Its HTTP endpoints include the following.
-
-- `GET /api/ready` warms the index and returns an empty HTTP 204 response.
-- `GET /api/meta` returns library metadata, templates, and driver waveforms.
-- `GET /api/cells?filter=<substr>&offset=0&limit=200` returns a filtered cell page.
-- `GET /api/cells/{cell}` returns pins, buses, bundles, arcs, and table metadata.
-- `GET /api/cells/{cell}/source` returns cell source up to one million characters,
-  with the original character count.
-- `GET /api/table?cell=...&pin=...&group=...&arc_index=...&table=...` returns full table
-  values. Nonfinite samples are represented as JSON `null` and plotted as gaps.
-  Include `container=bus:<name>` or `container=bundle:<name>` for members.
-
+`liberty-view` now lives in its own standalone repository:
+[`smprather/liberty-view`](https://github.com/smprather/liberty-view).
 
 ---
 

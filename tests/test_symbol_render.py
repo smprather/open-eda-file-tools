@@ -13,17 +13,10 @@ def test_logic_symbol_xor_precedes_and():
         pytest.skip("node is required for symbol renderer smoke test")
     script = r"""
       const assert = require("node:assert/strict");
-      const fs = require("node:fs");
-      const vm = require("node:vm");
-      const context = { window: {} };
-      vm.runInNewContext(fs.readFileSync("viewer/static/symbol.js", "utf8"), context);
-      const svg = expr => context.window.functionToSvg(expr, "Y");
       (async () => {
         const { parse } = await import("./logic2svg/src/parse.js");
         for (const expr of ["A & B ^ C", "A B ^ C"]) {
           assert.deepEqual(parse(expr), parse("A & (B ^ C)"));
-          assert.equal(svg(expr), svg("A & (B ^ C)"));
-          assert.notEqual(svg(expr), svg("(A & B) ^ C"));
         }
       })().catch(err => { console.error(err); process.exitCode = 1; });
     """
@@ -41,8 +34,6 @@ def test_logic_symbol_bubbles_stay_small():
 
     script = textwrap.dedent(
         r"""
-        const fs = require("fs");
-        const vm = require("vm");
         const { pathToFileURL } = require("url");
 
         function bubbleRadii(svg) {
@@ -67,22 +58,6 @@ def test_logic_symbol_bubbles_stay_small():
 
         const cases = ["!(A&B)", "!(A+B)", "!A + !B", "!(A&B&C)"];
         const outputPreferred = "!(A&B) + C";
-        const source = fs.readFileSync("viewer/static/symbol.js", "utf8");
-        const context = { window: {} };
-        vm.runInNewContext(source, context);
-        const viewer = cases.map((expr) => ({
-          expr,
-          radii: bubbleRadii(context.window.functionToSvg(
-            expr,
-            "Y",
-            { minWidthRatio: 0.5, dots: false, demorgan: true, fitHeight: [90, 280] }
-          )),
-        }));
-        const viewerOutputPreferred = outputBubbleCount(context.window.functionToSvg(
-          outputPreferred,
-          "Y",
-          { minWidthRatio: 0.5, dots: false, demorgan: true, fitHeight: [90, 280] }
-        ));
 
         (async () => {
           const root = process.cwd();
@@ -101,12 +76,8 @@ def test_logic_symbol_bubbles_stay_small():
             { minWidthRatio: 0.5 }
           )));
           console.log(JSON.stringify({
-            viewer,
             logic2svg,
-            outputPreferred: {
-              viewer: viewerOutputPreferred,
-              logic2svg: logic2svgOutputPreferred,
-            },
+            outputPreferred: logic2svgOutputPreferred,
           }));
         })().catch((err) => {
           console.error(err && err.stack ? err.stack : err);
@@ -123,9 +94,8 @@ def test_logic_symbol_bubbles_stay_small():
     )
     rendered = json.loads(result.stdout)
 
-    for renderer_cases in (rendered["viewer"], rendered["logic2svg"]):
-        for case in renderer_cases:
-            assert case["radii"], case["expr"]
-            assert max(case["radii"]) <= 4, case
+    for case in rendered["logic2svg"]:
+        assert case["radii"], case["expr"]
+        assert max(case["radii"]) <= 4, case
 
-    assert rendered["outputPreferred"] == {"viewer": 1, "logic2svg": 1}
+    assert rendered["outputPreferred"] == 1

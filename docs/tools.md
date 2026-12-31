@@ -6,7 +6,7 @@ command-line front ends:
 
 | Domain | Python Library | CLI Entry Points | Guide |
 | --- | --- | --- | --- |
-| Liberty (`.lib`, `.lib.gz`) | `liberty_tools`, `liberty_format`, `viewer` | `liberty-tools format`, `liberty-format`, `liberty-view` | [`docs/liberty.md`](liberty.md), [`docs/ai-api.md`](ai-api.md), [`docs/cli.md`](cli.md) |
+| Liberty (`.lib`, `.lib.gz`) | `liberty_tools`, `liberty_format` | `liberty-tools format` | [`docs/liberty.md`](liberty.md), [`docs/ai-api.md`](ai-api.md), [`docs/cli.md`](cli.md) |
 | Cell LEF (`.lef`, `.lef.gz`) | `lef_tools` | `lef-tools` | [`docs/lef.md`](lef.md) |
 | DEF (`.def`, `.def.gz`) | `def_tools` | `def-tools` | [`docs/def.md`](def.md) |
 | OTD (`.otd`, `.otd.gz`) — open timing data, clock/data roles | `timing_data.otd`, `timing_data` | `sta-tools` | [Timing-data API](timing-data.md) · [OTD specification](otd.md) |

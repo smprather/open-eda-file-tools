@@ -50,7 +50,7 @@ SUITES = {
         (),
     ),
     "timing": (("timing_data/*",), ("test_timing_data.py",), (), ()),
-    "viewer": (("viewer/*", "logic2svg/*"), ("test_liberty_viewer*.py", "test_symbol_render.py"), (), ()),
+    "logic2svg": (("logic2svg/*",), ("test_symbol_render.py",), (), ()),
     "otd": (("src/otd.rs", "core/src/publication.rs"), ("test_generated_design.py",), ("publication::",), ()),
     "input": (("core/src/input.rs",), (), ("input::",), ()),
     "threads": (("core/src/threads.rs", "src/threads.rs"), ("test_io_config.py",), ("threads::",), ()),
