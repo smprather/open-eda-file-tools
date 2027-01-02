@@ -103,6 +103,11 @@ def command(argv: tuple[str, ...]) -> None:
     help="Map a path prefix to a logical token (PREFIX=TOKEN) before hashing.",
 )
 @click.option(
+    "--ignore-comments",
+    is_flag=True,
+    help="Hash SPICE/Spectre sources without comments and blank lines.",
+)
+@click.option(
     "--manifest", is_flag=True, help="Print JSON with file identities and references."
 )
 def fingerprint(
@@ -116,6 +121,7 @@ def fingerprint(
     simulator_version: str | None,
     invocation: str | None,
     path_aliases: tuple[str, ...],
+    ignore_comments: bool,
     manifest: bool,
 ) -> None:
     """Fingerprint a top deck and its resolved inputs."""
@@ -149,6 +155,7 @@ def fingerprint(
             env=environment,
             env_vars=names,
             path_aliases=aliases or None,
+            ignore_comments=ignore_comments,
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc

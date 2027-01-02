@@ -767,6 +767,15 @@ docs/spice/          reference notes (sources referenced, not copied)
   body lines contribute to `Subckt.params`, leaving `instances()` /
   `statements()` free of a `parameters` pseudo-instance.
 
+- **Comment-insensitive fingerprints fail toward a cache miss.**
+  `content::significant_text` in the syntax crate removes comments for
+  `fingerprint(ignore_comments=True)`. Equal output must mean an equal
+  netlist, so keep anything that might not be a comment (`.control` text,
+  protected bodies, `*#` commands, backslash joins, `$`/`//` that may start a
+  value). Line 1 of a root deck is its title and leaves an empty line when it
+  is a comment. Reference line numbers stay in the manifest but not in its
+  hash. Keys without the option must not change.
+
 ## Waveform package (`waveform_tools/`)
 
 `waveform_tools` reads waveform files: signal values against time or

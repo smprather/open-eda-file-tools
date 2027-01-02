@@ -24,8 +24,9 @@ SUITES = {
         ("pex_api",),
     ),
     "spice": (
-        ("spice_tools/*", "core/src/spice.rs", "src/spice.rs", "crates/spice-netlist-syntax/*"),
-        ("test_spice.py",),
+        ("spice_tools/*", "core/src/spice.rs", "core/src/spice/*", "src/spice.rs",
+         "crates/spice-netlist-syntax/*"),
+        ("test_spice*.py",),
         (),
         ("spice_api",),
     ),

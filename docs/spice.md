@@ -289,6 +289,50 @@ SQLite cache across CLI invocations. It stores unresolved statements, including
 paths and section selectors. Each walk repeats filename lookup to catch
 new files earlier on the search path.
 
+### Ignoring comments
+
+```python
+key = fingerprint("top.cir", dialect="ngspice", ignore_comments=True)
+```
+
+`ignore_comments=True` (`--ignore-comments` on the CLI) keeps the key stable
+when only comments or blank lines change, in the deck or in any netlist it
+includes. Each SPICE or Spectre file's `digest` in `files` then covers its
+decoded text without them, so recompressing a gzip file does not matter
+either. Vectors, `pre_osdi` binaries, other data leaves and Verilog-A files
+keep their stored-byte digests. The manifest gains `"ignore_comments": true`.
+Its `references` still give real source lines, but line numbers leave the key.
+The option needs `checksum` mode and raises `ValueError` with `metadata`.
+
+Comments follow the dialect of each `simulator lang=` section:
+
+| Removed | Where |
+| --- | --- |
+| `*` lines | Every dialect, including inside `.control` blocks |
+| `$` lines | HSPICE, ngspice, LTspice |
+| `//` lines and inline `//` | Every dialect |
+| Inline `$` | HSPICE |
+| Inline `;` | ngspice, LTspice |
+| `/* ... */` filling whole lines or ending a line | Spectre |
+
+Text that might not be a comment stays in the key, so a doubtful case costs a
+new simulation and never reuses a stale one:
+
+- Inside `.control` blocks only `*` lines and blank lines are removed, because
+  `$name` and `;` can be command text. `.protect` and `//pragma protect` bodies
+  are kept whole.
+- Comments that tools act on are kept: ngspice `*# command`, `*relxpert:`,
+  `*ultrasim:` and pragmas.
+- A delimiter that could start a value is kept, as in `.include $PDK/x.sp` or
+  `.param a=$b`. Lines joined by a trailing backslash are kept as written.
+- Line 1 of the top deck is its title. Title text counts, and a comment there
+  can be reworded, but adding or removing it changes the key: without it the
+  next line becomes the title.
+- A comment placed between a statement and its `+` continuation can be
+  reworded, but adding or removing it changes the key.
+- With `dialect="auto"` comments can influence detection of the top deck's
+  dialect, which is part of the key. Pass `dialect=` or `command=` to fix it.
+
 ### Resolution and run identity
 
 - The top deck and command arguments resolve against `cwd`, which defaults
@@ -338,6 +382,7 @@ spice-tools references FILE
 spice-tools fingerprint top.scs --mode metadata --cache stack.sqlite
 spice-tools fingerprint top.scs --command "spectre top.scs +mt=8" --env CORNER --manifest
 spice-tools fingerprint top.cir --path-alias /path/to/run=<run> --path-alias /path/to/pdk=<pdk>
+spice-tools fingerprint top.cir --dialect ngspice --ignore-comments
 spice-tools summary FILE
 spice-tools subckts FILE [--output PATH]
 spice-tools instances FILE [--subckt NAME] [--output PATH]

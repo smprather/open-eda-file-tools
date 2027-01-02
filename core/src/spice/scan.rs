@@ -5,6 +5,7 @@ use super::references::{
 };
 use super::{Dialect, FileReference, convert_params, path_dialect};
 use crate::{Error, input};
+use spice_netlist_syntax::content::{SourceRole, significant_text};
 use spice_netlist_syntax::detect::detect_dialect;
 use spice_netlist_syntax::dialect::get_dialect;
 use spice_netlist_syntax::ir::Stmt;
@@ -17,6 +18,8 @@ use std::path::Path;
 pub struct DependencyScan {
     pub dialect: Dialect,
     pub digest: Option<String>,
+    /// Digest of the decoded text without comments and blank lines, if asked for.
+    pub content_digest: Option<String>,
     pub references: Vec<FileReference>,
     /// Opening line, closing line (inclusive), and section name.
     pub sections: Vec<(usize, usize, String)>,
@@ -38,15 +41,40 @@ pub fn scan_dependencies(
     dialect: Option<Dialect>,
     checksum: bool,
 ) -> Result<DependencyScan, Error> {
+    scan_with_content(path, dialect, checksum, None)
+}
+
+/// Like [`scan_dependencies`]. With a role, the same read also fills
+/// [`DependencyScan::content_digest`].
+pub fn scan_with_content(
+    path: &Path,
+    dialect: Option<Dialect>,
+    checksum: bool,
+    content: Option<SourceRole>,
+) -> Result<DependencyScan, Error> {
     let (bytes, digest) = input::read_bytes(path, checksum)?;
     let digest = digest.or_else(|| checksum.then(|| hash_bytes(&bytes)));
-    let text = String::from_utf8(bytes)
-        .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect());
+    let mut latin1 = false;
+    let text = String::from_utf8(bytes).unwrap_or_else(|err| {
+        latin1 = true;
+        err.into_bytes().into_iter().map(char::from).collect()
+    });
     let dialect =
         path_dialect(path, dialect).unwrap_or_else(|| Dialect::from_kind(detect_dialect(&text)));
+    let content_digest = content.map(|role| {
+        let text = significant_text(&text, dialect.to_kind(), role);
+        if latin1 {
+            // Hash the original bytes, so a stray byte in a comment cannot
+            // change how the remaining text is encoded.
+            hash_bytes(&text.chars().map(|ch| ch as u8).collect::<Vec<_>>())
+        } else {
+            hash_bytes(text.as_bytes())
+        }
+    });
     let mut scan = DependencyScan {
         dialect,
         digest,
+        content_digest,
         references: Vec::new(),
         sections: Vec::new(),
     };

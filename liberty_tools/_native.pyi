@@ -781,8 +781,14 @@ class SpiceFile:
     def directives(self) -> list[SpiceDirective]: ...
 
 def _spice_scan(
-    path: _StrPath, dialect: str, checksum: bool
-) -> tuple[str, str | None, list[tuple[int, str, str, str | None]], list[tuple[int, int, str]]]: ...
+    path: _StrPath, dialect: str, checksum: bool, content: str | None = None
+) -> tuple[
+    str,
+    str | None,
+    list[tuple[int, str, str, str | None]],
+    list[tuple[int, int, str]],
+    str | None,
+]: ...
 def _spice_hash(data: bytes) -> str: ...
 def _spice_hash_file(path: _StrPath) -> str: ...
 def highlight_spice_tokens(

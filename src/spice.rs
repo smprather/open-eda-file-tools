@@ -3,7 +3,7 @@
 //! exposes the core model; all parsing lives in the shared
 //! `spice-netlist-syntax` crate behind the core.
 
-use open_eda_file_tools_core::spice::{self, Dialect};
+use open_eda_file_tools_core::spice::{self, Dialect, SourceRole};
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use std::io;
@@ -262,6 +262,7 @@ type ScanResult = (
     Option<String>,
     Vec<ReferenceRow>,
     Vec<(usize, usize, String)>,
+    Option<String>,
 );
 
 fn highlight_rows(text: &str, tokens: Vec<spice::HighlightToken>) -> Vec<HighlightRow> {
@@ -307,12 +308,24 @@ fn reference_rows(items: Vec<spice::FileReference>) -> Vec<ReferenceRow> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (path, dialect, checksum, content=None))]
 fn _spice_scan(
     py: Python<'_>,
     path: PathBuf,
     dialect: &str,
     checksum: bool,
+    content: Option<&str>,
 ) -> PyResult<ScanResult> {
+    let role = match content {
+        None => None,
+        Some("deck") => Some(SourceRole::Deck),
+        Some("include") => Some(SourceRole::Include),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "unknown SPICE source role {other:?}"
+            )));
+        }
+    };
     let kind =
         if dialect == "auto" {
             None
@@ -322,13 +335,14 @@ fn _spice_scan(
             })?)
         };
     let scan = py
-        .detach(|| spice::scan_dependencies(&path, kind, checksum))
+        .detach(|| spice::scan_with_content(&path, kind, checksum, role))
         .map_err(core_error_to_py)?;
     Ok((
         scan.dialect.as_str().to_owned(),
         scan.digest,
         reference_rows(scan.references),
         scan.sections,
+        scan.content_digest,
     ))
 }
 

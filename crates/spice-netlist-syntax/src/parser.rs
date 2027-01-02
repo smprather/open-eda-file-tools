@@ -347,7 +347,7 @@ pub fn logical_line_spans<'a>(
         .collect()
 }
 
-const LINE_ENDINGS: [char; 10] = [
+pub(crate) const LINE_ENDINGS: [char; 10] = [
     '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 

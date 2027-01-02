@@ -46,6 +46,7 @@ class _Scan(NamedTuple):
     digest: str | None
     references: list[Reference]
     sections: list[tuple[int, int, str]]
+    content_digest: str | None = None
 
 
 def _stamp(path: str) -> Stamp:
@@ -72,39 +73,52 @@ def _hdl(path: str, checksum: bool) -> _Scan:
     return _Scan("verilog", _spice_hash(raw) if checksum else None, refs, [])
 
 
-def _read(path: str, kind: str, dialect: str, checksum: bool) -> _Scan:
+def _read(
+    path: str, kind: str, dialect: str, checksum: bool, role: str | None = None
+) -> _Scan:
     if kind == "leaf":
         return _Scan("leaf", _spice_hash_file(path) if checksum else None, [], [])
     if kind == "verilog":
         return _hdl(path, checksum)
-    return _Scan(*_spice_scan(path, dialect, checksum))
+    return _Scan(*_spice_scan(path, dialect, checksum, role))
 
 
 # The memory and SQLite stores keep the same unresolved information.
 # Keys never include environment values or the outcome of path lookup.
-_recent: OrderedDict[tuple[str, str, str, str], tuple[Stamp, _Scan]] = OrderedDict()
+_recent: OrderedDict[tuple[str, str, str, str, str | None], tuple[Stamp, _Scan]] = (
+    OrderedDict()
+)
 _recent_lock = Lock()
 
 
 class _Inputs:
     """Cache only unresolved statements. Re-run lookup on every walk."""
 
-    def __init__(self, mode: str, cache: sqlite3.Connection | None) -> None:
+    def __init__(
+        self,
+        mode: str,
+        cache: sqlite3.Connection | None,
+        ignore_comments: bool = False,
+    ) -> None:
         self.mode = mode
+        self.ignore_comments = ignore_comments
+        self.decks: set[str] = set()
         self.cache = cache
         self.files: dict[str, dict[str, Any]] = {}
-        self.scans: dict[tuple[str, str, str], _Scan] = {}
+        self.scans: dict[tuple[str, str, str, str | None], _Scan] = {}
         if cache is not None:
             cache.execute(
                 "CREATE TABLE IF NOT EXISTS spice_scans "
                 "(identity TEXT PRIMARY KEY, stamp TEXT, scan TEXT)"
             )
 
-    def _scan(self, path: str, kind: str, dialect: str, stamp: Stamp) -> _Scan:
+    def _scan(
+        self, path: str, kind: str, dialect: str, role: str | None, stamp: Stamp
+    ) -> _Scan:
         checksum = self.mode == "checksum"
         if kind == "leaf":
             return _read(path, kind, dialect, checksum)
-        key = (self.mode, path, kind, dialect)
+        key = (self.mode, path, kind, dialect, role)
         previous = None
         if self.cache is None:
             with _recent_lock:
@@ -127,7 +141,7 @@ class _Inputs:
             not checksum or previous.digest == _spice_hash_file(path)
         ):
             return previous
-        scan = _read(path, kind, dialect, checksum)
+        scan = _read(path, kind, dialect, checksum, role)
         if stamp != _stamp(path):
             raise FingerprintError(f"file changed while scanning {path}")
         if self.cache is None:
@@ -142,16 +156,22 @@ class _Inputs:
             )
         return scan
 
-    def load(self, path: str, kind: str, dialect: str) -> _Scan:
-        key = (path, kind, dialect)
+    def load(self, path: str, kind: str, dialect: str, top: bool) -> _Scan:
+        role = None
+        if self.ignore_comments and kind == "netlist":
+            # A deck has a title line even if another file also includes it.
+            if top:
+                self.decks.add(path)
+            role = "deck" if path in self.decks else "include"
+        key = (path, kind, dialect, role)
         if key in self.scans:
             return self.scans[key]
         stamp = _stamp(path)
-        scan = self._scan(path, kind, dialect, stamp)
+        scan = self._scan(path, kind, dialect, role, stamp)
         if self.mode == "checksum":
             if stamp != _stamp(path):
                 raise FingerprintError(f"file changed while reading {path}")
-            identity = {"digest": scan.digest}
+            identity = {"digest": scan.content_digest if role else scan.digest}
         else:
             identity = {"size": stamp[0], "mtime_ns": stamp[1]}
         self.files[path] = {"path": path, **identity}
@@ -349,7 +369,9 @@ class _Walk:
                 if key in self.seen:
                     continue
                 self.seen.add(key)
-                scan = self.inputs.load(path, request.kind, dialect)
+                scan = self.inputs.load(
+                    path, request.kind, dialect, request.parent is None
+                )
                 if len(self.edges) == 1:
                     self.dialect = scan.dialect
                     if dialect == "auto":
@@ -381,6 +403,7 @@ def fingerprint_manifest[P: PathArg](
     cwd: PathArg | None = None,
     cache: PathArg | None = None,
     path_aliases: Mapping[P, str] | None = None,
+    ignore_comments: bool = False,
 ) -> dict[str, Any]:
     """Resolve direct and nested file references and return a deterministic manifest.
 
@@ -394,9 +417,15 @@ def fingerprint_manifest[P: PathArg](
     path_aliases maps directory or file prefixes to logical tokens (longest
     prefix first) before building the manifest and computing the digest, so
     cross-run and cross-machine cache keys stay portable.
+    ignore_comments hashes SPICE and Spectre sources without comments and
+    blank lines. Data leaves and Verilog-A keep their stored-byte digests.
+    Reference lines still give the real position but leave the key. It needs
+    checksum mode, since metadata mode never looks at the text.
     """
     if mode not in ("checksum", "metadata"):
         raise ValueError(f"unknown fingerprint mode {mode!r}")
+    if ignore_comments and mode != "checksum":
+        raise ValueError("ignore_comments requires mode='checksum'")
     if command is not None and not isinstance(command, Command):
         command = parse_command(command)
     dialect = {
@@ -415,7 +444,7 @@ def fingerprint_manifest[P: PathArg](
     cwd = os.path.abspath(cwd) if cwd is not None else os.getcwd()
     aliaser = _PathAliaser(path_aliases, cwd) if path_aliases else None
     with closing(sqlite3.connect(cache)) if cache is not None else nullcontext() as db:
-        inputs = _Inputs(mode, db)
+        inputs = _Inputs(mode, db, ignore_comments)
         walk = _Walk(inputs, environment, cwd)
         for name in env_vars:
             walk.used[name] = environment.get(name)
@@ -485,7 +514,7 @@ def fingerprint_manifest[P: PathArg](
                 }
                 for edge in walk.edges
             ]
-        manifest = {
+        manifest: dict[str, Any] = {
             "schema": _SCHEMA,
             "mode": mode,
             "dialect": walk.dialect,
@@ -499,7 +528,18 @@ def fingerprint_manifest[P: PathArg](
             "files": files,
             "references": references,
         }
-    return {"fingerprint": _hash(manifest), **manifest}
+    hashed = manifest
+    if ignore_comments:
+        manifest["ignore_comments"] = True
+        # A comment above an include moves it without changing the netlist.
+        hashed = {
+            **manifest,
+            "references": [
+                {name: value for name, value in edge.items() if name != "line"}
+                for edge in references
+            ],
+        }
+    return {"fingerprint": _hash(hashed), **manifest}
 
 
 def fingerprint(path: PathArg, **options: Any) -> str:

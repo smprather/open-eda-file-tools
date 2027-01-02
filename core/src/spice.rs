@@ -23,7 +23,8 @@ use crate::Error;
 mod references;
 mod scan;
 pub use references::{FileReference, ReferenceKind};
-pub use scan::{DependencyScan, hash_bytes, hash_file, scan_dependencies};
+pub use scan::{DependencyScan, hash_bytes, hash_file, scan_dependencies, scan_with_content};
+pub use spice_netlist_syntax::content::SourceRole;
 pub use spice_netlist_syntax::highlight::{HighlightToken, TokenKind};
 
 /// SPICE dialect of a netlist.

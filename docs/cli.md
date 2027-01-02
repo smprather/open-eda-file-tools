@@ -179,7 +179,7 @@ spice-tools command -- SIMULATOR [ARGS...]
 spice-tools references FILE [--dialect D]
 spice-tools fingerprint FILE [--dialect D] [--mode checksum|metadata] [--cache DB] \
   [-I DIR] [--env NAME[=VALUE]] [--cwd DIR] [--simulator-version VER] \
-  [--command CMD] [--path-alias PREFIX=TOKEN] [--manifest]
+  [--command CMD] [--path-alias PREFIX=TOKEN] [--ignore-comments] [--manifest]
 spice-tools summary FILE [--dialect auto|hspice|hsp|ngspice|ng|spectre|specter|ltspice|lt]
 spice-tools subckts FILE [--dialect D] [--output PATH]
 spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]
@@ -194,7 +194,7 @@ See [`docs/spice.md`](spice.md).
 
 - `command` prints parsed simulator argv metadata (`simulator`, `profile`, `argv`, `arguments`) as JSON.
 - `references` prints direct file references and search directories (`line`, `kind`, `path`, `section`) as JSON, including ngspice `pre_osdi` loads inside `.control` blocks.
-- `fingerprint` prints a `blake3:` run key (or the full JSON graph with `--manifest`) covering resolved includes, libraries, Verilog-A includes, and data leaves. Symlinked files resolve relative includes beside the symlink's parent directory; repeatable `--path-alias PREFIX=TOKEN` maps directory/file prefixes to logical tokens before hashing for portable cross-run cache keys.
+- `fingerprint` prints a `blake3:` run key (or the full JSON graph with `--manifest`) covering resolved includes, libraries, Verilog-A includes, and data leaves. Symlinked files resolve relative includes beside the symlink's parent directory; repeatable `--path-alias PREFIX=TOKEN` maps directory/file prefixes to logical tokens before hashing for portable cross-run cache keys. `--ignore-comments` hashes SPICE/Spectre sources without comments and blank lines (checksum mode only; data leaves and Verilog-A keep raw-byte digests).
 - `summary` prints `file`, `dialect`, `title`, `subckts`, `instances`, and `directives` (top-level counts).
 - `subckts` prints TSV `name`, `ports`, `params`, `instances`, `directives`, `line`; lists within a column are comma-joined.
 - `instances` prints TSV `subckt`, `name`, `type`, `nodes`, `model_or_value`, `params`, `line` for top-level instances, or one subcircuit's body with `--subckt NAME` (case-insensitive).

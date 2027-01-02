@@ -1072,11 +1072,16 @@ manifest = spice_tools.fingerprint_manifest(
     cwd: str | Path | None = None,
     cache: str | Path | None = None, # SQLite cache of unresolved scans
     path_aliases: Mapping[str | Path, str] | None = None, # prefix -> logical token (longest prefix first)
+    ignore_comments: bool = False,   # hash SPICE/Spectre text without comments and blank lines
 ) -> dict[str, Any]
 # Relative includes inside a symlinked file resolve beside the symlink's parent
 # directory while content identity/dedup uses the resolved target path.
 # ngspice `pre_osdi <path>...` inside `.control` ... `.endc`/bare `endc` emits `leaf` references.
 # path_aliases rewrites paths/references/search_paths/working_directory/env/command tokens for portable cache keys.
+# ignore_comments=True: comment-only edits keep files[].digest and the key; data leaves, pre_osdi
+# binaries and Verilog-A stay raw-byte hashed. references[].line stays real but leaves the key.
+# Ambiguous text stays significant (.control `$`/`;`, .protect bodies, `*#` commands, title line position).
+# ValueError with mode="metadata". Pass dialect= so comments cannot sway auto-detection.
 # Missing/unresolvable inputs raise FingerprintError (subclass of ValueError).
 
 sub.name -> str
@@ -1125,7 +1130,7 @@ param.value -> str
 #      spice-tools references FILE [--dialect D]
 #      spice-tools fingerprint FILE [--dialect D] [--mode checksum|metadata] [--cache DB]
 #          [-I DIR] [--env NAME[=VAL]] [--cwd DIR] [--simulator-version V]
-#          [--command CMD] [--path-alias PREFIX=TOKEN] [--manifest]
+#          [--command CMD] [--path-alias PREFIX=TOKEN] [--ignore-comments] [--manifest]
 #      spice-tools summary FILE [--dialect D]
 #      spice-tools subckts FILE [--dialect D] [--output PATH]
 #      spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]

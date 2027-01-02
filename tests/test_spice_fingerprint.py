@@ -638,3 +638,159 @@ endc
         "<run>/local.inc",
         "<run>/local.osdi",
     ]
+
+
+def include_key(tmp_path: Path, text: str, dialect: str = "ngspice") -> str:
+    """Comment-insensitive run key of a fixed deck including ``text``."""
+    put(tmp_path / "sub.inc", text)
+    top = put(tmp_path / "top.cir", "title\n.include sub.inc\nV1 a 0 1\n.end\n")
+    return spice.fingerprint(top, dialect=dialect, ignore_comments=True)
+
+
+def test_ignore_comments_survives_reworded_include_header(tmp_path):
+    sub = put(tmp_path / "sub.sp", "* header A\nR1 a b 10\n")
+    top = put(tmp_path / "top.sp", ".include sub.sp\nV1 a 0 1\n")
+    opts: dict[str, Any] = dict(dialect="ngspice", ignore_comments=True)
+    raw = spice.fingerprint_manifest(top, dialect="ngspice")
+    first = spice.fingerprint_manifest(top, **opts)
+    put(sub, "* header B\n\n* more words\nR1 a b 10 ; note\n")
+    assert spice.fingerprint_manifest(top, **opts) == first
+    assert spice.fingerprint_manifest(top, dialect="ngspice")["files"] != raw["files"]
+    put(sub, "* header B\nR1 a b 11\n")
+    assert spice.fingerprint(top, **opts) != first["fingerprint"]
+
+
+def test_ignore_comments_default_manifest_is_unchanged(tmp_path):
+    top = put(tmp_path / "top.sp", "title\nR1 a b 10\n")
+    default = spice.fingerprint_manifest(top)
+    assert default == spice.fingerprint_manifest(top, ignore_comments=False)
+    assert "ignore_comments" not in default
+    ignoring = spice.fingerprint_manifest(top, ignore_comments=True)
+    assert ignoring["ignore_comments"] is True
+    assert ignoring["fingerprint"] != default["fingerprint"]
+
+
+def test_ignore_comments_key_ignores_shifted_reference_lines(tmp_path):
+    put(tmp_path / "leaf.sp", "R1 a b 10\n")
+    mid = put(tmp_path / "mid.sp", ".include leaf.sp\n")
+    top = put(tmp_path / "top.sp", "title\n.include mid.sp\n")
+    opts: dict[str, Any] = dict(dialect="ngspice", ignore_comments=True)
+    before = spice.fingerprint_manifest(top, **opts)
+    put(mid, "* one\n* two\n\n.include leaf.sp\n")
+    after = spice.fingerprint_manifest(top, **opts)
+    assert after["fingerprint"] == before["fingerprint"]
+    # The manifest still points at the real source line.
+    assert [r["line"] for r in before["references"]] == [None, 2, 1]
+    assert [r["line"] for r in after["references"]] == [None, 2, 4]
+
+
+def test_ignore_comments_keeps_raw_bytes_for_data_and_hdl(tmp_path):
+    deck = put(
+        tmp_path / "top.scs", 'vec_include "in.vec"\nahdl_include "m.va"\nr (a b) r1\n'
+    )
+    vec = put(tmp_path / "in.vec", "* a\n")
+    model = put(tmp_path / "m.va", "// a\n")
+    keys = {spice.fingerprint(deck, ignore_comments=True)}
+    put(vec, "* b\n")
+    keys.add(spice.fingerprint(deck, ignore_comments=True))
+    put(model, "// b\n")
+    keys.add(spice.fingerprint(deck, ignore_comments=True))
+    assert len(keys) == 3
+
+
+def test_ignore_comments_deck_title_position_is_significant(tmp_path):
+    top = tmp_path / "top.sp"
+
+    def key(text: str) -> str:
+        put(top, text)
+        return spice.fingerprint(top, dialect="ngspice", ignore_comments=True)
+
+    commented = key("* title A\nR1 a 0 1\nV1 a 0 1\n")
+    assert commented == key("* title B\n* more\nR1 a 0 1\nV1 a 0 1\n")
+    # Without the comment, R1 is the title and no longer a device.
+    assert commented != key("R1 a 0 1\nV1 a 0 1\n")
+
+
+def test_ignore_comments_deck_role_wins_when_also_included(tmp_path):
+    top = tmp_path / "top.sp"
+    put(tmp_path / "loop.sp", ".include top.sp\n")
+
+    def digest(text: str) -> str:
+        put(top, text)
+        manifest = spice.fingerprint_manifest(
+            top, dialect="ngspice", ignore_comments=True
+        )
+        return next(f for f in manifest["files"] if f["path"] == str(top))["digest"]
+
+    body = ".include loop.sp\nR1 a 0 1\n"
+    assert digest("* title\n" + body) != digest(body)
+
+
+@pytest.mark.parametrize("use_db", [False, True])
+def test_ignore_comments_cache_tracks_content_and_mode(tmp_path, use_db):
+    cache = tmp_path / "c.sqlite" if use_db else None
+    sub = put(tmp_path / "sub.sp", "* a\nR1 a b 10\n")
+    top = put(tmp_path / "top.sp", "title\n.include sub.sp\n")
+    opts: dict[str, Any] = dict(dialect="ngspice", cache=cache)
+    raw = spice.fingerprint(top, **opts)
+    first = spice.fingerprint(top, ignore_comments=True, **opts)
+    assert raw == spice.fingerprint(top, **opts) != first
+    assert first == spice.fingerprint(top, ignore_comments=True, **opts)
+    info = sub.stat()
+    for text, same in (("* b\nR1 a b 10\n", True), ("* b\nR1 a b 20\n", False)):
+        put(sub, text)
+        os.utime(sub, ns=(info.st_atime_ns, info.st_mtime_ns))
+        assert (spice.fingerprint(top, ignore_comments=True, **opts) == first) is same
+
+
+def test_ignore_comments_ignores_gzip_container(tmp_path):
+    deck = tmp_path / "deck.cir.gz"
+    keys = set()
+    for stamp, note in ((1, b"a"), (2, b"b")):
+        deck.write_bytes(
+            gzip.compress(b"demo\n* " + note + b"\nR1 a 0 1\n", mtime=stamp)
+        )
+        keys.add(spice.fingerprint(deck, dialect="ngspice", ignore_comments=True))
+    assert len(keys) == 1
+
+
+def test_ignore_comments_distinguishes_undecodable_bytes(tmp_path):
+    def key(data: bytes) -> str:
+        (tmp_path / "sub.inc").write_bytes(data)
+        top = put(tmp_path / "top.cir", "title\n.include sub.inc\n")
+        return spice.fingerprint(top, dialect="ngspice", ignore_comments=True)
+
+    plain = key(b"* note\n.param s='\xc3\xa9'\n")
+    assert plain == key(b"* caf\xe9\n.param s='\xc3\xa9'\n")
+    assert plain != key(b"* note\n.param s='\xe9'\n")
+
+
+def test_ignore_comments_control_block_text_stays_significant(tmp_path):
+    def deck(body: str) -> str:
+        return f".control\n{body}\n.endc\n"
+
+    base = include_key(tmp_path, deck("echo $run"))
+    assert base == include_key(tmp_path, deck("* note\n\necho $run"))
+    assert base != include_key(tmp_path, deck("echo $other"))
+    assert base != include_key(tmp_path, deck("$run"))
+
+
+def test_ignore_comments_rejects_metadata_mode(tmp_path):
+    top = put(tmp_path / "top.sp", "title\n")
+    with pytest.raises(ValueError, match="ignore_comments.*checksum"):
+        spice.fingerprint(top, mode="metadata", ignore_comments=True)
+
+
+def test_cli_fingerprint_ignore_comments(tmp_path):
+    top = put(tmp_path / "top.sp", "title\n* a\nR1 a 0 1\n")
+    runner = CliRunner()
+    argv = ["fingerprint", str(top), "--dialect", "ngspice", "--ignore-comments"]
+    first = runner.invoke(main, argv)
+    assert first.exit_code == 0, first.output
+    assert first.output.strip() == spice.fingerprint(
+        top, dialect="ngspice", ignore_comments=True
+    )
+    put(top, "title\n* b\nR1 a 0 1\n")
+    assert runner.invoke(main, argv).output == first.output
+    bad = runner.invoke(main, [*argv, "--mode", "metadata"])
+    assert bad.exit_code == 1 and "ignore_comments" in bad.output

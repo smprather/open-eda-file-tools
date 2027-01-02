@@ -1,3 +1,4 @@
+pub mod content;
 pub mod detect;
 pub mod dialect;
 pub mod highlight;
@@ -6,6 +7,7 @@ pub mod parser;
 pub mod segments;
 mod spectre;
 
+pub use content::{SourceRole, significant_text};
 pub use detect::{DialectScores, detect_dialect, score_dialect};
 pub use dialect::{Dialect, DialectKind, get_dialect};
 pub use highlight::{HighlightToken, TokenKind, highlight_tokens};
