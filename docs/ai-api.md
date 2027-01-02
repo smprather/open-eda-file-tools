@@ -45,7 +45,7 @@ framing. Parse filters and thread counts leave these values unchanged.
 | Report object roles and domains from timing data | `timing_data.write_clock_roles_csv(timing_data.read_clock_data(spec), stream)` | CLI: `sta-tools --source [BACKEND:]PATH` | CSV with JSON domains column |
 | Read / write OTD (open timing data) | `timing_data.otd.read_otd(path)` / `write_otd(path, ...)` | Spec: `docs/otd.md`; no vendor TWF reader ships | `OtdFile` |
 | Summarize SPEF/DSPF parasitics or build capacitance histogram | `pex_tools.summaries(path)` / `pex_tools.histogram(path)` / `pex-tools` | `mode="auto"` (parallel Rayon) or `mode="stream"` (low-memory) | `list[PexSummary]` / `PexHistogram` |
-| Limit CPU use of the native readers | `liberty_tools.set_threads(n)` / `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
+| Limit CPU use of the native readers | `liberty_tools.set_threads(n)` / `def_tools.set_threads(n)` / `pex_tools.set_threads(n)` / `spice_tools.set_threads(n)` / `--threads N` on every parallel command | Default: all logical CPUs; `None` removes the limit; works after the first parallel call | `get_threads() -> int` |
 | Parse full SPEF/DSPF conns, caps, resistors, and `$` extensions | `pex_tools.parse(path)` | Preserves `$layer=`, `$x=`, `$y=`, and DSPF `*C x y` | `PexFile` |
 | Inspect SPICE netlist structure (title, subckts, instances) | `spice_tools.parse(path, dialect="auto")` / `spice-tools summary|subckts|instances FILE` | Structural placeholder only: no hierarchy, includes, expressions, or connectivity | `SpiceFile` / TSV |
 | Format, lint, or run LSP on SPICE netlists | `spicefmt` / `spice-netlist-ls` (in `spice-netlist-ls/`) | Separate offline crate and binary/PyPI release; **not** in the `open-eda-file-tools` wheel | Formatted `.sp` / diagnostics / LSP stdio |
@@ -1081,6 +1081,7 @@ manifest = spice_tools.fingerprint_manifest(
 # ignore_comments=True: comment-only edits keep files[].digest and the key; data leaves, pre_osdi
 # binaries and Verilog-A stay raw-byte hashed. references[].line stays real but leaves the key.
 # Ambiguous text stays significant (.control `$`/`;`, .protect bodies, `*#` commands, title line position).
+# Files >= 1 MiB filter and scan on two CPUs within spice_tools.set_threads(n); keys never depend on it.
 # ValueError with mode="metadata". Pass dialect= so comments cannot sway auto-detection.
 # Missing/unresolvable inputs raise FingerprintError (subclass of ValueError).
 
@@ -1130,7 +1131,7 @@ param.value -> str
 #      spice-tools references FILE [--dialect D]
 #      spice-tools fingerprint FILE [--dialect D] [--mode checksum|metadata] [--cache DB]
 #          [-I DIR] [--env NAME[=VAL]] [--cwd DIR] [--simulator-version V]
-#          [--command CMD] [--path-alias PREFIX=TOKEN] [--ignore-comments] [--manifest]
+#          [--command CMD] [--path-alias PREFIX=TOKEN] [--ignore-comments] [--threads N] [--manifest]
 #      spice-tools summary FILE [--dialect D]
 #      spice-tools subckts FILE [--dialect D] [--output PATH]
 #      spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]

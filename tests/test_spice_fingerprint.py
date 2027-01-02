@@ -794,3 +794,27 @@ def test_cli_fingerprint_ignore_comments(tmp_path):
     assert runner.invoke(main, argv).output == first.output
     bad = runner.invoke(main, [*argv, "--mode", "metadata"])
     assert bad.exit_code == 1 and "ignore_comments" in bad.output
+
+
+def test_ignore_comments_key_does_not_depend_on_threads(tmp_path):
+    # Above 1 MiB the comment filter runs beside the reference scan.
+    cards = "".join(f"R{i} a b {i} ; note\n* more\n" for i in range(60_000))
+    top = put(tmp_path / "top.sp", f"title\n{cards}.include sub.sp\n")
+    put(tmp_path / "sub.sp", "R1 a b 1\n")
+    assert top.stat().st_size > 1 << 20
+    opts: dict[str, Any] = dict(dialect="ngspice", ignore_comments=True)
+    manifests = []
+    try:
+        for index, threads in enumerate((1, 2, None)):
+            spice.set_threads(threads)
+            # A separate cache per run keeps every scan cold.
+            cache = tmp_path / f"{index}.sqlite"
+            manifests.append(spice.fingerprint_manifest(top, cache=cache, **opts))
+        argv = ["fingerprint", str(top), "--dialect", "ngspice", "--ignore-comments"]
+        result = CliRunner().invoke(main, [*argv, "--threads", "1"])
+        assert spice.get_threads() == 1
+    finally:
+        spice.set_threads(None)
+    assert manifests[0] == manifests[1] == manifests[2]
+    assert names(manifests[0]) == {"top.sp", "sub.sp"}
+    assert result.output.strip() == manifests[0]["fingerprint"]

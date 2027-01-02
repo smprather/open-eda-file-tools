@@ -47,6 +47,23 @@ pub struct Section<'a> {
 /// If the file has no `simulator lang=` line anywhere, returns a single
 /// section covering the whole file with `fallback` and `header: None`.
 pub fn segments(input: &str, fallback: DialectKind) -> Vec<Section<'_>> {
+    // Fast path: no headers → single whole-file section, without a line table.
+    let mut total = 0;
+    let mut has_header = false;
+    for text in input.lines() {
+        total += 1;
+        has_header |= parse_header(text).is_some();
+    }
+    if !has_header {
+        return vec![Section {
+            header: None,
+            dialect: fallback,
+            line_offset: 0,
+            line_end: total,
+            body: input,
+        }];
+    }
+
     let bytes = input.as_bytes();
 
     // Collect each physical line's text and byte offsets so body slices can
@@ -73,8 +90,6 @@ pub fn segments(input: &str, fallback: DialectKind) -> Vec<Section<'_>> {
         line_texts.push(text);
         pos = next;
     }
-    let total = line_texts.len();
-
     // Find header lines: `^\s*simulator\s+lang\s*=\s*(spice|spectre)\b`
     // (case-insensitive ASCII). Unknown values do not start a section.
     let headers: Vec<(usize, DialectKind)> = line_texts
@@ -82,17 +97,6 @@ pub fn segments(input: &str, fallback: DialectKind) -> Vec<Section<'_>> {
         .enumerate()
         .filter_map(|(i, t)| parse_header(t).map(|k| (i, k)))
         .collect();
-
-    // Fast path: no headers → single whole-file section.
-    if headers.is_empty() {
-        return vec![Section {
-            header: None,
-            dialect: fallback,
-            line_offset: 0,
-            line_end: total,
-            body: input,
-        }];
-    }
 
     let mut out = Vec::with_capacity(headers.len() + 1);
 

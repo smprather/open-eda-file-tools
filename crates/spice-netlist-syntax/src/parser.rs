@@ -153,203 +153,168 @@ fn parse_single_section<'a>(
 ///
 /// Span text borrows from `input`; only a line that actually absorbs a
 /// continuation or trailing backslash is copied (the rare case), so large
-/// decks parse without a per-line `String` allocation.
+/// decks parse without a per-line `String` allocation. Only the latest
+/// statement can still grow, so it alone carries joining state, and its text
+/// grows in place: a port list can span thousands of continuation lines.
 pub fn logical_line_spans<'a>(
     input: &'a str,
     dialect: &dyn Dialect,
 ) -> Vec<(usize, usize, Cow<'a, str>)> {
-    struct Entry<'a> {
-        start: usize,
-        end: usize,
-        raw: &'a str,
-        code: Cow<'a, str>,
-        comment: Option<Cow<'a, str>>,
-        changed: bool,
-        is_comment: bool,
-    }
-
-    impl<'a> Entry<'a> {
-        fn append_code(&mut self, piece: &str) {
-            let mut joined = self.code.trim_end().to_string();
-            let piece = piece.trim();
-            if !piece.is_empty() {
-                if !joined.is_empty() {
-                    joined.push(' ');
-                }
-                joined.push_str(piece);
-            }
-            self.code = Cow::Owned(joined);
-            self.changed = true;
-        }
-    }
-
-    fn strip_trailing_backslash(code: &str) -> Option<&str> {
-        let trimmed = code.trim_end();
-        let without = trimmed.strip_suffix('\\')?;
-        Some(without.trim_end())
-    }
-
     let cont = dialect.continuation_char();
-    let mut out: Vec<Entry<'a>> = Vec::new();
-    let mut pending_backslash: Option<usize> = None;
+    let delim = dialect.inline_comment_delim();
+    let mut out: Vec<(usize, usize, Cow<'a, str>)> = Vec::new();
+    let mut parent: Option<Parent<'a>> = None;
+    // The previous physical line ended in a backslash, so this one joins it.
+    let mut backslash = false;
 
     for (lineno, line) in physical_lines(input).enumerate() {
         let raw = line.trim_end_matches(LINE_ENDINGS);
         let trimmed = raw.trim_start();
         let comment_line = dialect.is_comment_line(trimmed);
-        let (code_raw, comment): (&str, Option<Cow<'_, str>>) =
-            if comment_line || trimmed.is_empty() {
-                (raw, None)
-            } else {
-                match inline_comment_start(raw, dialect) {
-                    Some(i) => (&raw[..i], Some(Cow::Borrowed(raw[i..].trim()))),
-                    None => (raw, None),
-                }
-            };
-        let code_trimmed = code_raw.trim();
-        let comment_only = !comment_line && comment.is_some() && code_trimmed.is_empty();
-        let is_comment = comment_line || comment_only;
+        let continued = trimmed.starts_with(cont) && !comment_line;
 
-        // The previous physical line ended with a backslash: append this
-        // line's code (comment already stripped) to that logical line.
-        if let Some(idx) = pending_backslash.take() {
-            let entry = &mut out[idx];
-            let piece = if is_comment {
-                ""
+        if (backslash || continued)
+            && let Some(parent) = &mut parent
+        {
+            let (code, comment) = if comment_line {
+                ("", None)
             } else {
-                code_trimmed
-                    .strip_prefix(cont)
-                    .map_or(code_trimmed, str::trim_start)
+                split_inline_comment(raw, dialect)
             };
-            let (piece, continues) = match strip_trailing_backslash(piece) {
-                Some(before) => (before, true),
-                None => (piece, false),
-            };
-            entry.append_code(piece);
-            entry.end = lineno;
-            if entry.comment.is_none() {
-                entry.comment = comment;
-            }
-            if continues {
-                pending_backslash = Some(idx);
-            }
+            let code = code.trim();
+            let piece = code.strip_prefix(cont).unwrap_or(code);
+            backslash = parent.join(piece, comment, dialect);
+            out[parent.index].1 = lineno;
             continue;
         }
 
-        if is_comment {
-            out.push(Entry {
-                start: lineno,
-                end: lineno,
+        // A comment or a trailing backslash needs a closer look. The common
+        // card has neither and is only split if a continuation joins it.
+        let mut code = None;
+        let mut comment = None;
+        let mut is_comment = comment_line;
+        if !comment_line && !continued {
+            let leading_comment =
+                trimmed.starts_with("//") || delim.is_some_and(|delim| trimmed.starts_with(delim));
+            if leading_comment || contains_either(raw.as_bytes(), b'\\', b'\\') {
+                let (before, after) = split_inline_comment(raw, dialect);
+                is_comment = after.is_some() && before.trim().is_empty();
+                code = strip_trailing_backslash(before).map(str::to_string);
+                comment = after;
+                backslash = code.is_some();
+            }
+        }
+        // Blank lines leave the statement above open; anything else ends it.
+        if !trimmed.is_empty() {
+            let next = (!is_comment).then_some(Parent {
+                index: out.len(),
                 raw,
-                code: Cow::Borrowed(""),
-                comment: None,
-                changed: false,
-                is_comment: true,
-            });
-            continue;
-        }
-
-        if trimmed.starts_with(cont) {
-            // Attachment uses the comment-stripped code of this line so a
-            // `//` comment on a continuation line cannot hide its tokens.
-            let rest = code_raw
-                .trim_start()
-                .strip_prefix(cont)
-                .map_or("", str::trim_start);
-            // Attach to the most recent non-blank, non-comment logical line;
-            // a comment between parent and continuation breaks the chain so
-            // the continuation lands as an orphan rather than merging with an
-            // unrelated statement above.
-            let mut target = None;
-            for idx in (0..out.len()).rev() {
-                let candidate = &out[idx];
-                if candidate.is_comment {
-                    break;
-                }
-                if candidate.code.trim().is_empty() && !candidate.changed {
-                    continue;
-                }
-                target = Some(idx);
-                break;
-            }
-            if let Some(idx) = target {
-                let (piece, continues) = match strip_trailing_backslash(rest) {
-                    Some(before) => (before, true),
-                    None => (rest, false),
-                };
-                let entry = &mut out[idx];
-                entry.append_code(piece);
-                entry.end = lineno;
-                if entry.comment.is_none() {
-                    entry.comment = comment;
-                }
-                if continues {
-                    pending_backslash = Some(idx);
-                }
-            } else {
-                out.push(Entry {
-                    start: lineno,
-                    end: lineno,
-                    raw,
-                    code: Cow::Borrowed(code_raw),
-                    comment,
-                    changed: false,
-                    is_comment: false,
-                });
-            }
-            continue;
-        }
-
-        if let Some(before) = strip_trailing_backslash(code_raw) {
-            out.push(Entry {
-                start: lineno,
-                end: lineno,
-                raw,
-                code: Cow::Borrowed(before),
+                code,
                 comment,
-                changed: true,
-                is_comment: false,
             });
-            pending_backslash = Some(out.len() - 1);
-            continue;
+            if let Some(done) = std::mem::replace(&mut parent, next) {
+                done.finish(&mut out);
+            }
         }
-
-        out.push(Entry {
-            start: lineno,
-            end: lineno,
-            raw,
-            code: Cow::Borrowed(code_raw),
-            comment,
-            changed: false,
-            is_comment: false,
-        });
+        out.push((lineno, lineno, Cow::Borrowed(raw)));
     }
-
-    out.into_iter()
-        .map(|entry| {
-            let text = if entry.changed {
-                let mut joined = entry.code.trim_end().to_string();
-                if let Some(comment) = entry.comment {
-                    let comment = comment.trim();
-                    if !comment.is_empty() {
-                        if !joined.is_empty() {
-                            joined.push(' ');
-                        }
-                        joined.push_str(comment);
-                    }
-                }
-                Cow::Owned(joined)
-            } else {
-                Cow::Borrowed(entry.raw)
-            };
-            (entry.start, entry.end, text)
-        })
-        .collect()
+    if let Some(done) = parent {
+        done.finish(&mut out);
+    }
+    out
 }
 
-pub(crate) const LINE_ENDINGS: [char; 10] = [
+/// The statement that the next continuation joins.
+struct Parent<'a> {
+    index: usize,
+    raw: &'a str,
+    /// Joined code without comments; `None` while `raw` stands unchanged.
+    code: Option<String>,
+    /// First inline comment among the joined lines, once `code` is set.
+    comment: Option<&'a str>,
+}
+
+impl<'a> Parent<'a> {
+    /// Append one continuation. Returns whether it ends in a backslash.
+    fn join(&mut self, piece: &str, comment: Option<&'a str>, dialect: &dyn Dialect) -> bool {
+        let code = self.code.get_or_insert_with(|| {
+            let (code, comment) = split_inline_comment(self.raw, dialect);
+            self.comment = comment;
+            code.trim_end().to_string()
+        });
+        let before = strip_trailing_backslash(piece);
+        let piece = before.unwrap_or(piece).trim();
+        if !piece.is_empty() {
+            if !code.is_empty() {
+                code.push(' ');
+            }
+            code.push_str(piece);
+        }
+        self.comment = self.comment.or(comment);
+        before.is_some()
+    }
+
+    fn finish(self, out: &mut [(usize, usize, Cow<'a, str>)]) {
+        let Some(mut text) = self.code else {
+            return;
+        };
+        if let Some(comment) = self.comment {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(comment);
+        }
+        out[self.index].2 = Cow::Owned(text);
+    }
+}
+
+/// Code and trimmed inline comment of one physical line.
+fn split_inline_comment<'a>(raw: &'a str, dialect: &dyn Dialect) -> (&'a str, Option<&'a str>) {
+    match inline_comment_start(raw, dialect) {
+        Some(start) => (&raw[..start], Some(raw[start..].trim())),
+        None => (raw, None),
+    }
+}
+
+fn strip_trailing_backslash(code: &str) -> Option<&str> {
+    Some(code.trim_end().strip_suffix('\\')?.trim_end())
+}
+
+const LINE_ENDINGS: [char; 10] = [
     '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
 ];
+
+/// Byte range of the first separator in [`LINE_ENDINGS`], taking `\r\n` as one.
+/// Works on UTF-8 bytes: every line of every deck passes through here.
+pub(crate) fn first_line_ending(bytes: &[u8]) -> Option<(usize, usize)> {
+    /// Bytes that are, or in UTF-8 may begin, a separator.
+    const LEAD: [bool; 256] = {
+        let mut lead = [false; 256];
+        let bytes = b"\n\r\x0b\x0c\x1c\x1d\x1e\xc2\xe2";
+        let mut index = 0;
+        while index < bytes.len() {
+            lead[bytes[index] as usize] = true;
+            index += 1;
+        }
+        lead
+    };
+    let mut from = 0;
+    loop {
+        let start = from + bytes[from..].iter().position(|&b| LEAD[b as usize])?;
+        let rest = &bytes[start..];
+        let length = match rest[0] {
+            b'\r' if rest.get(1) == Some(&b'\n') => 2,
+            0xc2 if rest.get(1) == Some(&0x85) => 2,
+            0xe2 if matches!(rest.get(1..3), Some([0x80, 0xa8 | 0xa9])) => 3,
+            0xc2 | 0xe2 => {
+                from = start + 1;
+                continue;
+            }
+            _ => 1,
+        };
+        return Some((start, start + length));
+    }
+}
 
 /// Physical source lines, including their original line endings. The boundaries
 /// match Python's `str.splitlines(keepends=True)`.
@@ -358,11 +323,7 @@ pub fn physical_lines(mut input: &str) -> impl Iterator<Item = &str> {
         if input.is_empty() {
             return None;
         }
-        let end = match input.match_indices(LINE_ENDINGS).next() {
-            Some((index, "\r")) if input.as_bytes().get(index + 1) == Some(&b'\n') => index + 2,
-            Some((index, separator)) => index + separator.len(),
-            None => input.len(),
-        };
+        let end = first_line_ending(input.as_bytes()).map_or(input.len(), |(_, end)| end);
         let (line, rest) = input.split_at(end);
         input = rest;
         Some(line)
@@ -568,10 +529,16 @@ pub fn parse_logical_line<'a>(line: &'a str, dialect: &dyn Dialect) -> Stmt<'a> 
         return Stmt::Blank;
     }
 
-    if subckt_header_rest(code_trim).is_some() {
+    // Only `.`, `subckt`, `inline` and `ends` can open these statements; the
+    // first byte spares device cards the keyword comparisons.
+    let keyword = matches!(
+        code_trim.as_bytes()[0].to_ascii_lowercase(),
+        b'.' | b's' | b'i' | b'e'
+    );
+    if keyword && subckt_header_rest(code_trim).is_some() {
         return parse_subckt(code_trim, inline_comment);
     }
-    if let Some(rest) = ends_rest(code_trim) {
+    if keyword && let Some(rest) = ends_rest(code_trim) {
         let args = tokenize(rest).into_iter().map(Cow::Borrowed).collect();
         return Stmt::Directive(Directive {
             label: None,
@@ -592,49 +559,67 @@ pub fn parse_logical_line<'a>(line: &'a str, dialect: &dyn Dialect) -> Stmt<'a> 
     parse_instance(code_trim, inline_comment)
 }
 
+/// Testing every byte without an early exit lets the compiler vectorize the
+/// rejection of the common card, which has no comment, quote or backslash.
+fn contains_either(bytes: &[u8], a: u8, b: u8) -> bool {
+    bytes
+        .iter()
+        .fold(false, |found, &byte| found | (byte == a) | (byte == b))
+}
+
+/// Whether `delim` or `//` occurs at all; hierarchical names hold single
+/// slashes. Vectorized like [`contains_either`].
+fn may_hold_comment(bytes: &[u8], delim: u8) -> bool {
+    let next = bytes.get(1..).unwrap_or_default();
+    bytes.last() == Some(&delim)
+        || bytes.iter().zip(next).fold(false, |found, (&a, &b)| {
+            found | (a == delim) | ((a == b'/') & (b == b'/'))
+        })
+}
+
 /// Byte offset where the inline comment starts, if the line has one.
 ///
 /// `//` is accepted under every dialect (Spectre's comment marker, also
 /// tolerated by SPICE decks that embed Spectre snippets); the dialect's own
 /// delimiter keeps its existing quoting/adjacency rules.
 pub fn inline_comment_start(line: &str, dialect: &dyn Dialect) -> Option<usize> {
-    let delim = dialect.inline_comment_delim();
-    let has_any = line.contains("//") || delim.is_some_and(|d| line.contains(d));
-    if !has_any {
+    // `//` is handled for every dialect, so `/` is not a delimiter of its own.
+    let delim = dialect
+        .inline_comment_delim()
+        .filter(|&delim| delim != '/')
+        .map(|delim| delim as u8);
+    let bytes = line.as_bytes();
+    if !may_hold_comment(bytes, delim.unwrap_or(0)) {
         return None;
     }
 
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        let ch = b as char;
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        }
-        if in_single || in_double {
-            continue;
+    let starts_comment = |i: usize| {
+        let b = bytes[i];
+        if b != b'/' && Some(b) != delim {
+            return false;
         }
         let prev_ok = i == 0
             || matches!(bytes[i - 1] as char, c if c.is_whitespace() || c == '=' || c == ',');
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') && prev_ok {
-            return Some(i);
-        }
-        let Some(delim) = delim else {
-            continue;
-        };
-        if b != delim as u8 || delim == '/' {
-            continue;
+        if b == b'/' {
+            return prev_ok && bytes.get(i + 1) == Some(&b'/');
         }
         // `$` (HSPICE) and `;` (ngspice/LTspice) only start a comment when
         // preceded by whitespace/`=`/`,`/start-of-line or followed by
         // whitespace/end-of-line — otherwise they are inside a node name
         // like `net;1` or a value like `a;b`.
-        let next_ok = i + 1 >= bytes.len() || (bytes[i + 1] as char).is_whitespace();
-        if prev_ok || next_ok {
-            return Some(i);
+        prev_ok || i + 1 >= bytes.len() || (bytes[i + 1] as char).is_whitespace()
+    };
+    if !contains_either(bytes, b'\'', b'"') {
+        return (0..bytes.len()).find(|&i| starts_comment(i));
+    }
+    let mut quote = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'\'' | b'"') => quote = Some(b),
+            None if starts_comment(i) => return Some(i),
+            None => {}
         }
     }
     None
@@ -1297,5 +1282,36 @@ ends BUF\n";
             })
             .collect();
         assert_eq!(names, ["INV", "BUF"]);
+    }
+
+    /// Joining must stay linear: a port list can span thousands of lines.
+    #[test]
+    fn long_continuations_join_in_linear_time() {
+        let dialect = crate::dialect::get_dialect(crate::dialect::DialectKind::Ngspice);
+        let port = "p".repeat(60);
+        let time = |count: usize| {
+            let text = format!(
+                ".subckt big\n{}",
+                format!("+ {port} ; note\n").repeat(count)
+            );
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let spans = logical_line_spans(&text, dialect.as_ref());
+                    let elapsed = start.elapsed();
+                    assert_eq!(spans.len(), 1);
+                    assert_eq!((spans[0].0, spans[0].1), (0, count));
+                    assert_eq!(
+                        spans[0].2.len(),
+                        ".subckt big".len() + count * (port.len() + 1) + " ; note".len()
+                    );
+                    elapsed
+                })
+                .min()
+                .unwrap()
+        };
+        // Eight times the lines cost about 8x when linear, 64x when quadratic.
+        let (short, long) = (time(4_000), time(32_000));
+        assert!(long < short * 16, "{short:?} -> {long:?}");
     }
 }

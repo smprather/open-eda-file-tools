@@ -746,6 +746,11 @@ docs/spice/          reference notes (sources referenced, not copied)
   body lines contribute to `Subckt.params`, leaving `instances()` /
   `statements()` free of a `parameters` pseudo-instance.
 
+- **Line joining is linear and cheap per card.** `logical_line_spans` keeps
+  joining state only for the latest statement and grows its text in place,
+  because one port list can span thousands of `+` lines. `physical_lines`,
+  `inline_comment_start` and `segments` run on every line of every deck: keep
+  their fast rejections, and time a large deck after changing them.
 - **Comment-insensitive fingerprints fail toward a cache miss.**
   `content::significant_text` in the syntax crate removes comments for
   `fingerprint(ignore_comments=True)`. Equal output must mean an equal
@@ -753,7 +758,9 @@ docs/spice/          reference notes (sources referenced, not copied)
   protected bodies, `*#` commands, backslash joins, `$`/`//` that may start a
   value). Line 1 of a root deck is its title and leaves an empty line when it
   is a comment. Reference line numbers stay in the manifest but not in its
-  hash. Keys without the option must not change.
+  hash. Keys without the option must not change. Files of 1 MiB or
+  more are filtered beside the reference scan with `rayon::join` inside
+  `threads::install`.
 
 ## Waveform package (`waveform_tools/`)
 

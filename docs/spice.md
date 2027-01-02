@@ -303,6 +303,9 @@ either. Vectors, `pre_osdi` binaries, other data leaves and Verilog-A files
 keep their stored-byte digests. The manifest gains `"ignore_comments": true`.
 Its `references` still give real source lines, but line numbers leave the key.
 The option needs `checksum` mode and raises `ValueError` with `metadata`.
+Files of 1 MiB or more are filtered while they are scanned for references, on a
+second CPU. `--threads 1` or `spice_tools.set_threads(1)` keeps it to one; the
+key is the same either way.
 
 Comments follow the dialect of each `simulator lang=` section:
 

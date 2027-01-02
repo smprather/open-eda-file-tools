@@ -6,7 +6,7 @@
 //! joins, and delimiters that could start a value.
 
 use crate::dialect::{Dialect, DialectKind, get_dialect};
-use crate::parser::{LINE_ENDINGS, inline_comment_start};
+use crate::parser::{first_line_ending, inline_comment_start};
 use crate::segments::segments;
 use crate::starts_with_ci;
 
@@ -113,9 +113,9 @@ impl Significant {
         let title = std::mem::take(&mut self.title);
         let trimmed = line.trim();
         let joins = trimmed.ends_with('\\');
-        // Do not guess where a simulator breaks a line on unusual separators.
-        let verbatim =
-            std::mem::replace(&mut self.joined, joins) || joins || line.contains(LINE_ENDINGS);
+        let verbatim = std::mem::replace(&mut self.joined, joins) || joins;
+        // Only these bytes open a block or a comment that has a meaning.
+        let marked = matches!(trimmed.as_bytes().first(), Some(b'.' | b'*' | b'/'));
 
         match self.state {
             State::Protected => {
@@ -137,7 +137,11 @@ impl Significant {
                     self.state = State::Code;
                 } else if !verbatim && trimmed.is_empty() {
                     return;
-                } else if !verbatim && trimmed.starts_with('*') && !has_meaning(trimmed) {
+                } else if !verbatim
+                    && trimmed.starts_with('*')
+                    && !has_meaning(trimmed)
+                    && !has_inner_line_ending(line)
+                {
                     self.severed = true;
                     return;
                 }
@@ -146,15 +150,17 @@ impl Significant {
             State::Code => {}
         }
 
-        if starts_with_ci(trimmed, ".prot") {
-            self.state = State::Protected;
-        } else if command_word(trimmed).eq_ignore_ascii_case(".control") {
-            self.state = State::Control;
-        } else if pragma_protect(trimmed).is_some_and(|word| starts_with_ci(word, "begin")) {
-            self.state = State::PragmaProtected;
+        if marked {
+            if starts_with_ci(trimmed, ".prot") {
+                self.state = State::Protected;
+            } else if command_word(trimmed).eq_ignore_ascii_case(".control") {
+                self.state = State::Control;
+            } else if pragma_protect(trimmed).is_some_and(|word| starts_with_ci(word, "begin")) {
+                self.state = State::PragmaProtected;
+            }
         }
 
-        if verbatim || has_meaning(trimmed) {
+        if verbatim || (marked && has_meaning(trimmed)) {
             return self.keep(line);
         }
         let code = if trimmed.is_empty() || dialect.is_comment_line(trimmed) {
@@ -175,7 +181,9 @@ impl Significant {
                 None => line,
             }
         };
-        if title && code.is_empty() {
+        if code.len() != line.len() && has_inner_line_ending(line) {
+            self.keep(line);
+        } else if title && code.is_empty() {
             self.keep("");
         } else if trimmed.is_empty() {
             // Blank lines never sever a continuation.
@@ -210,6 +218,12 @@ fn line_end(text: &str, from: usize) -> usize {
 fn trim_terminator(line: &str) -> &str {
     let line = line.strip_suffix('\n').unwrap_or(line);
     line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Whether some simulator could break this line in two. Nothing is removed
+/// from such a line, since the comment may end at the separator.
+fn has_inner_line_ending(line: &str) -> bool {
+    first_line_ending(line.as_bytes()).is_some()
 }
 
 /// First word of a card, without a comment attached to it.

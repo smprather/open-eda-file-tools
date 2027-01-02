@@ -24,6 +24,7 @@ from liberty_tools._native import SpiceInstance as _NativeInstance
 from liberty_tools._native import SpiceParam as _NativeParam
 from liberty_tools._native import SpiceSubckt as _NativeSubckt
 from liberty_tools._native import highlight_spice_tokens as _highlight_spice_tokens
+from liberty_tools._native import get_threads, set_threads
 from liberty_tools._native import parse_spice as _parse_spice
 
 from .command import Argument, Command, UnknownFileOption, parse_command
@@ -47,10 +48,12 @@ __all__ = [
     "__version__",
     "fingerprint",
     "fingerprint_manifest",
+    "get_threads",
     "get_version",
     "highlight_tokens",
     "parse",
     "parse_command",
+    "set_threads",
 ]
 
 _StrPath = str | PathLike[str]

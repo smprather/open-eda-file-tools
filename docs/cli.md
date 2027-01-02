@@ -83,7 +83,7 @@ def-tools instances \
 - Default columns are `instance,base_cell,llx,lly,urx,ury`, plus `is_seq` when `--lib` is given and `is_clock` when `--clock-data` is given.
 - `--columns` selects and renames columns (`instance=inst_name,base_cell=cell,status,orient,is_seq,is_clock,llx=llx_um`). Requesting `is_seq` without `--lib` or `is_clock` without a clock input is an error.
 - `--clock-data [BACKEND:]PATH` accepts OTD, `names:PATH` for an instance list, or `BACKEND:PATH` for a [plug-in reader](timing-data.md). Clock nets and pins need `--lib`.
-- `--threads N` caps CPU use at N; the default is all logical CPUs. It covers every step of the command, Liberty parsing and clock-data resolution included. The same option exists on every `def-tools`, `sdc-tools clock-cells` and `pex-tools` command that runs in parallel; output never depends on it.
+- `--threads N` caps CPU use at N; the default is all logical CPUs. It covers every step of the command, Liberty parsing and clock-data resolution included. The same option exists on every `def-tools`, `sdc-tools clock-cells`, `pex-tools` and `spice-tools fingerprint` command that runs in parallel; output never depends on it.
 - Exit codes: `3` the requested backend is not installed, `4` the source is malformed, `1` any other error. An `is_clock` column is never written when its source could not be read. Unmatched or unclassifiable clock objects are warned about on stderr.
 
 ### `def-tools timing-instances`
@@ -179,7 +179,7 @@ spice-tools command -- SIMULATOR [ARGS...]
 spice-tools references FILE [--dialect D]
 spice-tools fingerprint FILE [--dialect D] [--mode checksum|metadata] [--cache DB] \
   [-I DIR] [--env NAME[=VALUE]] [--cwd DIR] [--simulator-version VER] \
-  [--command CMD] [--path-alias PREFIX=TOKEN] [--ignore-comments] [--manifest]
+  [--command CMD] [--path-alias PREFIX=TOKEN] [--ignore-comments] [--threads N] [--manifest]
 spice-tools summary FILE [--dialect auto|hspice|hsp|ngspice|ng|spectre|specter|ltspice|lt]
 spice-tools subckts FILE [--dialect D] [--output PATH]
 spice-tools instances FILE [--dialect D] [--subckt NAME] [--output PATH]

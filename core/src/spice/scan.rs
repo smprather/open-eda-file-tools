@@ -4,7 +4,7 @@ use super::references::{
     directive_references, instance_references, is_bare_endc, parse_control_pre_osdi,
 };
 use super::{Dialect, FileReference, convert_params, path_dialect};
-use crate::{Error, input};
+use crate::{Error, input, threads};
 use spice_netlist_syntax::content::{SourceRole, significant_text};
 use spice_netlist_syntax::detect::detect_dialect;
 use spice_netlist_syntax::dialect::get_dialect;
@@ -13,6 +13,9 @@ use spice_netlist_syntax::parser::{dependency_candidate, logical_line_spans, par
 use spice_netlist_syntax::segments::segments;
 use std::fs::File;
 use std::path::Path;
+
+/// Smaller files finish before a second CPU would pay for itself.
+const OVERLAP_BYTES: usize = 1 << 20;
 
 /// One unresolved scan, reusable across search paths and library selections.
 pub struct DependencyScan {
@@ -61,26 +64,43 @@ pub fn scan_with_content(
     });
     let dialect =
         path_dialect(path, dialect).unwrap_or_else(|| Dialect::from_kind(detect_dialect(&text)));
-    let content_digest = content.map(|role| {
-        let text = significant_text(&text, dialect.to_kind(), role);
-        if latin1 {
+    let hash_content = || {
+        let text = significant_text(&text, dialect.to_kind(), content?);
+        Some(if latin1 {
             // Hash the original bytes, so a stray byte in a comment cannot
             // change how the remaining text is encoded.
             hash_bytes(&text.chars().map(|ch| ch as u8).collect::<Vec<_>>())
         } else {
             hash_bytes(text.as_bytes())
-        }
-    });
-    let mut scan = DependencyScan {
-        dialect,
+        })
+    };
+    let find = || find_references(&text, dialect);
+    // Both only read the text, so a large file can spend a second CPU on it.
+    let overlap = content.is_some() && text.len() >= OVERLAP_BYTES && threads::budget() > 1;
+    let (content_digest, scan) = if overlap {
+        threads::install(|| rayon::join(hash_content, find))
+    } else {
+        (hash_content(), find())
+    };
+    Ok(DependencyScan {
         digest,
         content_digest,
+        ..scan?
+    })
+}
+
+/// The dialect, references and sections of decoded text, without digests.
+fn find_references(text: &str, dialect: Dialect) -> Result<DependencyScan, Error> {
+    let mut scan = DependencyScan {
+        dialect,
+        digest: None,
+        content_digest: None,
         references: Vec::new(),
         sections: Vec::new(),
     };
     let mut open = Vec::new();
     let mut skip = None;
-    for part in segments(&text, dialect.to_kind()) {
+    for part in segments(text, dialect.to_kind()) {
         let grammar = get_dialect(part.dialect);
         let active = Dialect::from_kind(part.dialect);
         for (start, _, code) in logical_line_spans(part.body, grammar.as_ref()) {

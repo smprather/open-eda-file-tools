@@ -10,7 +10,15 @@ from pathlib import Path
 
 import rich_click as click
 
-from . import Instance, Param, SpiceFile, fingerprint_manifest, parse, parse_command
+from . import (
+    Instance,
+    Param,
+    SpiceFile,
+    fingerprint_manifest,
+    parse,
+    parse_command,
+    set_threads,
+)
 from .version import get_version
 
 DIALECT = click.Choice(
@@ -108,6 +116,11 @@ def command(argv: tuple[str, ...]) -> None:
     help="Hash SPICE/Spectre sources without comments and blank lines.",
 )
 @click.option(
+    "--threads",
+    type=click.IntRange(min=1),
+    help="Use at most N CPUs. Defaults to all logical CPUs.",
+)
+@click.option(
     "--manifest", is_flag=True, help="Print JSON with file identities and references."
 )
 def fingerprint(
@@ -122,9 +135,11 @@ def fingerprint(
     invocation: str | None,
     path_aliases: tuple[str, ...],
     ignore_comments: bool,
+    threads: int | None,
     manifest: bool,
 ) -> None:
     """Fingerprint a top deck and its resolved inputs."""
+    set_threads(threads)
     environment = dict(os.environ)
     names = []
     for entry in variables:
