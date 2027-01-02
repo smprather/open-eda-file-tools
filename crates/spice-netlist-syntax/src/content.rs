@@ -6,7 +6,7 @@
 //! joins, and delimiters that could start a value.
 
 use crate::dialect::{Dialect, DialectKind, get_dialect};
-use crate::parser::{first_line_ending, inline_comment_start};
+use crate::parser::{first_line_ending, inline_comment_start, may_hold_separator};
 use crate::segments::segments;
 use crate::starts_with_ci;
 
@@ -223,7 +223,7 @@ fn trim_terminator(line: &str) -> &str {
 /// Whether some simulator could break this line in two. Nothing is removed
 /// from such a line, since the comment may end at the separator.
 fn has_inner_line_ending(line: &str) -> bool {
-    first_line_ending(line.as_bytes()).is_some()
+    may_hold_separator(line.as_bytes()) && first_line_ending(line.as_bytes()).is_some()
 }
 
 /// First word of a card, without a comment attached to it.

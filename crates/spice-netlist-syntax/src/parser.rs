@@ -284,6 +284,14 @@ const LINE_ENDINGS: [char; 10] = [
     '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 
+/// Whether any byte could begin a separator, with false positives. Vectorized
+/// like [`contains_either`].
+pub(crate) fn may_hold_separator(bytes: &[u8]) -> bool {
+    bytes.iter().fold(false, |found, &b| {
+        found | ((b < b' ') & (b != b'\t')) | (b == 0xc2) | (b == 0xe2)
+    })
+}
+
 /// Byte range of the first separator in [`LINE_ENDINGS`], taking `\r\n` as one.
 /// Works on UTF-8 bytes: every line of every deck passes through here.
 pub(crate) fn first_line_ending(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -592,7 +600,6 @@ pub fn inline_comment_start(line: &str, dialect: &dyn Dialect) -> Option<usize> 
     if !may_hold_comment(bytes, delim.unwrap_or(0)) {
         return None;
     }
-
     let starts_comment = |i: usize| {
         let b = bytes[i];
         if b != b'/' && Some(b) != delim {
@@ -609,11 +616,69 @@ pub fn inline_comment_start(line: &str, dialect: &dyn Dialect) -> Option<usize> 
         // like `net;1` or a value like `a;b`.
         prev_ok || i + 1 >= bytes.len() || (bytes[i + 1] as char).is_whitespace()
     };
-    if !contains_either(bytes, b'\'', b'"') {
-        return (0..bytes.len()).find(|&i| starts_comment(i));
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip whole blocks, then look at single bytes up to the next one.
+        // Extracted netlists end every resistor in a long `$` tail of
+        // coordinates: the search ends at the first `$`, so quotes and `//`
+        // are only looked for before it.
+        let end = match bytes[i..].first_chunk::<BLOCK>() {
+            Some(block) if !may_open(block, delim) => {
+                i += BLOCK - 1;
+                continue;
+            }
+            Some(_) => i + BLOCK - 1,
+            None => {
+                if let Some(block) = bytes.last_chunk::<BLOCK>()
+                    && !may_open(block, delim)
+                {
+                    return None;
+                }
+                bytes.len()
+            }
+        };
+        while i < end {
+            if matches!(bytes[i], b'\'' | b'"') {
+                return comment_after_quote(bytes, i, delim, starts_comment);
+            }
+            if starts_comment(i) {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Block length of the comment search. Blocks overlap by one byte, so a `//`
+/// across a boundary is seen whole.
+const BLOCK: usize = 17;
+
+/// Whether the block holds a quote, `delim` or `//`. The fixed length lets the
+/// compiler test all bytes at once.
+fn may_open(block: &[u8; BLOCK], delim: Option<u8>) -> bool {
+    let delim = delim.unwrap_or(b'"');
+    let mut found = false;
+    for i in 0..BLOCK - 1 {
+        let (a, b) = (block[i], block[i + 1]);
+        found |= (a == delim) | (a == b'\'') | (a == b'"') | ((a == b'/') & (b == b'/'));
+    }
+    let last = block[BLOCK - 1];
+    found | (last == delim) | (last == b'\'') | (last == b'"')
+}
+
+/// The rest of the search once a quote opens at `from`.
+fn comment_after_quote(
+    bytes: &[u8],
+    from: usize,
+    delim: Option<u8>,
+    starts_comment: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if !may_hold_comment(&bytes[from..], delim.unwrap_or(0)) {
+        return None;
     }
     let mut quote = None;
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
         match quote {
             Some(open) if b == open => quote = None,
             Some(_) => {}
@@ -1285,6 +1350,82 @@ ends BUF\n";
     }
 
     /// Joining must stay linear: a port list can span thousands of lines.
+    /// Every string of up to `length` symbols.
+    fn strings(symbols: &[&str], length: u32) -> impl Iterator<Item = String> {
+        let base = symbols.len();
+        (0..base.pow(length)).map(move |mut code| {
+            let mut text = String::new();
+            for _ in 0..length {
+                text.push_str(symbols[code % base]);
+                code /= base;
+            }
+            text
+        })
+    }
+
+    #[test]
+    fn inline_comment_matches_a_plain_scan() {
+        fn plain(line: &str, delim: Option<u8>) -> Option<usize> {
+            let bytes = line.as_bytes();
+            let mut quote = None;
+            for (i, &b) in bytes.iter().enumerate() {
+                if quote.is_some() {
+                    if quote == Some(b) {
+                        quote = None;
+                    }
+                    continue;
+                }
+                let before = i == 0 || b" \t=,".contains(&bytes[i - 1]);
+                let after = bytes.get(i + 1).is_none_or(|next| b" \t".contains(next));
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                } else if (before && bytes[i..].starts_with(b"//"))
+                    || (Some(b) == delim && (before || after))
+                {
+                    return Some(i);
+                }
+            }
+            None
+        }
+        let pad = "$X=762.690 $Y=687.397 ".repeat(4);
+        for (dialect, delim) in [
+            (DialectKind::Hspice, Some(b'$')),
+            (DialectKind::Ngspice, Some(b';')),
+            (DialectKind::Spectre, None),
+        ] {
+            let grammar = get_dialect(dialect);
+            let own = if delim == Some(b';') { ";" } else { "$" };
+            for text in strings(&["", "a", " ", own, "/", "'", "\"", "="], 5) {
+                // The second pair puts the text across a block boundary.
+                let far = format!("{}{text}", "x".repeat(BLOCK - 4));
+                for line in [format!("{text}{pad}"), format!("{far}{pad}"), text, far] {
+                    assert_eq!(
+                        inline_comment_start(&line, grammar.as_ref()),
+                        plain(&line, delim),
+                        "{dialect:?} {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_line_ending_matches_a_plain_search() {
+        let symbols = [
+            "a", "\t", "\n", "\r", "\x0b", "\x1e", "\u{85}", "\u{a0}", "\u{2028}", "\u{2026}",
+        ];
+        for text in strings(&symbols, 4) {
+            for pad in [0, 30, 254, 300] {
+                let text = format!("{}{text}", "x".repeat(pad));
+                let plain = text.match_indices(LINE_ENDINGS).next().map(|(at, found)| {
+                    let pair = text[at..].starts_with("\r\n");
+                    (at, at + if pair { 2 } else { found.len() })
+                });
+                assert_eq!(first_line_ending(text.as_bytes()), plain, "{text:?}");
+            }
+        }
+    }
+
     #[test]
     fn long_continuations_join_in_linear_time() {
         let dialect = crate::dialect::get_dialect(crate::dialect::DialectKind::Ngspice);

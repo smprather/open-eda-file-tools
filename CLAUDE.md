@@ -750,7 +750,10 @@ docs/spice/          reference notes (sources referenced, not copied)
   joining state only for the latest statement and grows its text in place,
   because one port list can span thousands of `+` lines. `physical_lines`,
   `inline_comment_start` and `segments` run on every line of every deck: keep
-  their fast rejections, and time a large deck after changing them.
+  their fast rejections, and time a large deck after changing them. Extracted
+  netlists (DSPF) put a long `$` tail of coordinates on every resistor, so the
+  search stops at the first `$` and looks for quotes and `//` only before it.
+  Time one of those too.
 - **Comment-insensitive fingerprints fail toward a cache miss.**
   `content::significant_text` in the syntax crate removes comments for
   `fingerprint(ignore_comments=True)`. Equal output must mean an equal
