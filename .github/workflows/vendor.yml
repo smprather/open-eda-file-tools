@@ -73,9 +73,7 @@ jobs:
           uv venv --python 3.14 "$scratch/wheel-env"
           uv pip install --python "$scratch/wheel-env/bin/python" "$scratch"/wheel/*.whl
           "$scratch/wheel-env/bin/python" -c '
-          from importlib.resources import files
-          import def_tools, lef_tools, liberty_tools, pex_tools, sdc_tools, spice_tools, viewer, waveform_tools
-          assert files(viewer).joinpath("static", "app.js").is_file()
+          import def_tools, lef_tools, liberty_format, liberty_tools, pex_tools, sdc_tools, spice_tools, timing_data, waveform_tools
           '
           printf 'library (packaged) { cell (BUF) { area : 1; } }\n' > fixture.lib
           "$scratch/wheel-env/bin/liberty-tools" format fixture.lib -o formatted.lib

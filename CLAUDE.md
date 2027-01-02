@@ -3,11 +3,11 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 `open-eda-file-tools` is a single project with one `pyproject.toml`, one
-`Cargo.toml`, and one version (`2026.11.9` CalVer) that ships several Python
+`Cargo.toml`, and one CalVer version that ships several Python
 libraries and command-line tools under the `open-eda-file-tools` umbrella:
 
-- `liberty_tools` — Liberty `.lib` parser, writer, viewer and formatter
-  (`liberty-view`, `liberty-tools format`, and the `liberty-format` wrapper).
+- `liberty_tools` — Liberty `.lib` parser, writer and formatter
+  (`liberty-tools format`).
 - `lef_tools` — cell and technology LEF parser and queries (`lef-tools`).
 - `def_tools` — DEF parser, binary cache and design queries (`def-tools`).
 - `timing_data` — shared clock/data roles, reader discovery, reports, and OTD (`sta-tools`).
@@ -49,8 +49,7 @@ src/nutmeg.rs               Nutmeg pyclasses, `parse_nutmeg`, and `NoEventError`
 src/otd.rs                  OTD reader and Python bindings
 src/threads.rs              `set_threads`/`get_threads` pyfunctions over core
 liberty_tools/              Liberty Python wrapper and comparison module
-viewer/, liberty_format/, logic2svg/
-                            Browser viewer (`liberty-view`), formatter (`liberty-tools format`), symbol layout
+liberty_format/, logic2svg/ Formatter (`liberty-tools format`), logic-symbol layout
 lef_tools/                  Cell LEF Python package and `lef-tools` CLI
 def_tools/                  DEF Python package, `def-tools` CLI, SDC reader, IO configurator
 sdc_tools/                  SDC clock extraction, `sdc-tools` CLI (Tcl stub evaluator)
@@ -129,8 +128,6 @@ The large-file smoke tests need `generic80_ss_125c_1p116v_0p84v.lib` in the repo
 Frontend-only sanity checks:
 
 ```bash
-node --check viewer/static/app.js
-node --check viewer/static/symbol.js
 node --check logic2svg/src/layout.js
 node --check logic2svg/src/render.js
 uv run pytest -q tests/test_symbol_render.py
@@ -199,30 +196,12 @@ list-of-dicts methods and Polars export share the ordered table traversal.
 reads the IPC stream in memory. `liberty_tools/comparison.py` implements
 `compare()` and its result types, re-exported from the package.
 
-### Browser viewer (`viewer/`)
+### Logic symbols (`logic2svg/`)
 
-`viewer/server.py` is the FastAPI backend. `viewer/data.py` converts native
-Liberty objects into JSON payloads for the static SPA in `viewer/static/`.
-The server publishes a single lazy index per process. Each tree request parses
-its cell once and uses table shape metadata to group curves. The frontend
-retains recent source under a size budget and loads Plotly on its first chart
-request.
-
-Static asset roles:
-
-- `viewer/static/index.html` owns the shell layout. It must include
-  `#content-grid`, `#view`, `#symbol-column #cell-symbol`, `#wave-section`, and
-  `#source-section`; `app.js` and `style.css` assume that structure.
-- `viewer/static/app.js` renders the tree, tables, Plotly plots, source pane,
-  and cell-symbol panel.
-- `viewer/static/symbol.js` is a hand-synced browser port of `logic2svg/src/*`.
-  When logic-symbol parse/lower/layout/render behavior changes, update both
-  copies and run `tests/test_symbol_render.py`.
-
-2D table views keep the heatmap visible at the top. The lower plot defaults to
-the existing 3D surface and can toggle to 2D wave families grouped by either
-axis. `dc_current` remains special in 3D mode: current surface plus derived
-resistance surface; 2D mode plots only raw current values.
+`logic2svg/src/*` parses, lowers, lays out and renders Liberty functions as SVG
+symbols. The browser viewer moved to the
+[`liberty-view`](https://github.com/smprather/liberty-view) repository, whose
+`liberty_view/static/symbol.js` is a hand-synced port of this code.
 
 Logic-symbol rendering lessons learned:
 
